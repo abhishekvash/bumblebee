@@ -2,6 +2,7 @@
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { refreshOsvDb } from "../../src/scanners/osv.ts";
+
 const db = "/tmp/bb-osv-db";
 await fs.rm(db, { recursive: true, force: true });
 const t0 = Date.now();

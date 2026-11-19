@@ -11,11 +11,13 @@ import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { serveLogin } from "./admin/login.ts";
 import { serveAdmin } from "./admin/socket.ts";
+import { ReviewerTools } from "./agents/tools.ts";
 import { type Config, requireGitHub } from "./config/env.ts";
 import { CatalogDoc, INBOX_TTL_MS, PrStateDoc, parsePrKey, prKey } from "./durable/docs.ts";
 import { applyAborts, type RouteSettings, repair, route } from "./durable/router.ts";
 import { ReconcileTask, setReconcileHooks } from "./durable/tasks/reconcile.ts";
 import { ReplyTask, ReviewTask } from "./durable/tasks/registry.ts";
+import { ReplyTools } from "./durable/tasks/reply-tools.ts";
 import { Workspace } from "./git/workspace.ts";
 import { GitHubApp } from "./github/app.ts";
 import type { GitHubPort } from "./github/client.ts";
@@ -47,6 +49,9 @@ export async function openHarness(
 ): Promise<Harness> {
 	const registry = createRegistry();
 	registry.install(defineExtension({ name: "bb.tasks", tasks: ALL_TASKS }));
+	// tool extensions are selected per conversation by name and resolved against this registry
+	registry.install(ReviewerTools);
+	registry.install(ReplyTools);
 	return Harness.open(
 		storage,
 		{

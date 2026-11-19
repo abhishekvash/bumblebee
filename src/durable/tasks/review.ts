@@ -563,14 +563,12 @@ async function cancelCheckBestEffort(runtime: RT, input: ReviewInput, context: C
 		const w = await work(runtime, context).catch(() => undefined);
 		if (w?.checkRunId && !s.dryRun) {
 			const { owner, repo } = parsePrKey(input.pr);
-			await s
-				.github(input.installationId)
-				.updateCheckRun(owner, repo, w.checkRunId, {
-					status: "completed",
-					conclusion: "cancelled",
-					title: "Superseded",
-					summary: "A newer commit or event replaced this review.",
-				});
+			await s.github(input.installationId).updateCheckRun(owner, repo, w.checkRunId, {
+				status: "completed",
+				conclusion: "cancelled",
+				title: "Superseded",
+				summary: "A newer commit or event replaced this review.",
+			});
 		}
 		if (w?.prepared && !s.dryRun)
 			await s.workspace.remove({ mirror: w.prepared.mirror, worktree: w.prepared.worktree });

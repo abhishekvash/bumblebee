@@ -65,19 +65,17 @@ export async function runScanners(
 					detail: `circuit open after ${b.failures} consecutive failures; retry after ${new Date(b.openUntil).toISOString()}`,
 				} satisfies ScanResult;
 			}
-			let r = await s
-				.run({ ...ctx, scratch })
-				.catch(
-					(e: unknown) =>
-						({
-							scanner: s.name,
-							completion: "tool_failed",
-							security: s.security,
-							findings: [],
-							durationMs: 0,
-							detail: (e as Error).message,
-						}) satisfies ScanResult,
-				);
+			let r = await s.run({ ...ctx, scratch }).catch(
+				(e: unknown) =>
+					({
+						scanner: s.name,
+						completion: "tool_failed",
+						security: s.security,
+						findings: [],
+						durationMs: 0,
+						detail: (e as Error).message,
+					}) satisfies ScanResult,
+			);
 			if (r.completion === "tool_failed") r = await s.run({ ...ctx, scratch }).catch(() => r);
 			if (r.completion === "ok") breaker.delete(s.name);
 			else {

@@ -15,8 +15,8 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { loadConfig } from "../../src/config/env.ts";
 import { PrStateDoc } from "../../src/durable/docs.ts";
 import { route } from "../../src/durable/router.ts";
-import { type GitHubPort, tokenPort } from "../../src/github/client.ts";
 import { Workspace } from "../../src/git/workspace.ts";
+import { type GitHubPort, tokenPort } from "../../src/github/client.ts";
 import { log } from "../../src/log.ts";
 import { Admission } from "../../src/models/admission.ts";
 import { createBumblebeeModels } from "../../src/models/index.ts";
@@ -53,13 +53,47 @@ async function child(crash: boolean): Promise<void> {
 	}) as GitHubPort;
 	const models = await createBumblebeeModels(config);
 	const settings = { maxReviews: 1, paused: false, debounceMs: 0 };
-	setServices({ config, log, models, admission: new Admission(models), workspace: new Workspace(config.paths.mirrors, config.paths.worktrees), scanners: scannerSettings(config, join(ROOT, ".tools")), github: () => port, botLogin: me, settings });
+	setServices({
+		config,
+		log,
+		models,
+		admission: new Admission(models),
+		workspace: new Workspace(config.paths.mirrors, config.paths.worktrees),
+		scanners: scannerSettings(config, join(ROOT, ".tools")),
+		github: () => port,
+		botLogin: me,
+		settings,
+	});
 	const harness = await openHarness(await openNodeSqliteStorage(config.paths.db), models);
 	harness.resume();
 	const st = await harness.snapshot(PrStateDoc, PR, ctx);
 	if (!st) {
 		const p = await real.pull("abhishekvash", "bumblebee-sandbox", 2);
-		await route(harness, "live-1", { type: "pr", action: "opened", snap: { installationId: 0, pr: PR, owner: "abhishekvash", repo: "bumblebee-sandbox", number: 2, headSha: p.headSha, baseSha: p.baseSha, baseRef: p.baseRef, author: p.author, authorIsBot: true, draft: false, title: p.title, body: p.body } }, settings, ctx);
+		await route(
+			harness,
+			"live-1",
+			{
+				type: "pr",
+				action: "opened",
+				snap: {
+					installationId: 0,
+					pr: PR,
+					owner: "abhishekvash",
+					repo: "bumblebee-sandbox",
+					number: 2,
+					headSha: p.headSha,
+					baseSha: p.baseSha,
+					baseRef: p.baseRef,
+					author: p.author,
+					authorIsBot: true,
+					draft: false,
+					title: p.title,
+					body: p.body,
+				},
+			},
+			settings,
+			ctx,
+		);
 	}
 	const id = (await harness.snapshot(PrStateDoc, PR, ctx))?.active?.taskId;
 	if (id) {
@@ -74,25 +108,38 @@ async function driver(): Promise<void> {
 	// clean previous bot comments by me on PR 2 so counts are meaningful
 	const gh = tokenPort(token);
 	const before = await gh.listReviewComments("abhishekvash", "bumblebee-sandbox", 2);
-	for (const c of before.filter((c) => /bb:fp=/.test(c.body))) execFileSync("gh", ["api", "-X", "DELETE", `repos/abhishekvash/bumblebee-sandbox/pulls/comments/${c.id}`]);
+	for (const c of before.filter((c) => /bb:fp=/.test(c.body)))
+		execFileSync("gh", ["api", "-X", "DELETE", `repos/abhishekvash/bumblebee-sandbox/pulls/comments/${c.id}`]);
 	const issue = await gh.listIssueComments("abhishekvash", "bumblebee-sandbox", 2);
-	for (const c of issue.filter((c) => c.body.includes("bb:summary"))) execFileSync("gh", ["api", "-X", "DELETE", `repos/abhishekvash/bumblebee-sandbox/issues/comments/${c.id}`]);
+	for (const c of issue.filter((c) => c.body.includes("bb:summary")))
+		execFileSync("gh", ["api", "-X", "DELETE", `repos/abhishekvash/bumblebee-sandbox/issues/comments/${c.id}`]);
 
 	const run = (crash: boolean) => {
-		const r = spawnSync(process.execPath, [import.meta.filename, "child", crash ? "crash" : ""], { encoding: "utf8", env: { ...process.env, BB_LOG_LEVEL: "warn" } });
+		const r = spawnSync(process.execPath, [import.meta.filename, "child", crash ? "crash" : ""], {
+			encoding: "utf8",
+			env: { ...process.env, BB_LOG_LEVEL: "warn" },
+		});
 		process.stdout.write(`${r.stdout}${r.stderr}`.replace(/^/gm, "  | "));
 		return r.signal;
 	};
 	const sig = run(true);
 	console.log("run1 signal:", sig);
-	const mid = (await gh.listReviewComments("abhishekvash", "bumblebee-sandbox", 2)).filter((c) => /bb:fp=/.test(c.body));
+	const mid = (await gh.listReviewComments("abhishekvash", "bumblebee-sandbox", 2)).filter((c) =>
+		/bb:fp=/.test(c.body),
+	);
 	console.log("comments after crash:", mid.length);
 	run(false);
-	const after = (await gh.listReviewComments("abhishekvash", "bumblebee-sandbox", 2)).filter((c) => /bb:fp=/.test(c.body));
-	const summaries = (await gh.listIssueComments("abhishekvash", "bumblebee-sandbox", 2)).filter((c) => c.body.includes("bb:summary"));
+	const after = (await gh.listReviewComments("abhishekvash", "bumblebee-sandbox", 2)).filter((c) =>
+		/bb:fp=/.test(c.body),
+	);
+	const summaries = (await gh.listIssueComments("abhishekvash", "bumblebee-sandbox", 2)).filter((c) =>
+		c.body.includes("bb:summary"),
+	);
 	const fps = after.flatMap((c) => /bb:fp=([\w,]+)/.exec(c.body)![1]!.split(","));
 	const dup = fps.length !== new Set(fps).size;
-	console.log(`${!dup && after.length === mid.length ? "PASS" : "FAIL"} no duplicate inline comments after crash+resume (${mid.length} → ${after.length})`);
+	console.log(
+		`${!dup && after.length === mid.length ? "PASS" : "FAIL"} no duplicate inline comments after crash+resume (${mid.length} → ${after.length})`,
+	);
 	console.log(`${summaries.length === 1 ? "PASS" : "FAIL"} exactly one sticky summary (${summaries.length})`);
 	// run 3: re-review same head → nothing new posted, summary edited in place
 	run(false);

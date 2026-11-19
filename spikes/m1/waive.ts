@@ -28,25 +28,88 @@ const gh = {
 	token: async () => "x",
 } as unknown as GitHubPort;
 const settings = { maxReviews: 1, paused: false, debounceMs: 600_000 };
-setServices({ config: loadConfig({ BB_DATA_DIR: "/tmp/bb-waive" }), log, settings, botLogin: "bumblebee[bot]", github: () => gh } as never);
+setServices({
+	config: loadConfig({ BB_DATA_DIR: "/tmp/bb-waive" }),
+	log,
+	settings,
+	botLogin: "bumblebee[bot]",
+	github: () => gh,
+} as never);
 const h = await openHarness(new MemoryStorage(), createModels() as never);
 h.resume();
 const PR = "acme/api#9";
-const snap = { installationId: 7, pr: PR, owner: "acme", repo: "api", number: 9, headSha: "h1", baseSha: "b1", baseRef: "main", author: "dev", authorIsBot: false, draft: false, title: "t", body: "" };
+const snap = {
+	installationId: 7,
+	pr: PR,
+	owner: "acme",
+	repo: "api",
+	number: 9,
+	headSha: "h1",
+	baseSha: "b1",
+	baseRef: "main",
+	author: "dev",
+	authorIsBot: false,
+	draft: false,
+	title: "t",
+	body: "",
+};
 await route(h, "o1", { type: "pr", action: "opened", snap }, settings, ctx);
 // seed a blocking secret finding in the ledger
 const FP = "abc123def4567890";
 await h.commit(async (tx) => {
-	(await tx.doc(LedgerDoc, PR, null)).entries[FP] = { fp: FP, origin: "scanner:betterleaks", rule: "github-pat", path: "a.ts", startLine: 1, endLine: 1, side: "RIGHT", severity: "critical", title: "Secret", deterministic: true, blocking: true, status: "open", firstSeenSha: "h1", lastSeenSha: "h1", commentId: null, threadId: null, inSummary: false, waiver: null, suppressedBy: null };
+	(await tx.doc(LedgerDoc, PR, null)).entries[FP] = {
+		fp: FP,
+		origin: "scanner:betterleaks",
+		rule: "github-pat",
+		path: "a.ts",
+		startLine: 1,
+		endLine: 1,
+		side: "RIGHT",
+		severity: "critical",
+		title: "Secret",
+		deterministic: true,
+		blocking: true,
+		status: "open",
+		firstSeenSha: "h1",
+		lastSeenSha: "h1",
+		commentId: null,
+		threadId: null,
+		inSummary: false,
+		waiver: null,
+		suppressedBy: null,
+	};
 }, ctx);
 const results: [string, boolean][] = [];
-const check = (n: string, ok: boolean, d = "") => (results.push([n, ok]), console.log(`${ok ? "PASS" : "FAIL"} ${n}${d ? ` - ${d}` : ""}`));
+const check = (n: string, ok: boolean, d = "") => (
+	results.push([n, ok]), console.log(`${ok ? "PASS" : "FAIL"} ${n}${d ? ` - ${d}` : ""}`)
+);
 const waive = async (delivery: string, author: string) => {
-	await route(h, delivery, { type: "comment", installationId: 7, pr: PR, commentId: 42, author, authorIsBot: false, command: { kind: "waive", fp: FP, reason: "test fixture key" } }, settings, ctx);
-	for (let i = 0; i < 50 && (await h.snapshot(PrStateDoc, PR, ctx))!.activeReplies.length > 0; i++) await new Promise((r) => setTimeout(r, 50));
+	await route(
+		h,
+		delivery,
+		{
+			type: "comment",
+			installationId: 7,
+			pr: PR,
+			commentId: 42,
+			author,
+			authorIsBot: false,
+			command: { kind: "waive", fp: FP, reason: "test fixture key" },
+		},
+		settings,
+		ctx,
+	);
+	for (let i = 0; i < 50 && (await h.snapshot(PrStateDoc, PR, ctx))!.activeReplies.length > 0; i++)
+		await new Promise((r) => setTimeout(r, 50));
 };
 await waive("w1", "dev"); // PR author
-check("author waiver refused", (await h.snapshot(LedgerDoc, PR, ctx))!.entries[FP]!.waiver === null && reactions.includes("-1") && /PR author/.test(said.at(-1) ?? ""), said.at(-1));
+check(
+	"author waiver refused",
+	(await h.snapshot(LedgerDoc, PR, ctx))!.entries[FP]!.waiver === null &&
+		reactions.includes("-1") &&
+		/PR author/.test(said.at(-1) ?? ""),
+	said.at(-1),
+);
 await waive("w2", "rando"); // no write
 check("read-only user refused", (await h.snapshot(LedgerDoc, PR, ctx))!.entries[FP]!.waiver === null);
 await waive("w3", "lead"); // maintainer, not author
@@ -54,8 +117,33 @@ const e = (await h.snapshot(LedgerDoc, PR, ctx))!.entries[FP]!;
 check("maintainer waiver recorded", e.waiver?.by === "lead" && e.status === "waived", JSON.stringify(e.waiver));
 const st = await h.snapshot(PrStateDoc, PR, ctx);
 const sl = await h.snapshot(SlotsDoc, ctx);
-check("priority re-review queued", (st!.pending?.priority ?? false) || sl!.waiting.some((w) => w.pr === PR && w.priority), JSON.stringify({ pending: st!.pending, waiting: sl!.waiting }));
-const scans = [{ scanner: "betterleaks", completion: "ok" as const, security: true, durationMs: 1, findings: [{ origin: { kind: "scanner" as const, tool: "betterleaks" }, rule: "github-pat", path: "a.ts", startLine: 1, endLine: 1, severity: "critical" as const, title: "Secret", body: "", anchorText: "x", blocking: true }] }];
+check(
+	"priority re-review queued",
+	(st!.pending?.priority ?? false) || sl!.waiting.some((w) => w.pr === PR && w.priority),
+	JSON.stringify({ pending: st!.pending, waiting: sl!.waiting }),
+);
+const scans = [
+	{
+		scanner: "betterleaks",
+		completion: "ok" as const,
+		security: true,
+		durationMs: 1,
+		findings: [
+			{
+				origin: { kind: "scanner" as const, tool: "betterleaks" },
+				rule: "github-pat",
+				path: "a.ts",
+				startLine: 1,
+				endLine: 1,
+				severity: "critical" as const,
+				title: "Secret",
+				body: "",
+				anchorText: "x",
+				blocking: true,
+			},
+		],
+	},
+];
 const { fingerprint } = await import("../../src/review/finding.ts");
 const fp2 = fingerprint(scans[0]!.findings[0]!);
 const g = computeGate(scans, { [fp2]: { ...e, fp: fp2 } });

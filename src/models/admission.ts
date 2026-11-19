@@ -74,7 +74,8 @@ export class Admission {
 		exclude: ReadonlySet<string> = new Set(),
 	): Promise<{ model: ModelRef; fallback: boolean } | { unavailable: string }> {
 		const reasons: string[] = [];
-		const chain = TIERS[tier];
+		const disabled = new Set((process.env.BB_DISABLE_PROVIDERS ?? "").split(",").filter(Boolean));
+		const chain = TIERS[tier].filter((r) => !disabled.has(r.provider));
 		for (const [i, ref] of chain.entries()) {
 			if (exclude.has(ref.provider)) continue;
 			const s = this.#st(ref.provider);
