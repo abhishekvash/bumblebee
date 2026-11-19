@@ -3,3 +3,5 @@
 allowBuilds:
   "@google/genai": false
   protobufjs: false
+  # ast-grep's postinstall picks its platform binary (used for focused checks)
+  "@ast-grep/cli": true

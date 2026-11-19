@@ -4,3 +4,4 @@ vendor/pi-claude-code/dist
 .env
 /data
 secrets/
+.tools/

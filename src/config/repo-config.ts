@@ -1,0 +1,145 @@
+/**
+ * Per-repo configuration, always read from the PR's BASE commit, so a PR can't weaken its own review:
+ *   .bumblebee/config.yml, .bumblebee/review.md, .bumblebee/learnings.md, .bumblebee/checks/*.md (+ their rule files),
+ *   .opencodereview/rule.json, and scanner config/ignore files.
+ */
+import { parse as parseYaml } from "yaml";
+import { z } from "zod";
+import { listTree, showFile } from "../git/workspace.ts";
+
+const RepoConfigSchema = z
+	.object({
+		enabled: z.boolean().default(true),
+		exclude: z.array(z.string()).default([]),
+		minSeverity: z.enum(["critical", "high", "medium", "low"]).default("medium"),
+		scanners: z.record(z.string(), z.boolean()).default({}),
+		checks: z
+			.object({ design: z.boolean().default(true) })
+			.partial()
+			.default({}),
+		models: z
+			.object({ review: z.enum(["deep", "fast"]).default("deep") })
+			.partial()
+			.default({}),
+		background: z.string().optional(),
+		ai: z.boolean().default(true),
+	})
+	.passthrough();
+export type RepoConfig = z.infer<typeof RepoConfigSchema>;
+
+const CheckFrontmatter = z.object({
+	name: z.string().min(1),
+	paths: z.array(z.string()).min(1),
+	severity: z.enum(["critical", "high", "medium", "low"]).default("medium"),
+	model: z.enum(["fast", "deep"]).default("fast"),
+	blocking: z.boolean().default(false),
+	rule: z.string().optional(),
+	llm: z.boolean().default(true),
+});
+export type CheckDef = z.infer<typeof CheckFrontmatter> & { file: string; instructions: string; ruleYaml?: string };
+
+export type BaseConfig = {
+	readonly config: RepoConfig;
+	readonly configErrors: string[];
+	readonly reviewMd?: string;
+	readonly learningsMd?: string;
+	readonly checks: CheckDef[];
+	readonly ocrRuleJson?: string;
+	/** Scanner config files from base, by repo path (e.g. ".gitleaks.toml"). */
+	readonly scannerFiles: Record<string, string>;
+};
+
+const SCANNER_FILES = [
+	".gitleaks.toml",
+	".betterleaks.toml",
+	".gitleaksignore",
+	".betterleaksignore",
+	".semgrepignore",
+	".checkov.yml",
+	".checkov.yaml",
+	"ruff.toml",
+	".hadolint.yaml",
+	"osv-scanner.toml",
+];
+
+function splitFrontmatter(text: string): { data: unknown; body: string } {
+	const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text);
+	if (!m) return { data: {}, body: text };
+	return { data: parseYaml(m[1]!) ?? {}, body: m[2]! };
+}
+
+export async function loadBaseConfig(mirror: string, baseSha: string): Promise<BaseConfig> {
+	const errors: string[] = [];
+	let config = RepoConfigSchema.parse({});
+	const rawConfig =
+		(await showFile(mirror, baseSha, ".bumblebee/config.yml")) ??
+		(await showFile(mirror, baseSha, ".bumblebee/config.yaml"));
+	if (rawConfig !== undefined) {
+		const parsed = RepoConfigSchema.safeParse(parseYaml(rawConfig) ?? {});
+		if (parsed.success) config = parsed.data;
+		else
+			errors.push(
+				`.bumblebee/config.yml: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
+			);
+	}
+	const checks: CheckDef[] = [];
+	for (const file of await listTree(mirror, baseSha, ".bumblebee/checks")) {
+		if (!file.endsWith(".md")) continue;
+		const text = await showFile(mirror, baseSha, file);
+		if (text === undefined) continue;
+		const { data, body } = splitFrontmatter(text);
+		const fm = CheckFrontmatter.safeParse(data);
+		if (!fm.success) {
+			errors.push(`${file}: ${fm.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
+			continue;
+		}
+		let ruleYaml: string | undefined;
+		if (fm.data.rule) {
+			const rulePath = fm.data.rule.startsWith("./") ? `.bumblebee/checks/${fm.data.rule.slice(2)}` : fm.data.rule;
+			ruleYaml = await showFile(mirror, baseSha, rulePath);
+			if (ruleYaml === undefined) errors.push(`${file}: rule file ${fm.data.rule} not found on base`);
+		}
+		checks.push({ ...fm.data, file, instructions: body.trim(), ...(ruleYaml !== undefined ? { ruleYaml } : {}) });
+	}
+	const scannerFiles: Record<string, string> = {};
+	for (const f of SCANNER_FILES) {
+		const t = await showFile(mirror, baseSha, f);
+		if (t !== undefined) scannerFiles[f] = t;
+	}
+	return {
+		config,
+		configErrors: errors,
+		reviewMd: await showFile(mirror, baseSha, ".bumblebee/review.md"),
+		learningsMd: await showFile(mirror, baseSha, ".bumblebee/learnings.md"),
+		checks,
+		ocrRuleJson: await showFile(mirror, baseSha, ".opencodereview/rule.json"),
+		scannerFiles,
+	};
+}
+
+/** Minimal glob → RegExp (supports **, *, ?, {a,b}). Case-sensitive, matched against repo-relative paths. */
+export function globToRegExp(glob: string): RegExp {
+	let re = "";
+	for (let i = 0; i < glob.length; i++) {
+		const c = glob[i]!;
+		if (c === "*") {
+			if (glob[i + 1] === "*") {
+				const slash = glob[i + 2] === "/";
+				re += slash ? "(?:.*/)?" : ".*";
+				i += slash ? 2 : 1;
+			} else re += "[^/]*";
+		} else if (c === "?") re += "[^/]";
+		else if (c === "{") {
+			const end = glob.indexOf("}", i);
+			re += `(?:${glob
+				.slice(i + 1, end)
+				.split(",")
+				.map((s) => s.replace(/[.+^$()|[\]\\]/g, "\\$&"))
+				.join("|")})`;
+			i = end;
+		} else re += c.replace(/[.+^$()|[\]\\]/g, "\\$&");
+	}
+	return new RegExp(`^${re}$`);
+}
+
+export const matchesAny = (path: string, globs: readonly string[]) => globs.some((g) => globToRegExp(g).test(path));
