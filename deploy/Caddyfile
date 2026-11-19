@@ -1,0 +1,13 @@
+# Only the webhook endpoint is public; health and everything else stay internal.
+{$BB_DOMAIN} {
+	@webhook {
+		method POST
+		path /webhooks
+	}
+	handle @webhook {
+		reverse_proxy bumblebee:3000
+	}
+	handle {
+		respond 404
+	}
+}

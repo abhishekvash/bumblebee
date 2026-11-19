@@ -1,0 +1,74 @@
+# syntax=docker/dockerfile:1.7
+# Bumblebee: one image, one process. Every scanner is pinned by version AND sha256 (see docs/scanners.md for sources).
+
+ARG NODE_VERSION=24.22.3
+
+# ─── scanners: download + verify, per arch ───────────────────────────────
+FROM debian:bookworm-slim AS scanners
+ARG TARGETARCH
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+WORKDIR /out
+
+# betterleaks v1.10.1 (sha256 from release checksums.txt)
+ARG BETTERLEAKS_VERSION=1.10.1
+ARG BETTERLEAKS_SHA256_amd64=c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e
+ARG BETTERLEAKS_SHA256_arm64=62a63199f9f61a6b5e5a6f58f048493db20fbc8c770014f4d903a4d97886e1bf
+RUN set -eux; \
+    case "$TARGETARCH" in amd64) a=x64; s=$BETTERLEAKS_SHA256_amd64;; arm64) a=arm64; s=$BETTERLEAKS_SHA256_arm64;; *) exit 1;; esac; \
+    curl -fsSLo bl.tgz "https://github.com/betterleaks/betterleaks/releases/download/v${BETTERLEAKS_VERSION}/betterleaks_${BETTERLEAKS_VERSION}_linux_${a}.tar.gz"; \
+    echo "$s  bl.tgz" | sha256sum -c -; tar -xzf bl.tgz betterleaks; rm bl.tgz
+
+# osv-scanner v2.7.1 (sha256 from release osv-scanner_SHA256SUMS)
+ARG OSV_VERSION=2.7.1
+ARG OSV_SHA256_amd64=fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+ARG OSV_SHA256_arm64=983d22fbad9724514e3fcc6acc83b5fa64c5ffa6b0d9f510028f22c1b223ff81
+RUN set -eux; \
+    case "$TARGETARCH" in amd64) s=$OSV_SHA256_amd64;; arm64) s=$OSV_SHA256_arm64;; *) exit 1;; esac; \
+    curl -fsSLo osv-scanner "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_linux_${TARGETARCH}"; \
+    echo "$s  osv-scanner" | sha256sum -c -; chmod +x osv-scanner
+
+# opengrep v2.0.0 (no checksum file upstream; sha256 recorded by us on 2026-11-20, sigstore .sig/.cert also published)
+ARG OPENGREP_VERSION=2.0.0
+ARG OPENGREP_SHA256_amd64=37e93f4da5fd04a18c5c1febbdd12f7e98dfccd4d0c9cf2593bcb25eeb462da0
+ARG OPENGREP_SHA256_arm64=6257b65423a744b704af2ff9beeb8f222c2f6925236af386b56b031d4c06d6d8
+RUN set -eux; \
+    case "$TARGETARCH" in amd64) a=x86; s=$OPENGREP_SHA256_amd64;; arm64) a=aarch64; s=$OPENGREP_SHA256_arm64;; *) exit 1;; esac; \
+    curl -fsSLo opengrep "https://github.com/opengrep/opengrep/releases/download/v${OPENGREP_VERSION}/opengrep_linux_${a}"; \
+    echo "$s  opengrep" | sha256sum -c -; chmod +x opengrep
+
+# ─── app deps ────────────────────────────────────────────────────────────
+FROM node:${NODE_VERSION}-bookworm-slim AS deps
+RUN corepack enable
+WORKDIR /app
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile --prod=false
+COPY tsconfig.json ./
+COPY vendor ./vendor
+RUN npx tsc -p vendor/pi-claude-code/tsconfig.json && cp vendor/pi-claude-code/src/inert-mcp.mjs vendor/pi-claude-code/dist/
+
+# ─── runtime ─────────────────────────────────────────────────────────────
+FROM node:${NODE_VERSION}-bookworm-slim
+# git for mirrors/worktrees, ripgrep for literal search, tini for signal handling
+RUN apt-get update && apt-get install -y --no-install-recommends git ripgrep ca-certificates tini && rm -rf /var/lib/apt/lists/*
+# OCR + Claude Code CLI, pinned. Claude auto-update is disabled at runtime (DISABLE_AUTOUPDATER=1).
+ARG OCR_VERSION=1.13.13
+ARG CLAUDE_CODE_VERSION=2.1.328
+RUN npm install -g "@alibaba-group/open-code-review@${OCR_VERSION}" "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && npm cache clean --force
+COPY --from=scanners /out/ /usr/local/bin/
+# Separate uids: `bumblebee` runs the server; `bbtool` runs scanners and agent tool I/O and cannot read /data/auth.
+RUN useradd -m -u 10001 bumblebee && useradd -m -u 10002 bbtool
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY --from=deps /app/vendor ./vendor
+COPY package.json tsconfig.json ./
+COPY src ./src
+ENV NODE_ENV=production \
+    BB_DATA_DIR=/data \
+    CLAUDE_CONFIG_DIR=/data/auth/claude \
+    DISABLE_AUTOUPDATER=1 \
+    DO_NOT_TRACK=1
+VOLUME ["/data"]
+USER bumblebee
+EXPOSE 3000
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "src/main.ts"]

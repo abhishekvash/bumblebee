@@ -1,0 +1,6 @@
+node_modules
+vendor/pi-claude-code/dist
+*.sqlite*
+.env
+/data
+secrets/

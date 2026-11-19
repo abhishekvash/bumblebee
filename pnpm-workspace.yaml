@@ -1,0 +1,5 @@
+# Single package for v1. Dependency install scripts are opt-in (pnpm 11+); these two come from pi-ai's
+# provider SDKs and are not needed at runtime, so they are explicitly denied.
+allowBuilds:
+  "@google/genai": false
+  protobufjs: false
