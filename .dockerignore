@@ -5,3 +5,6 @@ spikes
 .env
 secrets
 .git
+.tools
+data
+.env.*

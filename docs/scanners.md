@@ -9,10 +9,10 @@ Policy version: see `POLICY_VERSION` in `src/scanners/policy.ts` (printed in eve
 | opengrep 2.0.0 | changed files at head **and** at merge-base; findings present at base are pre-existing (hidden, never block); `nosem` disabled | a NEW hit of a curated `bumblebee.blocking.*` rule at ERROR | yes |
 | ast-grep (focused checks) | files matching the check's `paths` | check has `rule:`, `llm: false`, `blocking: true` | no (check failure is listed) |
 
-Curated rules: `rules/opengrep/bumblebee-blocking.yml` (12 rules; each has a positive + safe-variant fixture). Add a rule only with
+Curated rules: `rules/opengrep/bumblebee-blocking.yml` (13 rules). Add a rule only with
 near-zero false positives on our repos; anything noisier belongs in an advisory pack.
 
 Operations:
-- The osv offline DB refreshes twice a day via the reconciler (`/data/osv-db`, ~260 MB for npm/Go/PyPI). Manual refresh: `bumblebee refresh-osv`.
+- The osv offline DB refreshes twice a day via the reconciler (`/data/osv-db`, ~260 MB for npm/Go/PyPI). Manual refresh: the server's `refresh-osv` admin-socket method (no CLI subcommand yet).
 - Circuit breaker: 3 consecutive non-ok runs of a scanner open its circuit for 10 min. The gate still fails closed, but fast.
 - Waivers: `@bumblebee waive <fp> <reason>` by a non-author with write access. Recorded in the ledger and shown in the summary.

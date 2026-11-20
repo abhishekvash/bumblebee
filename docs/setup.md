@@ -19,6 +19,15 @@
 cp .env.example .env        # fill in GITHUB_APP_ID and the ingress settings
 mkdir -p secrets            # private key + webhook secret (never commit)
 ```
+The container runs as uid 10001 and Compose bind-mounts file secrets with their host ownership and mode, so make them
+readable by that uid without making them world-readable:
+```sh
+sudo chown 10001 secrets/github-app.private-key.pem secrets/github-webhook-secret.txt
+sudo chmod 0400 secrets/github-app.private-key.pem secrets/github-webhook-secret.txt
+```
+The image creates `/data` owned by uid 10001, so a fresh `bb-data` volume is writable. A volume created by an older
+image, or a bind mount, must be owned by uid 10001 too (e.g. `docker compose run --rm -u 0 bumblebee chown -R 10001 /data`).
+Compose pins the server to port 3000 (Caddy and the healthcheck dial it); don't set `BB_PORT` in `.env`.
 
 ## 4. Start
 ```sh

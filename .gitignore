@@ -2,6 +2,8 @@ node_modules
 vendor/pi-claude-code/dist
 *.sqlite*
 .env
+.env.*
+!.env.example
 /data
 secrets/
 .tools/
