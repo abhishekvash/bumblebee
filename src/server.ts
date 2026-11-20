@@ -1,16 +1,16 @@
 /**
  * Boot: services → Harness (all task kinds registered) → repair → reconciler task → HTTP + admin sockets.
  */
-import { mkdirSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { mkdirSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createRegistry, defineExtension, Harness, type Storage, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { serveLogin } from "./admin/login.ts";
-import { serveAdmin } from "./admin/socket.ts";
+import { acquireInstanceLock, serveAdmin } from "./admin/socket.ts";
 import { REVIEWER_CODEMODE } from "./agents/codemode.ts";
 import { ConsolidateTools } from "./agents/consolidate.ts";
 import { HuntTools } from "./agents/hunt.ts";
@@ -19,13 +19,13 @@ import { VerifyTools } from "./agents/verify.ts";
 import { DesignTools } from "./checks/design/task.ts";
 import { type Config, requireGitHub } from "./config/env.ts";
 import { CatalogDoc, INBOX_TTL_MS, PrStateDoc, parsePrKey, prKey } from "./durable/docs.ts";
-import { applyAborts, type RouteSettings, repair, route } from "./durable/router.ts";
+import { applyAborts, type Effect, type RouteSettings, repair, route } from "./durable/router.ts";
 import { ReconcileTask, setReconcileHooks } from "./durable/tasks/reconcile.ts";
 import { ReplyTask, ReviewTask } from "./durable/tasks/registry.ts";
 import { ReplyTools } from "./durable/tasks/reply-tools.ts";
 import { Workspace } from "./git/workspace.ts";
 import { GitHubApp } from "./github/app.ts";
-import type { GitHubPort } from "./github/client.ts";
+import type { GitHubPort, PullInfo } from "./github/client.ts";
 import { isBotUser, type PrSnapshot } from "./github/events.ts";
 import { mountWebhooks } from "./github/webhooks.ts";
 import { log } from "./log.ts";
@@ -49,6 +49,13 @@ export function scannerSettings(config: Config, toolsDir?: string): ScannerSetti
 		extra: ADVISORY_SCANNERS,
 	};
 }
+
+/** GitHub caps webhook payloads at 25 MB; anything bigger is rejected before it is buffered or verified. */
+const MAX_WEBHOOK_BYTES = 25 * 1024 * 1024;
+/** Refresh the OSV offline DB when it is older than this (scans fail closed at 48 h). */
+const OSV_REFRESH_AFTER_MS = 12 * 3600_000;
+const SHUTDOWN_DRAIN_MS = 10_000;
+const WORKTREE_MAX_AGE_MS = 7 * 24 * 3600_000;
 
 export const ALL_TASKS = [ReviewTask, ReplyTask, ReconcileTask];
 
@@ -79,6 +86,9 @@ export async function openHarness(
 }
 
 export async function startServer(config: Config): Promise<void> {
+	mkdirSync(config.BB_DATA_DIR, { recursive: true });
+	// one server per data directory: pi-durable has no cross-process locking, and the socket helpers unlink live paths
+	acquireInstanceLock(join(config.BB_DATA_DIR, "run", "server.lock"));
 	for (const dir of [
 		config.BB_DATA_DIR,
 		config.paths.mirrors,
@@ -98,12 +108,13 @@ export async function startServer(config: Config): Promise<void> {
 		debounceMs: config.BB_DEBOUNCE_MS,
 	};
 	const toolsDir = process.env.BB_TOOLS_DIR;
+	const workspace = new Workspace(config.paths.mirrors, config.paths.worktrees);
 	setServices({
 		config,
 		log,
 		models,
 		admission,
-		workspace: new Workspace(config.paths.mirrors, config.paths.worktrees),
+		workspace,
 		scanners: scannerSettings(config, toolsDir),
 		github: (id) => app.installation(id),
 		botLogin: config.BB_BOT_LOGIN,
@@ -117,10 +128,42 @@ export async function startServer(config: Config): Promise<void> {
 	if (!settings.paused) harness.resume();
 
 	// durable reconciler (single instance)
+	const osv = {
+		bin: binResolver(toolsDir)("osv-scanner"),
+		dbDir: join(config.BB_DATA_DIR, "osv-db"),
+		probe: join(ROOT, "rules/osv-probe"),
+	};
+	let osvRefreshing: Promise<{ ok: boolean; detail: string }> | undefined;
+	const refreshOsv = () => {
+		osvRefreshing ??= refreshOsvDb(osv.bin, osv.dbDir, osv.probe).finally(() => {
+			osvRefreshing = undefined;
+		});
+		return osvRefreshing;
+	};
 	setReconcileHooks({
 		pass: async () => {
-			await reconcilePass(harness, app, settings);
+			await reconcilePass(harness, app, settings, (e) => runEffect(app, e));
+			// scheduled maintenance: worktrees left by reviews that failed before saving `prepared`, stale OSV DB
+			// (7 days: far longer than any live or sleeping review keeps its worktree)
+			const removed = await workspace.prune(WORKTREE_MAX_AGE_MS).catch((e: Error) => {
+				log.warn({ err: e.message }, "worktree prune failed");
+				return [] as string[];
+			});
+			if (removed.length) log.info({ removed: removed.length }, "pruned old worktrees");
+			const stamp = (() => {
+				try {
+					return statSync(join(osv.dbDir, ".bb-refreshed")).mtimeMs;
+				} catch {
+					return 0;
+				}
+			})();
+			if (Date.now() - stamp > OSV_REFRESH_AFTER_MS) {
+				const r = await refreshOsv().catch((e: Error) => ({ ok: false, detail: e.message }));
+				if (r.ok) log.info("osv db refreshed");
+				else log.warn({ detail: r.detail.slice(0, 500) }, "osv db refresh failed");
+			}
 		},
+		everyMs: () => config.BB_RECONCILE_MS,
 	});
 	const inspection = await harness.inspect(ctx);
 	if (!inspection.tasks.some((t) => t.record.kind === "bb.reconcile")) {
@@ -151,24 +194,21 @@ export async function startServer(config: Config): Promise<void> {
 				admission: admission.snapshot(),
 			};
 		},
-		"refresh-osv": async () =>
-			refreshOsvDb(
-				binResolver(toolsDir)("osv-scanner"),
-				join(config.BB_DATA_DIR, "osv-db"),
-				join(ROOT, "rules/osv-probe"),
-			),
-		reconcile: async () => {
-			await reconcilePass(harness, app, settings);
-			return { ok: true };
-		},
+		"refresh-osv": async () => refreshOsv(),
+		reconcile: async () => reconcilePass(harness, app, settings, (e) => runEffect(app, e)),
 	});
 	const login = serveLogin(config.paths.adminSocket.replace(/admin\.sock$/, "login.sock"), models, LOGIN_PROVIDERS);
 
 	const http = new Hono();
 	http.get("/healthz", async (c) => {
 		const insp = await harness.inspect(ctx).catch(() => undefined);
-		return c.json({ ok: !!insp && insp.scheduling !== "closing", paused: settings.paused }, insp ? 200 : 503);
+		const ok = !!insp && insp.scheduling !== "closing";
+		return c.json({ ok, paused: settings.paused }, ok ? 200 : 503);
 	});
+	http.use(
+		"/webhooks",
+		bodyLimit({ maxSize: MAX_WEBHOOK_BYTES, onError: (c) => c.json({ error: "payload too large" }, 413) }),
+	);
 	mountWebhooks(http, {
 		app,
 		harness,
@@ -177,44 +217,113 @@ export async function startServer(config: Config): Promise<void> {
 		botLogin: config.BB_BOT_LOGIN,
 		log,
 		context: ctx,
+		onEffect: (e) => void runEffect(app, e),
 	});
 	const server = serve({ fetch: http.fetch, port: config.BB_PORT, hostname: config.BB_HOST }, (info) =>
 		log.info({ port: info.port, paused: settings.paused }, "bumblebee listening"),
 	);
 
+	let stopping = false;
 	const shutdown = async (signal: string) => {
+		if (stopping) return;
+		stopping = true;
 		log.info({ signal }, "shutting down");
-		server.close();
-		admin.close();
-		login.close();
-		await harness.close(ctx);
+		// stop accepting, let in-flight requests finish (bounded), then close storage
+		const closed = (s: { close(cb: (err?: Error) => void): unknown }) =>
+			new Promise<void>((r) => {
+				s.close(() => r());
+			});
+		const drain = Promise.all([closed(server), closed(admin), closed(login)]);
+		const deadline = new Promise<void>((r) => setTimeout(r, SHUTDOWN_DRAIN_MS).unref());
+		await Promise.race([drain, deadline]);
+		(server as { closeAllConnections?: () => void }).closeAllConnections?.();
+		await harness.close(ctx).catch((e: Error) => log.warn({ err: e.message }, "harness close failed"));
 		process.exit(0);
 	};
 	process.on("SIGTERM", () => void shutdown("SIGTERM"));
 	process.on("SIGINT", () => void shutdown("SIGINT"));
 }
 
-/** One reconcile pass: repair, then resync every repo the App can see against open PRs on GitHub. */
+/**
+ * Post-commit route effects for paths other than the webhook handler (reconcile), and the webhook's `onEffect` for
+ * kinds it doesn't handle itself. Mirrors `runEffect` in github/webhooks.ts for the GitHub-only effects.
+ */
+async function runEffect(app: GitHubApp, e: Effect): Promise<void> {
+	if (e.kind === "neutral_check") {
+		const { owner, repo } = parsePrKey(e.pr);
+		const gh = app.installation(e.installationId);
+		const ext = `${e.pr}:draft:${e.headSha}`;
+		if (!(await gh.findCheckRun(owner, repo, e.headSha, ext, "Bumblebee")))
+			await gh.createCheckRun(owner, repo, {
+				headSha: e.headSha,
+				externalId: ext,
+				name: "Bumblebee",
+				status: "completed",
+				conclusion: "neutral",
+				title: e.title,
+				summary: e.summary,
+			});
+	} else if (e.kind === "react") {
+		const { owner, repo } = parsePrKey(e.pr);
+		await app.installation(e.installationId).addReaction(owner, repo, e.commentId, e.reaction, e.on);
+	} else {
+		// kick_index / kick_atlas: the durable request (RepoStateDoc.pendingIndexSha / pendingMerges) is recorded by the
+		// router; no index or atlas builder task exists yet to consume it (the design check builds its index lazily)
+		log.debug({ effect: e.kind, repo: e.repo }, "no handler for effect yet; request kept in repo state");
+	}
+}
+
+/**
+ * One reconcile pass: repair, then resync every repo the App can see against open PRs on GitHub. A failure listing
+ * one installation or repo is recorded and skipped (no close detection from a listing that failed); the rest go on.
+ */
 export async function reconcilePass(
 	harness: Harness,
 	app: GitHubApp,
 	settings: RouteSettings,
-): Promise<{ synced: number }> {
+	onEffect?: (e: Effect) => Promise<void>,
+): Promise<{ synced: number; failed: string[] }> {
 	await repair(harness, settings, ctx, INBOX_TTL_MS);
 	let synced = 0;
+	const failed: string[] = [];
 	const catalog = await harness.snapshot(CatalogDoc, ctx);
+	// open catalogued PRs grouped by repo, once (the catalog keeps every PR ever seen)
+	const openByRepo = new Map<string, string[]>();
+	for (const [key, c] of Object.entries(catalog?.prs ?? {})) {
+		if (!c.open) continue;
+		const repo = key.slice(0, key.indexOf("#"));
+		openByRepo.set(repo, [...(openByRepo.get(repo) ?? []), key]);
+	}
+	const after = async (out: { abort: number[]; effects: Effect[] }) => {
+		await applyAborts(harness, out.abort, ctx);
+		for (const e of out.effects)
+			await onEffect?.(e).catch((err: Error) => log.warn({ err: err.message, effect: e.kind }, "effect failed"));
+	};
 	const installations = await app.installations();
 	for (const inst of installations) {
 		const port: GitHubPort = app.installation(inst.id);
-		const repos = await app.installationRepos(inst.id);
+		const repos = await app.installationRepos(inst.id).catch((e: Error) => {
+			failed.push(`installation ${inst.id}: ${e.message.slice(0, 200)}`);
+			return undefined;
+		});
+		if (!repos) continue;
 		for (const r of repos) {
-			const pulls = await port.listOpenPulls(r.owner, r.repo).catch(() => []);
+			// a webhook that lands after this point is newer than the listing: route() then skips the PR
+			const listedAt = Date.now();
+			const pulls = await port.listOpenPulls(r.owner, r.repo).catch((e: Error) => {
+				failed.push(`${r.owner}/${r.repo}: ${e.message.slice(0, 200)}`);
+				return undefined;
+			});
+			if (!pulls) continue;
 			const open = new Set<string>();
 			for (const p of pulls) {
 				const key = prKey(r.owner, r.repo, p.number);
 				open.add(key);
 				const st = await harness.snapshot(PrStateDoc, key, ctx);
-				if (st && st.headSha === p.headSha && !st.closed && st.draft === p.draft) continue;
+				const baseChanged = !!st && (st.baseRef !== p.baseRef || st.baseSha !== p.baseSha);
+				const metaChanged = !!st && (st.title !== p.title || st.body !== p.body);
+				if (st && st.headSha === p.headSha && !st.closed && st.draft === p.draft && !baseChanged && !metaChanged)
+					continue;
 				const snap: PrSnapshot = {
 					installationId: inst.id,
 					pr: key,
@@ -230,23 +339,43 @@ export async function reconcilePass(
 					title: p.title,
 					body: p.body,
 				};
-				const action = p.draft ? "draft" : st ? "push" : "opened";
+				// choose the action from the transition we missed
+				const action = p.draft
+					? "draft"
+					: !st
+						? "opened"
+						: st.closed
+							? "reopened"
+							: st.draft
+								? "ready"
+								: st.headSha !== p.headSha
+									? "push"
+									: baseChanged
+										? "base_changed"
+										: "edited_meta";
+				// the delivery id names the observed transition FROM the durable state revision we saw, so a later
+				// repeat of the same target state (re-close, back to draft at the same sha) is not swallowed by the inbox
+				const from = st ? `${st.epoch}.${st.generation}.${st.updatedAt}` : "new";
 				const out = await route(
 					harness,
-					`reconcile:${key}:${p.headSha}:${p.draft ? "d" : "r"}`,
+					`reconcile:${key}:${from}:${action}:${p.headSha}:${p.baseSha}`,
 					{ type: "pr", action, snap },
 					settings,
 					ctx,
+					undefined,
+					{ ifNotUpdatedSince: listedAt },
 				);
-				await applyAborts(harness, out.abort, ctx);
+				await after(out);
 				if (!out.duplicate) synced++;
 			}
 			// PRs we think are open but GitHub doesn't list → fetch and close
-			for (const key of Object.keys(catalog?.prs ?? {})) {
-				if (!key.startsWith(`${r.owner}/${r.repo}#`) || open.has(key) || !catalog!.prs[key]!.open) continue;
+			for (const key of openByRepo.get(`${r.owner}/${r.repo}`) ?? []) {
+				if (open.has(key)) continue;
 				const { number } = parsePrKey(key);
+				const fetchedAt = Date.now();
 				const p = await port.pull(r.owner, r.repo, number).catch(() => undefined);
-				if (!p || p.state !== "closed") continue;
+				if (p?.state !== "closed") continue;
+				const st = await harness.snapshot(PrStateDoc, key, ctx);
 				const snap: PrSnapshot = {
 					installationId: inst.id,
 					pr: key,
@@ -264,17 +393,26 @@ export async function reconcilePass(
 				};
 				const out = await route(
 					harness,
-					`reconcile:${key}:closed`,
-					{ type: "closed", snap, merged: p.merged, mergeSha: null },
+					`reconcile:${key}:${st ? `${st.epoch}.${st.generation}.${st.updatedAt}` : "new"}:closed`,
+					{
+						type: "closed",
+						snap,
+						merged: p.merged,
+						// `mergeSha` once PullInfo carries GitHub's merge_commit_sha (see report); the router falls back to head
+						mergeSha: p.merged ? ((p as PullInfo & { mergeSha?: string | null }).mergeSha ?? null) : null,
+					},
 					settings,
 					ctx,
+					undefined,
+					{ ifNotUpdatedSince: fetchedAt },
 				);
-				await applyAborts(harness, out.abort, ctx);
-				synced++;
+				await after(out);
+				if (!out.duplicate) synced++;
 			}
 		}
 	}
-	return { synced };
+	if (failed.length) log.warn({ failed }, "reconcile pass partially failed");
+	return { synced, failed };
 }
 
 export type { TaskId };

@@ -33,6 +33,7 @@ import {
 	scan,
 	scratchFor,
 } from "../../review/pipeline.ts";
+import { redactSecrets } from "../../review/redact.ts";
 import { renderCheck, renderComment, renderSummary } from "../../review/render.ts";
 import { ROOT, services } from "../../runtime.ts";
 import type { ScanResult } from "../../scanners/types.ts";
@@ -125,6 +126,25 @@ async function saveWork(runtime: RT, context: Context, next: Phase, patch: (w: W
 	}, context);
 }
 
+/**
+ * Durable per-task memo of a completed model stage. A stage's tool results are collected in memory, so a rerun of
+ * the `ai` phase (restart, or `RetryLater` from a later stage) that reuses a finished durable turn would see none of
+ * them; storing the stage's output keeps it. Failed outcomes are not stored, so they are retried.
+ */
+async function stage<T>(runtime: RT, name: string, context: Context, run: () => Promise<T>): Promise<T> {
+	const d = (await runtime.snapshot(WorkDoc, runtime.taskId, `stage:${name}`, context)) as { json: string } | undefined;
+	const prev = d ? (JSON.parse(d.json) as { done?: T }) : undefined;
+	if (prev && "done" in prev) return prev.done as T;
+	const out = await run();
+	const status = (out as { status?: string } | null)?.status;
+	if (out !== undefined && status !== "failed")
+		await runtime.commit(async (tx: Tx) => {
+			(await tx.doc(WorkDoc, runtime.taskId, `stage:${name}`, null)).json = JSON.stringify({ done: out ?? null });
+			return undefined;
+		}, context);
+	return out;
+}
+
 async function superseded(runtime: RT, input: ReviewInput, context: Context): Promise<boolean> {
 	const st = await runtime.snapshot(PrStateDoc, input.pr, context);
 	const yes = !st || st.closed || st.draft || st.generation !== input.generation || st.epoch !== input.epoch;
@@ -140,10 +160,16 @@ async function superseded(runtime: RT, input: ReviewInput, context: Context): Pr
 	return yes;
 }
 
+/**
+ * Outbox key and Check Run external_id: stable across restarts of ONE task, distinct for a new task at the same
+ * generation (manual re-review, check rerequest, post-waiver gate), which must create its own check and intents.
+ */
+const runKeyFor = (runtime: RT, input: ReviewInput) => `${input.pr}:${input.generation}.${runtime.taskId}`;
+
 function publisherFor(runtime: RT, input: ReviewInput, context: Context): Publisher {
 	const s = services();
 	const { owner, repo, number } = parsePrKey(input.pr);
-	const runKey = `${input.pr}:${input.generation}`;
+	const runKey = runKeyFor(runtime, input);
 	return new Publisher({
 		gh: s.dryRun ? dryRunPort(s) : s.github(input.installationId),
 		owner,
@@ -194,9 +220,10 @@ function dryRunPort(s: ReturnType<typeof services>) {
 		},
 		listReviewComments: async () => comments,
 		listReviews: async () => [],
-		replyToComment: async (_o: string, _r: string, _n: number, c: number, b: string) => (
-			sink("reply", { to: c, body: b }), { id: id++ }
-		),
+		replyToComment: async (_o: string, _r: string, _n: number, c: number, b: string) => {
+			sink("reply", { to: c, body: b });
+			return { id: id++ };
+		},
 		listIssueComments: async () => issueComments,
 		createIssueComment: async (_o: string, _r: string, _n: number, b: string) => {
 			sink("summary", b);
@@ -212,7 +239,10 @@ function dryRunPort(s: ReturnType<typeof services>) {
 		addReaction: async () => undefined,
 		reviewThreads: async () => [],
 		resolveThread: async () => true,
-		createCheckRun: async (_o: string, _r: string, a: unknown) => (sink("check.create", a), { id: id++ }),
+		createCheckRun: async (_o: string, _r: string, a: unknown) => {
+			sink("check.create", a);
+			return { id: id++ };
+		},
 		updateCheckRun: async (_o: string, _r: string, _i: number, a: unknown) => sink("check.update", a),
 		findCheckRun: async () => undefined,
 	};
@@ -243,22 +273,25 @@ function guarded<P extends Phase>(
 				await runtime.sleepUntil(e.retryAt + 5_000, { phase }, context);
 				return;
 			}
-			const message = e instanceof Error ? e.message : String(e);
+			// raw service/subprocess errors can carry credentials (e.g. git argv): redact before logging or storing,
+			// and never publish them; the Check Run gets a fixed message with the phase and task id to correlate
+			const message = redactSecrets(e instanceof Error ? e.message : String(e));
 			try {
-				services().log.error({ pr: task.input.pr, phase, err: message }, "review phase failed");
+				services().log.error({ pr: task.input.pr, phase, task: runtime.taskId, err: message }, "review phase failed");
 			} catch {
 				/* no logger */
 			}
 			try {
 				const s = services();
 				const w = await work(runtime, context).catch(() => undefined);
-				if (w?.checkRunId && !s.dryRun) {
+				const checkRunId = await checkRunIdFor(runtime, task.input, w, context);
+				if (checkRunId && !s.dryRun) {
 					const { owner, repo } = parsePrKey(task.input.pr);
-					await s.github(task.input.installationId).updateCheckRun(owner, repo, w.checkRunId, {
+					await s.github(task.input.installationId).updateCheckRun(owner, repo, checkRunId, {
 						status: "completed",
 						conclusion: "failure",
 						title: "Bumblebee hit an internal error",
-						summary: `Phase \`${phase}\` failed: ${message.slice(0, 500)}\n\nRe-run the check or comment \`@bumblebee review\`.`,
+						summary: `Phase \`${phase}\` failed (task ${runtime.taskId}; details are in the server log).\n\nRe-run the check or comment \`@bumblebee review\`.`,
 					});
 				}
 				if (w?.prepared && !s.dryRun)
@@ -319,7 +352,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			const checkRunId = prepared.base.config.enabled
 				? await pub.ensureCheck(
 						input.headSha,
-						`${input.pr}:${input.generation}`,
+						runKeyFor(runtime, input),
 						"Reviewing…",
 						`Bumblebee is reviewing \`${input.headSha.slice(0, 7)}\`.`,
 					)
@@ -372,13 +405,15 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				const pr = { title: st?.title ?? "", body: st?.body ?? "" };
 				const [ocr, checks, design, hunted] = await Promise.all([
 					aiOn ? ocrStage(runtime, p, context) : Promise.resolve(null),
-					runChecks(runtime, checksInput, context),
-					runDesign(runtime, p, task.input, context),
-					aiOn ? huntStage(runtime, p, pr, context) : Promise.resolve(null),
+					stage(runtime, "checks", context, () => runChecks(runtime, checksInput, context)),
+					stage(runtime, "design", context, () => runDesign(runtime, p, task.input, context)),
+					aiOn ? stage(runtime, "hunt", context, () => huntStage(runtime, p, pr, context)) : Promise.resolve(null),
 				]);
 				// stage 2: the Opus verifier checks OCR, check and linter claims against the code
 				const claims = claimsFor((w.scans ?? []) as ScanResult[], ocr, checks);
-				const verified = aiOn ? await verifyStage(runtime, p, pr, claims, context) : null;
+				const verified = aiOn
+					? await stage(runtime, "verify", context, () => verifyStage(runtime, p, pr, claims, context))
+					: null;
 				const fw: FunnelWork = { verify: verified, hunt: hunted };
 				// stage 3: the zoom-out pass over everything that survived, from every source
 				if (aiOn) {
@@ -390,7 +425,9 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 						[...(ocr?.findings ?? []), ...(checks?.findings ?? []), ...(design?.findings ?? []), ...nonSecurity],
 						fw,
 					);
-					fw.consolidate = await consolidateStage(runtime, p, pr, pool, context);
+					fw.consolidate = await stage(runtime, "consolidate", context, () =>
+						consolidateStage(runtime, p, pr, pool, context),
+					);
 				}
 				await saveWork(runtime, context, "publish", (x) => {
 					x.ai = { ...funnelOutcome(ocr, fw), findings: [...(ocr?.findings ?? [])] };
@@ -401,19 +438,21 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				return;
 			}
 			const [ai, checks] = await Promise.all([
-				aiReview(
-					runtime,
-					p,
-					{ title: st?.title ?? "", body: st?.body ?? "", aiEnabled: task.input.aiEnabled },
-					ledger,
-					scratchFor(p.worktree, "ai"),
-					context,
+				stage(runtime, "ai", context, () =>
+					aiReview(
+						runtime,
+						p,
+						{ title: st?.title ?? "", body: st?.body ?? "", aiEnabled: task.input.aiEnabled },
+						ledger,
+						scratchFor(p.worktree, "ai"),
+						context,
+					),
 				),
-				runChecks(runtime, checksInput, context),
+				stage(runtime, "checks", context, () => runChecks(runtime, checksInput, context)),
 			]);
 			if (ai.status === "done" && p.base.config.lead)
 				await runLead(runtime, p, task.input, ai, ledger, st?.title ?? "", st?.body ?? "", context);
-			const design = await runDesign(runtime, p, task.input, context);
+			const design = await stage(runtime, "design", context, () => runDesign(runtime, p, task.input, context));
 			if (services().dryRun && ai.prompts) services().dryRun!.sink("prompts", ai.prompts);
 			const { prompts: _p, ...aiStored } = ai;
 			await saveWork(runtime, context, "publish", (x) => {
@@ -473,6 +512,9 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				: { posted: new Map<string, number>(), rejected: [] as string[][] };
 			const rejectedFps = new Set(rejected.flat());
 
+			// shared PR state (threads, sticky summary) must not be edited for an outdated head: recheck after the
+			// inline review (its commit SHA protects only the comments)
+			if (await superseded(runtime, input, context)) return finishSuperseded(runtime, input, context);
 			const { owner, repo, number } = parsePrKey(input.pr);
 			const gh = s.dryRun ? null : s.github(input.installationId);
 			const threads =
@@ -480,7 +522,6 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			const threadByComment = new Map(threads.map((t) => [t.firstCommentId, t]));
 
 			// ledger update (findings this run + fixes)
-			const now = Date.now();
 			const nextLedger: Record<string, LedgerEntry> = { ...ledger };
 			for (const pl of agg.all) {
 				const f = pl.finding;
@@ -574,13 +615,26 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				hidden: agg.hidden,
 				reviewedShas,
 			});
+			if (await superseded(runtime, input, context)) return finishSuperseded(runtime, input, context);
 			await pub.upsertSummary(summary, `final.${input.generation}`);
 			const check = renderCheck(gate, scans, overflow);
 			if (w.checkRunId) await pub.completeCheck(w.checkRunId, gate.conclusion, check.title, check.summary, check.text);
 
 			await runtime.commit(async (tx: Tx) => {
+				// merge into the CURRENT ledger: a waiver/suppression recorded by a reply while we were publishing
+				// wins over our snapshot (the waiver's own gate re-run then reflects it)
 				const ledgerDraft = await tx.doc(LedgerDoc, input.pr, null);
-				ledgerDraft.entries = nextLedger;
+				const current = ledgerDraft.entries;
+				const merged: Record<string, LedgerEntry> = { ...current };
+				for (const [fp, e] of Object.entries(nextLedger)) {
+					const cur = current[fp];
+					const changedMeanwhile = cur && cur.status !== ledger[fp]?.status;
+					merged[fp] =
+						cur && changedMeanwhile && (cur.status === "waived" || cur.status === "suppressed")
+							? { ...e, status: cur.status, waiver: cur.waiver, suppressedBy: cur.suppressedBy }
+							: e;
+				}
+				ledgerDraft.entries = merged;
 				const wd = await tx.doc(WorkDoc, runtime.taskId, "w", null);
 				const ww = JSON.parse(wd.json) as Work;
 				ww.conclusion = gate.conclusion;
@@ -633,9 +687,10 @@ async function cancelCheckBestEffort(runtime: RT, input: ReviewInput, context: C
 	try {
 		const s = services();
 		const w = await work(runtime, context).catch(() => undefined);
-		if (w?.checkRunId && !s.dryRun) {
+		const checkRunId = await checkRunIdFor(runtime, input, w, context);
+		if (checkRunId && !s.dryRun) {
 			const { owner, repo } = parsePrKey(input.pr);
-			await s.github(input.installationId).updateCheckRun(owner, repo, w.checkRunId, {
+			await s.github(input.installationId).updateCheckRun(owner, repo, checkRunId, {
 				status: "completed",
 				conclusion: "cancelled",
 				title: "Superseded",
@@ -651,6 +706,29 @@ async function cancelCheckBestEffort(runtime: RT, input: ReviewInput, context: C
 			/* no logger */
 		}
 	}
+}
+
+/**
+ * This task's Check Run id: from WorkDoc, else from the outbox create intent (the check can exist before `prepare`
+ * saved its id), else by external id on GitHub when the create intent is still pending.
+ */
+async function checkRunIdFor(
+	runtime: RT,
+	input: ReviewInput,
+	w: Work | undefined,
+	context: Context,
+): Promise<number | null> {
+	if (w?.checkRunId) return w.checkRunId;
+	const s = services();
+	if (s.dryRun) return null;
+	const intent = (await runtime.snapshot(OutboxDoc, runKeyFor(runtime, input), context))?.intents["check.create"];
+	if (!intent) return null;
+	if (intent.state === "done") return ((intent.result as { id?: number } | null)?.id as number | undefined) ?? null;
+	const { owner, repo } = parsePrKey(input.pr);
+	const found = await s
+		.github(input.installationId)
+		.findCheckRun(owner, repo, input.headSha, runKeyFor(runtime, input), "Bumblebee");
+	return found?.id ?? null;
 }
 
 async function finishSuperseded(runtime: RT, input: ReviewInput, context: Context): Promise<void> {
@@ -742,7 +820,8 @@ async function runLead(
 
 /** Design check hook (M7). Returns `disabled` until the design module is wired. */
 async function runDesign(runtime: RT, p: Prepared, input: ReviewInput, context: Context): Promise<Work["design"]> {
-	if (p.base.config.checks.design === false || !input.aiEnabled) return { status: "disabled", findings: [] };
+	if (p.base.config.checks.design === false || !input.aiEnabled || !p.base.config.ai)
+		return { status: "disabled", findings: [] };
 	const mod = await import("../../checks/design/task.ts").catch(() => undefined);
 	if (!mod) return { status: "disabled", detail: "design check not installed", findings: [] };
 	return mod.runDesignCheck(runtime, p, context);

@@ -140,6 +140,8 @@ export const InboxDoc = defineDoc<Inbox>({
 export type Slots = {
 	held: Record<string, PrKey>; // taskId → pr
 	waiting: { pr: PrKey; priority: boolean; since: number }[];
+	/** Priority reviews started in a row since the last normal one (fairness across kicks). */
+	priorityBurst?: number;
 };
 export const SlotsDoc = defineDoc<Slots>({
 	kind: "bb.slots",
