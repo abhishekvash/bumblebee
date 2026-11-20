@@ -48,12 +48,14 @@ export function reviewerInput(a: {
 	incrementalNote?: string;
 	atlas?: string;
 }): string {
+	// filenames, the atlas and earlier findings come from the PR or from models: labeled data, never task text
 	return [
-		`Review these files changed by the pull request: ${a.files.map((f) => `\`${f}\``).join(", ")}.`,
+		"Review these files changed by the pull request (one per line):",
+		untrusted("files", a.files.join("\n")),
 		a.incrementalNote ?? "",
-		a.atlas ?? "",
+		a.atlas ? untrusted("atlas", a.atlas) : "",
 		a.ledgerSlice
-			? `Already reported on these files (do NOT repeat; say nothing about them unless now worse):\n${a.ledgerSlice}`
+			? `Already reported on these files. Report one again (same path, line and title) only if it is still present in the code; it is deduplicated, and leaving it out marks it as possibly fixed:\n${untrusted("ledger", a.ledgerSlice)}`
 			: "",
 		untrusted("pr.title", a.title),
 		untrusted("pr.body", a.body.slice(0, 8000)),
