@@ -12,6 +12,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { MemoryStorage } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { loadConfig } from "./config/env.ts";
 import { parsePrKey } from "./durable/docs.ts";
 import { route } from "./durable/router.ts";
@@ -76,6 +77,11 @@ export async function dryRun(
 		cloneUrl?: string;
 		/** Review a local git repo instead of a GitHub PR: `main` is the base, `refs/pull/1/head` the change. */
 		local?: { dir: string; title: string; body: string };
+		/**
+		 * Keep durable state in this SQLite file instead of memory. Rerunning with the same file resumes an unfinished
+		 * review (finished phases, Opus conversations and OCR results are reused) instead of starting over.
+		 */
+		state?: string;
 	},
 ): Promise<{ capture: DryRunCapture; result: unknown }> {
 	const { owner, repo, number } = parsePrKey(prArg);
@@ -120,8 +126,17 @@ export async function dryRun(
 		settings,
 		dryRun: { showPrompt: opts.showPrompt, sink: (event, data) => capture.push({ event, data }) },
 	});
-	const harness = await openHarness(new MemoryStorage(), models);
+	const storage = opts.state ? await openNodeSqliteStorage(opts.state) : new MemoryStorage();
+	const harness = await openHarness(storage, models);
 	harness.resume();
+	const { PrStateDoc } = await import("./durable/docs.ts");
+	const unfinished = opts.state ? (await harness.snapshot(PrStateDoc, prArg, ctx))?.active?.taskId : undefined;
+	if (unfinished) {
+		if (!opts.quiet) console.error(`resuming unfinished review task ${unfinished} from ${opts.state}`);
+		const settled = await harness.waitForTask(unfinished as never, ctx);
+		await harness.close(ctx);
+		return { capture, result: settled.state.outcome };
+	}
 	const p = await gh.pull(owner, repo, number);
 	const out = await route(
 		harness,

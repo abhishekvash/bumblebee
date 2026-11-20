@@ -52,7 +52,7 @@ async function main(): Promise<void> {
 			const pr = args.find((a) => !a.startsWith("--"));
 			if (!pr || !args.includes("--dry-run"))
 				throw new Error(
-					"usage: bumblebee review <owner/repo#n> --dry-run [--at <sha>] [--local <git dir> --title <t> --body-file <f>] [--out <file.md>] [--show-prompt] [--no-ai] [--json]",
+					"usage: bumblebee review <owner/repo#n> --dry-run [--at <sha>] [--local <git dir> --title <t> --body-file <f>] [--state <file.sqlite>] [--out <file.md>] [--show-prompt] [--no-ai] [--json]",
 				);
 			const { dryRun } = await import("./dryrun.ts");
 			const flag = (k: string) => (args.includes(k) ? args[args.indexOf(k) + 1] : undefined);
@@ -65,6 +65,7 @@ async function main(): Promise<void> {
 				noAi: args.includes("--no-ai"),
 				...(at ? { at } : {}),
 				...(local ? { local: { dir: local, title: flag("--title") ?? "Local review", body } } : {}),
+				...(flag("--state") ? { state: flag("--state")! } : {}),
 			});
 			const outFile = flag("--out");
 			if (outFile) {

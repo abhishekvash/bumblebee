@@ -12,6 +12,8 @@ export type OcrReviewOutcome = {
 	detail?: string;
 	/** The model's usage limit cut the review short; callers retry later instead of trusting a partial result. */
 	quota?: boolean;
+	/** OCR session this run resumed (its finished file groups were reused). */
+	resumedFrom?: string;
 	findings: Finding[];
 	tokens: number;
 	seconds: number;
@@ -51,8 +53,71 @@ export async function ocrReview(a: {
 	background?: string;
 	concurrency?: number;
 	timeoutMin?: number;
+	/** Reuse an earlier OCR session for the same range and model (crash/restart recovery). Default true. */
+	resume?: boolean;
 }): Promise<OcrReviewOutcome> {
 	const t0 = Date.now();
+	const prior = a.resume === false ? undefined : await resumableSession(a.bin, a.worktree, a.from, a.to, a.model);
+	if (prior) {
+		const r = await runOcr(a, prior);
+		// OCR refuses a resume whose inputs changed (rules, provider, model, diff); then run fresh
+		if (r.status !== "failed") return { ...r, resumedFrom: prior, seconds: Math.round((Date.now() - t0) / 1000) };
+	}
+	const r = await runOcr(a, undefined);
+	return { ...r, seconds: Math.round((Date.now() - t0) / 1000) };
+}
+
+/**
+ * The newest saved OCR session for this worktree, range and model that a crash or restart left behind: unfinished, or
+ * finished within the last 2 hours (Bumblebee may have died after OCR finished but before it saved the result). An
+ * older finished session is not reused, so a deliberate re-review hours later gets a fresh look. OCR keys sessions by
+ * the repo's real path (on macOS /tmp is /private/tmp), so the worktree path is resolved first.
+ */
+export async function resumableSession(
+	bin: string,
+	worktree: string,
+	from: string,
+	to: string,
+	model: string | undefined,
+): Promise<string | undefined> {
+	const repo = await fs.realpath(worktree).catch(() => worktree);
+	const r = await exec(bin, ["session", "list", "--repo", repo, "--json", "--limit", "20"], {
+		cwd: worktree,
+		timeoutMs: 30_000,
+	});
+	if (r.code !== 0) return undefined;
+	try {
+		const sessions = JSON.parse(r.stdout) as {
+			session_id: string;
+			diff_from?: string;
+			diff_to?: string;
+			model?: string;
+			completed_files?: number;
+			end_time?: string;
+			aborted?: boolean;
+		}[];
+		const recent = (s: { end_time?: string; aborted?: boolean }) => {
+			const end = Date.parse(s.end_time ?? "");
+			const unfinished = s.aborted || !Number.isFinite(end) || end <= 0;
+			return unfinished || Date.now() - end < 2 * 3600_000;
+		};
+		return sessions.find(
+			(s) =>
+				s.diff_from === from &&
+				s.diff_to === to &&
+				(!model || s.model === model) &&
+				(s.completed_files ?? 0) > 0 &&
+				recent(s),
+		)?.session_id;
+	} catch {
+		return undefined;
+	}
+}
+
+async function runOcr(
+	a: Parameters<typeof ocrReview>[0],
+	resume: string | undefined,
+): Promise<Omit<OcrReviewOutcome, "seconds">> {
 	await fs.mkdir(a.scratch, { recursive: true });
 	const rule = join(a.scratch, "ocr-review-rule.json");
 	await fs.writeFile(rule, a.baseRuleJson ?? JSON.stringify({ rules: [] }));
@@ -79,6 +144,7 @@ export async function ocrReview(a: {
 		...(a.effort ? ["--effort", a.effort] : []),
 		...(a.exclude.length ? ["--exclude", a.exclude.join(",")] : []),
 		...(a.background ? ["--background", a.background.slice(0, 4000)] : []),
+		...(resume ? ["--resume", resume] : []),
 	];
 	// session-id routes each OCR conversation to one ChatGPT backend so its growing prefix stays cached (OCR issue
 	// #1845 / PR #1944, unmerged as of 1.13.13). Measured on one PR: 12% → 89% cached input. OCR merges env headers
@@ -88,13 +154,12 @@ export async function ocrReview(a: {
 		timeoutMs: timeoutMin > 0 ? (timeoutMin + 5) * 60_000 : 6 * 3600_000,
 		env: { OCR_LLM_EXTRA_HEADERS: process.env.OCR_LLM_EXTRA_HEADERS ?? "session-id={ocr_session_key}" },
 	});
-	const seconds = Math.round((Date.now() - t0) / 1000);
 	let d: { status?: string; comments?: OcrComment[]; summary?: { total_tokens?: number } };
 	try {
 		d = JSON.parse(r.stdout);
 	} catch {
 		const why = r.spawnError ?? tail(r.stderr || r.stdout);
-		return { status: "failed", detail: `ocr review failed (exit ${r.code}): ${why}`, findings: [], tokens: 0, seconds };
+		return { status: "failed", detail: `ocr review failed (exit ${r.code}): ${why}`, findings: [], tokens: 0 };
 	}
 	const findings = ocrFindings(d.comments ?? []);
 	const quota = /usage limit|rate limit|quota/i.test(r.stdout + r.stderr) && d.status !== "complete";
@@ -107,7 +172,6 @@ export async function ocrReview(a: {
 		...(quota ? { quota: true } : {}),
 		findings,
 		tokens: d.summary?.total_tokens ?? 0,
-		seconds,
 	};
 }
 
