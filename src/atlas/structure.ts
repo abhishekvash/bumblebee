@@ -201,7 +201,10 @@ export async function buildImportGraph(mirror: string, sha: string, maxFiles = 2
 	);
 	const importedBy: Record<string, string[]> = Object.create(null);
 	for (const [f, ds] of Object.entries(imports))
-		for (const d of ds) (importedBy[d] = Object.hasOwn(importedBy, d) ? importedBy[d]! : []).push(f);
+		for (const d of ds) {
+			if (!Object.hasOwn(importedBy, d)) importedBy[d] = [];
+			importedBy[d]!.push(f);
+		}
 	return { sha, imports, importedBy };
 }
 
