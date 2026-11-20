@@ -59,7 +59,9 @@ export async function related(root: string, claimPath: string, other: string): P
 	if (a === b) return true;
 	const read = (p: string) => fs.readFile(join(root, p), "utf8").catch(() => "");
 	const [ta, tb] = await Promise.all([read(a), read(b)]);
-	return (stem(b).length > 2 && ta.includes(stem(b))) || (stem(a).length > 2 && tb.includes(stem(a)));
+	const mentions = (text: string, s: string) =>
+		s.length >= 4 && new RegExp(`\\b${s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(text);
+	return mentions(ta, stem(b)) || mentions(tb, stem(a));
 }
 
 /** Split evidence into quotes that match text the conversation read, and quotes that don't. */

@@ -283,7 +283,10 @@ export async function verifyClaims(
 					// a refutation needs a checked quote from the claim's file or a file it is connected to
 					const relevant: Evidence[] = [];
 					for (const ev of valid) if (await related(a.worktree, item.f.path, ev.path)) relevant.push(ev);
-					if (status === "refuted" && relevant.length === 0) {
+					// a duplicate is not a refutation: it stays visible and the consolidator merges it
+					if (status === "refuted" && raw.refutation === "duplicate_of")
+						status = raw.reach ? "confirmed" : "unverified";
+					else if (status === "refuted" && relevant.length === 0) {
 						status = "unverified";
 						out.invalidRefutations++;
 					}
