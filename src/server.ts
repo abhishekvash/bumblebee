@@ -11,6 +11,7 @@ import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { serveLogin } from "./admin/login.ts";
 import { serveAdmin } from "./admin/socket.ts";
+import { REVIEWER_CODEMODE } from "./agents/codemode.ts";
 import { ReviewerTools } from "./agents/tools.ts";
 import { DesignTools } from "./checks/design/task.ts";
 import { type Config, requireGitHub } from "./config/env.ts";
@@ -56,6 +57,7 @@ export async function openHarness(
 	registry.install(defineExtension({ name: "bb.tasks", tasks: ALL_TASKS }));
 	// tool extensions are selected per conversation by name and resolved against this registry
 	registry.install(ReviewerTools);
+	registry.install(REVIEWER_CODEMODE);
 	registry.install(ReplyTools);
 	registry.install(DesignTools);
 	return Harness.open(

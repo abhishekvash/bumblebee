@@ -16,6 +16,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createRegistry, defineExtension, defineTask, Harness, MemoryStorage, type Tx } from "@earendil-works/pi-durable";
 import { reviewerInput, reviewerInstructions } from "../src/agents/prompts.ts";
 import { runSubagent } from "../src/agents/subagent.ts";
+import { REVIEWER_CODEMODE } from "../src/agents/codemode.ts";
 import { ReviewerTools } from "../src/agents/tools.ts";
 import { loadConfig } from "../src/config/env.ts";
 import { devCredentials } from "../src/dryrun.ts";
@@ -144,6 +145,7 @@ async function bumblebee(dir: string, base: string, id: string): Promise<{ findi
 		const reg = createRegistry();
 		reg.install(defineExtension({ name: "cmp", tasks: [T] }));
 		reg.install(ReviewerTools);
+		reg.install(REVIEWER_CODEMODE);
 		const h = await Harness.open(new MemoryStorage(), { models, registry: reg }, ctx);
 		const root = await h.root(ctx);
 		const tid = await root.commit((tx: Tx) => tx.createTask(T, null, { ownership: { kind: "conversation" } }), ctx);

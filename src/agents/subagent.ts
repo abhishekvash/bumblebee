@@ -10,6 +10,7 @@ import { type ConversationId, configure, type TaskRuntime, UsageDoc } from "@ear
 import { commitValue } from "../durable/util.ts";
 import type { ModelRef, Role } from "../models/index.ts";
 import { services } from "../runtime.ts";
+import { CODEMODE_HINT, CODEMODE_MODEL_TOOLS, codemodeEnabled, REVIEWER_CODEMODE } from "./codemode.ts";
 import { bindReviewer, type ReportedFinding, ReviewerTools, unbindReviewer } from "./tools.ts";
 
 export type SubagentSpec = {
@@ -72,8 +73,9 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 						await configure(tx, conv.id, {
 							model,
 							thinkingLevel: thinking,
-							extensions: [ReviewerTools],
-							instructions: spec.instructions,
+							extensions: codemodeEnabled() ? [ReviewerTools, REVIEWER_CODEMODE] : [ReviewerTools],
+							...(codemodeEnabled() ? { modelTools: CODEMODE_MODEL_TOOLS } : {}),
+							instructions: codemodeEnabled() ? spec.instructions + CODEMODE_HINT : spec.instructions,
 							cwd: spec.worktree,
 							maxTurns: spec.maxTurns ?? 40,
 						});

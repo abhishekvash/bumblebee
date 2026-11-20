@@ -16,6 +16,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createRegistry, defineExtension, defineTask, Harness, MemoryStorage, type Tx } from "@earendil-works/pi-durable";
 import { reviewerInput, reviewerInstructions } from "../src/agents/prompts.ts";
 import { runSubagent } from "../src/agents/subagent.ts";
+import { REVIEWER_CODEMODE } from "../src/agents/codemode.ts";
 import { ReviewerTools } from "../src/agents/tools.ts";
 import { leadTurn } from "../src/agents/lead.ts";
 import { loadConfig } from "../src/config/env.ts";
@@ -131,6 +132,7 @@ async function reviewCase(c: Case): Promise<CaseResult> {
 		const reg = createRegistry();
 		reg.install(defineExtension({ name: "eval", tasks: [T] }));
 		reg.install(ReviewerTools);
+		reg.install(REVIEWER_CODEMODE);
 		const h = await Harness.open(new MemoryStorage(), { models, registry: reg }, ctx);
 		const root = await h.root(ctx);
 		const id = await root.commit((tx: Tx) => tx.createTask(T, null, { ownership: { kind: "conversation" } }), ctx);

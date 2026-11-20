@@ -50,7 +50,7 @@ const T = defineTask<null, { phase: "go" }, null>({
 				rt,
 				{
 					key: "x",
-					tier: "batch",
+					tier: (process.env.DBG_TIER ?? "batch") as "batch",
 					instructions: reviewerInstructions({ ruleGroup: "(none)" }),
 					input: reviewerInput({ title: "t", body: "", files: ["src/app.ts"], diff }),
 					worktree: wt,
@@ -67,6 +67,7 @@ const reg = createRegistry();
 reg.install(defineExtension({ name: "d", tasks: [T] }));
 const { ReviewerTools } = await import("../../src/agents/tools.ts");
 reg.install(ReviewerTools);
+reg.install((await import("../../src/agents/codemode.ts")).REVIEWER_CODEMODE);
 const h = await Harness.open(new MemoryStorage(), { models, registry: reg }, ctx);
 const root = await h.root(ctx);
 const id = await root.commit((tx: Tx) => tx.createTask(T, null, { ownership: { kind: "conversation" } }), ctx);
@@ -100,7 +101,12 @@ for (let cid = 1; cid < 60; cid++) {
 				console.log("SYSTEM tools:", JSON.stringify((x as { tools?: unknown }).tools ?? Object.keys(x)).slice(0, 400));
 			else if (Array.isArray(x.content))
 				for (const c of x.content as { type: string; text?: string; name?: string }[])
-					console.log(x.role, c.type, (c.text ?? c.name ?? "").slice(0, 400));
+					console.log(
+						x.role,
+						c.type,
+						(c.text ?? c.name ?? "").slice(0, 400),
+						c.type === "toolCall" ? JSON.stringify((c as { arguments?: unknown }).arguments).slice(0, 500) : "",
+					);
 			else console.log(x.role, String(x.content).slice(0, 200));
 			if (x.stopReason) console.log("  stop", x.stopReason, x.errorMessage ?? "");
 		}
