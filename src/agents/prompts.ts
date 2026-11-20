@@ -46,10 +46,12 @@ export function reviewerInput(a: {
 	diff: string;
 	ledgerSlice?: string;
 	incrementalNote?: string;
+	atlas?: string;
 }): string {
 	return [
 		`Review these files changed by the pull request: ${a.files.map((f) => `\`${f}\``).join(", ")}.`,
 		a.incrementalNote ?? "",
+		a.atlas ?? "",
 		a.ledgerSlice
 			? `Already reported on these files (do NOT repeat; say nothing about them unless now worse):\n${a.ledgerSlice}`
 			: "",

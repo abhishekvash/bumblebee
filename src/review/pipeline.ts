@@ -19,6 +19,8 @@ import type { Finding, Severity } from "./finding.ts";
 import { batchGroups, ocrPlan } from "./ocr.ts";
 
 export type Prepared = {
+	/** owner/repo */
+	repo: string;
 	worktree: string;
 	mirror: string;
 	mergeBase: string;
@@ -72,6 +74,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 	}
 	const base = await loadBaseConfig(co.mirror, co.mergeBase);
 	return {
+		repo: i.fullName,
 		worktree: co.worktree,
 		mirror: co.mirror,
 		mergeBase: co.mergeBase,
@@ -156,6 +159,12 @@ export async function aiReview(
 		return { status: "failed", detail: (e as Error).message, ...empty };
 	}
 	const batches = batchGroups(plan.groups, 8);
+	const { atlasContext } = await import("../atlas/context.ts");
+	const atlas = await atlasContext(
+		runtime,
+		{ repo: p.repo, mirror: p.mirror, baseSha: p.mergeBase, changed: p.changedPaths },
+		context,
+	).catch(() => "");
 	if (batches.length === 0) return { status: "skipped", detail: "no reviewable files", ...empty };
 	const MAX_PARALLEL = 4;
 	const results: Awaited<ReturnType<typeof runSubagent>>[] = [];
@@ -176,6 +185,7 @@ export async function aiReview(
 				files: b.files,
 				diff: diff.slice(0, 200_000),
 				ledgerSlice: ledgerSliceFor(b.files, ledger),
+				...(atlas ? { atlas } : {}),
 				...(p.incremental
 					? {
 							incrementalNote: `This is an incremental review: only changes since \`${p.deltaFrom.slice(0, 7)}\` are shown. Read the files for full context.`,

@@ -220,16 +220,18 @@ type DesignOutcome = {
 
 export async function runDesignCheck(runtime: RT, p: Prepared, context: Context): Promise<DesignOutcome> {
 	const s = services();
-	const fullName = p.mirror
-		.split("/")
-		.pop()!
-		.replace(/\.git$/, "");
-	const snapshotDir = join(s.config.paths.index, fullName);
+	const snapshotDir = join(s.config.paths.index, p.repo.replace("/", "__"));
 	// 1. triage on the PR diff (jev.py runs in the worktree: base...HEAD)
-	const triage = (await jev(["triage-diff", "--base", p.mergeBase], p.worktree).catch((e: Error) => ({
-		tier: "full",
-		reason: e.message,
-	}))) as { tier: string; structure?: number; reason?: string };
+	const triage: { tier: string; structure?: number; reason?: string } =
+		process.env.BB_JEV_IMPL === "py"
+			? ((await jev(["triage-diff", "--base", p.mergeBase], p.worktree).catch((e: Error) => ({
+					tier: "full",
+					reason: e.message,
+				}))) as { tier: string; structure?: number; reason?: string })
+			: await new Jev(s.models).triage(
+					await git(p.mirror, ["diff", "--stat", `${p.mergeBase}..${p.headSha}`]),
+					await git(p.mirror, ["diff", "-U0", `${p.mergeBase}..${p.headSha}`]),
+				);
 	if (triage.tier === "skip")
 		return { status: "skipped", detail: `skipped by triage (structure ${triage.structure ?? "?"})`, findings: [] };
 	// 2. ensure an index exists (lazy first build of the default branch; later refreshes run on push)
