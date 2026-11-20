@@ -36,7 +36,19 @@ export type AggregateInput = {
 	deltaPaths: ReadonlySet<string>;
 	/** Origins that ran this time (AI/design/check groups that re-reviewed the delta). */
 	reranOrigins: ReadonlySet<string>;
+	/**
+	 * Paths each completed scanner actually analysed (scanner name → paths). A scanner can only mark an entry fixed on a
+	 * path it covered (e.g. not on a newly excluded path). Scanners without an entry cover the whole PR (commit range,
+	 * manifests).
+	 */
+	scannerCoverage?: ReadonlyMap<string, ReadonlySet<string>>;
 };
+
+/**
+ * Legacy reviewers are told not to repeat findings already in the ledger, so their silence is not evidence of a fix;
+ * only origins that re-review without the ledger can mark an AI finding "possibly fixed".
+ */
+const TOLD_NOT_TO_REPEAT = new Set(["ai:main", "ai:batch", "ai:lead"]);
 
 export function aggregate(input: AggregateInput): Aggregated {
 	const seen = new Map<string, Placed>();
@@ -46,8 +58,12 @@ export function aggregate(input: AggregateInput): Aggregated {
 		if (prev && SEVERITY_RANK[prev.finding.severity] >= SEVERITY_RANK[f.severity]) continue;
 		seen.set(fp, { fp, finding: f, anchor: input.anchors.anchor(f.path, f.startLine, f.endLine, f.side ?? "RIGHT") });
 	}
-	// cross-tool dedupe: same path + overlapping lines + same category → keep the most severe deterministic one
+	// cross-tool dedupe: same path + anchor + category from DIFFERENT origins → keep the deterministic, then most severe
+	// one. Two findings from the same origin are distinct reports (different fingerprints), and a finding the
+	// consolidator explicitly placed inline is never dropped here. Only non-deterministic losers are hidden below:
+	// deterministic findings keep their own comment and fix/resolve lifecycle.
 	const byLoc = new Map<string, Placed>();
+	const dropped = new Set<Placed>();
 	for (const p of seen.values()) {
 		const k = `${p.finding.path}|${p.anchor ? `${p.anchor.side}:${p.anchor.line}` : `L${p.finding.startLine}`}|${p.finding.category ?? ""}`;
 		const prev = byLoc.get(k);
@@ -55,24 +71,28 @@ export function aggregate(input: AggregateInput): Aggregated {
 			byLoc.set(k, p);
 			continue;
 		}
+		if (originKey(prev.finding.origin) === originKey(p.finding.origin)) continue;
 		const better =
 			isDeterministic(p.finding) !== isDeterministic(prev.finding)
 				? isDeterministic(p.finding)
 				: SEVERITY_RANK[p.finding.severity] > SEVERITY_RANK[prev.finding.severity];
-		if (better) byLoc.set(k, p);
+		const [win, lose] = better ? [p, prev] : [prev, p];
+		byLoc.set(k, win);
+		if (lose.finding.meta?.placement !== "inline") dropped.add(lose);
 	}
-	// AI duplicates of a deterministic finding on the same line are dropped; distinct categories survive.
 	const all = [...seen.values()];
-	const kept = new Set(byLoc.values());
-	// Two AI reviewers (Opus main + Sol batches) on the same file within ±2 lines: keep one, prefer main (Opus),
-	// then higher severity; record agreement so the comment can say both found it.
-	const aiKept = [...kept].filter((p) => p.finding.origin.kind === "ai");
+	const kept = new Set(all.filter((p) => !dropped.has(p)));
+	// Legacy pass only: two AI reviewers (Opus main + Sol batches) on the same file, side and category within ±2 lines:
+	// keep one, prefer main (Opus), then higher severity; record agreement so the comment can say both found it. The
+	// funnel's consolidator already merged duplicates (findings carry a placement), so they are left alone.
+	const aiKept = [...kept].filter((p) => p.finding.origin.kind === "ai" && p.finding.meta?.placement === undefined);
 	for (const p of aiKept) {
 		if (!kept.has(p)) continue;
 		for (const q of aiKept) {
 			if (p === q || !kept.has(q) || p.finding.path !== q.finding.path) continue;
 			const a = p.finding;
 			const b = q.finding;
+			if ((a.side ?? "RIGHT") !== (b.side ?? "RIGHT") || (a.category ?? "") !== (b.category ?? "")) continue;
 			if (a.startLine > b.endLine + 2 || b.startLine > a.endLine + 2) continue;
 			const ra = a.origin.kind === "ai" ? a.origin.reviewer : "";
 			const rb = b.origin.kind === "ai" ? b.origin.reviewer : "";
@@ -135,8 +155,17 @@ export function aggregate(input: AggregateInput): Aggregated {
 	for (const e of Object.values(input.ledger)) {
 		if (e.status !== "open" || currentFps.has(e.fp)) continue;
 		const tool = e.origin.startsWith("scanner:") ? e.origin.slice(8) : null;
-		if (e.deterministic && tool && input.completedScanners.has(tool)) fixed.push(e.fp);
-		else if (!e.deterministic && input.deltaPaths.has(e.path) && input.reranOrigins.has(e.origin))
+		const covered = tool ? (input.scannerCoverage?.get(tool)?.has(e.path) ?? true) : false;
+		if (e.deterministic && tool && input.completedScanners.has(tool) && covered) fixed.push(e.fp);
+		// a deterministic focused check that re-ran on this file with no hit there: fixed
+		else if (e.deterministic && e.origin.startsWith("check:") && input.reranOrigins.has(e.origin)) {
+			if (input.deltaPaths.has(e.path)) fixed.push(e.fp);
+		} else if (
+			!e.deterministic &&
+			input.deltaPaths.has(e.path) &&
+			input.reranOrigins.has(e.origin) &&
+			!TOLD_NOT_TO_REPEAT.has(e.origin)
+		)
 			possiblyFixed.push(e.fp);
 	}
 
@@ -162,7 +191,11 @@ export function aggregate(input: AggregateInput): Aggregated {
 			input.anchors
 				.file(p.finding.path)
 				?.hunks.findIndex((h) => (p.anchor!.side === "RIGHT" ? h.right : h.left).has(p.anchor!.line)) ?? -1;
-		const gk = `${originKey(p.finding.origin)}|${p.finding.rule}|${p.anchor.path}|${hunk}`;
+		// deterministic findings get one thread each: a thread is resolved when its finding is fixed, so it must not
+		// carry another finding that is still open
+		const gk = isDeterministic(p.finding)
+			? `fp|${p.fp}`
+			: `${originKey(p.finding.origin)}|${p.finding.rule}|${p.anchor.path}|${hunk}`;
 		const g = groupIndex.get(gk);
 		if (g && hunk >= 0) g.members.push(p);
 		else {
