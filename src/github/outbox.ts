@@ -5,9 +5,11 @@
  *
  * The outbox is driven from inside a task phase; `commit` is the task runtime's commit.
  */
+import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonObject, Tx } from "@earendil-works/pi-durable";
 import { type Outbox, OutboxDoc } from "../durable/docs.ts";
+import { redactSecrets } from "../review/redact.ts";
 import { parseFps, runMarker, SUMMARY_MARKER } from "../review/render.ts";
 import type { GitHubPort, ReviewComment } from "./client.ts";
 
@@ -42,7 +44,8 @@ export class Publisher {
 		this.#owner = a.owner;
 		this.#repo = a.repo;
 		this.#number = a.number;
-		this.#runKey = a.runKey;
+		// task-unique: a rerun of the same generation (command, rerequest, waiver) must not reuse done intents
+		this.#runKey = `${a.runKey}@${a.runId}`;
 		this.#runId = a.runId;
 		this.#commit = a.commit;
 		this.#snapshot = a.snapshot;
@@ -73,9 +76,15 @@ export class Publisher {
 				};
 			}, this.#ctx);
 		}
+		this.#fence();
 		const result = await execute();
 		await this.#mark(name, result);
 		return result;
+	}
+
+	/** Supersession fence: called right before each GitHub mutation, so an aborted run stops writing. */
+	#fence(): void {
+		this.#ctx.abortSignal?.throwIfAborted();
 	}
 
 	#mark(name: string, result: JsonObject): Promise<void> {
@@ -84,8 +93,11 @@ export class Publisher {
 		}, this.#ctx);
 	}
 
-	/** Check Run: created once per run (external_id), updated in place. */
+	/** Check Run: created once per run (external_id, made run-unique with the run id), updated in place. */
 	async ensureCheck(headSha: string, externalId: string, title: string, summary: string): Promise<number> {
+		externalId = `${externalId}:${this.#runId}`;
+		summary = redactSecrets(summary);
+		title = redactSecrets(title);
 		const r = await this.#intent(
 			"check.create",
 			async () => {
@@ -109,6 +121,10 @@ export class Publisher {
 	}
 
 	async completeCheck(id: number, conclusion: string, title: string, summary: string, text: string): Promise<void> {
+		// scanner diagnostics and model text can repeat a secret; Check Run output is visible to anyone with read access
+		title = redactSecrets(title);
+		summary = redactSecrets(summary);
+		text = redactSecrets(text);
 		await this.#intent(
 			"check.complete",
 			async () => undefined,
@@ -127,6 +143,7 @@ export class Publisher {
 
 	/** Sticky summary: find ours by marker AND author, edit in place; create once. */
 	async upsertSummary(body: string, phase: string): Promise<number> {
+		body = redactSecrets(body);
 		const find = async () => {
 			const all = await this.#gh.listIssueComments(this.#owner, this.#repo, this.#number);
 			return all.find((c) => c.body.includes(SUMMARY_MARKER) && (c.user === this.#botLogin || this.#botLogin === "*"));
@@ -139,6 +156,7 @@ export class Publisher {
 			},
 			async () => {
 				const c = await find();
+				this.#fence(); // the listing above may have outlived a supersede
 				if (c) {
 					await this.#gh.updateIssueComment(this.#owner, this.#repo, c.id, body);
 					return { id: c.id };
@@ -161,16 +179,26 @@ export class Publisher {
 		const posted = new Map<string, number>();
 		const rejected: string[][] = [];
 		const CHUNK = 50;
+		comments = comments.map((c) => ({ fps: c.fps, comment: { ...c.comment, body: redactSecrets(c.comment.body) } }));
+		reviewBody = redactSecrets(reviewBody);
+		const marker = runMarker(this.#runId);
+		// only root comments posted by THIS run count: an old comment for a fixed-then-returned finding must not
 		const existing = async () => {
 			const all = await this.#gh.listReviewComments(this.#owner, this.#repo, this.#number);
 			const m = new Map<string, number>();
 			for (const c of all)
-				if (c.user === this.#botLogin || this.#botLogin === "*") for (const fp of parseFps(c.body)) m.set(fp, c.id);
+				if ((c.user === this.#botLogin || this.#botLogin === "*") && c.inReplyTo === null && c.body.includes(marker))
+					for (const fp of parseFps(c.body)) m.set(fp, c.id);
 			return m;
 		};
 		for (let i = 0; i < comments.length; i += CHUNK) {
 			const chunk = comments.slice(i, i + CHUNK);
-			const name = `review.chunk.${i / CHUNK}`;
+			// keyed by the chunk's fingerprints, not its position: a regrouped replay is a different intent
+			const fpKey = createHash("sha256")
+				.update(chunk.map((c) => c.fps.join(",")).join(";"))
+				.digest("hex")
+				.slice(0, 16);
+			const name = `review.chunk.${fpKey}`;
 			const result = await this.#intent(
 				name,
 				async () => {
@@ -185,6 +213,7 @@ export class Publisher {
 					const bad: string[][] = [];
 					const post = async (list: typeof todo): Promise<void> => {
 						if (list.length === 0) return;
+						this.#fence();
 						try {
 							await this.#gh.createReview(this.#owner, this.#repo, this.#number, {
 								commitId: headSha,
@@ -192,7 +221,8 @@ export class Publisher {
 								comments: list.map((c) => c.comment),
 							});
 						} catch (e) {
-							if ((e as { status?: number }).status !== 422) throw e;
+							// bisect only anchor errors; request-wide 422s (validation, spam) propagate
+							if ((e as { status?: number }).status !== 422 || !isAnchorError(e)) throw e;
 							if (list.length === 1) {
 								bad.push(list[0]!.fps);
 								return;
@@ -203,8 +233,18 @@ export class Publisher {
 						}
 					};
 					await post(todo);
-					await new Promise((r) => setTimeout(r, 1000)); // pace mutations (secondary rate limits)
-					const after = await existing();
+					const badSet = new Set(bad.map((b) => b.join(",")));
+					const missing = (m: Map<string, number>) =>
+						chunk.filter((c) => !badSet.has(c.fps.join(",")) && !m.has(c.fps[0]!));
+					let after = new Map<string, number>();
+					// pace mutations (secondary rate limits), then wait for created comments to become listable
+					for (let attempt = 0; attempt < 3; attempt++) {
+						await new Promise((r) => setTimeout(r, 1000));
+						after = await existing();
+						if (missing(after).length === 0) break;
+					}
+					// still not visible: fall back to the summary rather than losing the finding
+					for (const c of missing(after)) bad.push(c.fps);
 					return { ids: chunk.map((c) => after.get(c.fps[0]!) ?? 0), rejected: bad };
 				},
 			);
@@ -217,22 +257,52 @@ export class Publisher {
 		return { posted, rejected };
 	}
 
-	/** Reply "✅ Fixed" and resolve the thread; idempotent per fingerprint. */
+	/**
+	 * Reply "✅ Fixed" and resolve the thread; idempotent per thread. The reply and the resolve are separate intents,
+	 * and a pending reply is reconciled by its parent + run marker, so a crash between them never posts twice.
+	 */
 	async resolveFixed(fp: string, commentId: number, threadId: string, headSha: string): Promise<void> {
+		void fp;
+		const marker = runMarker(this.#runId);
 		await this.#intent(
-			`resolve.${fp}`,
-			async () => undefined,
+			`resolve.reply.${threadId}`,
 			async () => {
-				await this.#gh.replyToComment(
-					this.#owner,
-					this.#repo,
-					this.#number,
-					commentId,
-					`✅ Fixed in \`${headSha.slice(0, 7)}\`.\n${runMarker(this.#runId)}`,
+				const all = await this.#gh.listReviewComments(this.#owner, this.#repo, this.#number);
+				const c = all.find(
+					(x) =>
+						x.inReplyTo === commentId &&
+						(x.user === this.#botLogin || this.#botLogin === "*") &&
+						x.body.includes(marker) &&
+						x.body.startsWith("✅ Fixed"),
 				);
-				await this.#gh.resolveThread(threadId);
-				return { ok: true };
+				return c ? { id: c.id } : undefined;
+			},
+			async () => ({
+				id: (
+					await this.#gh.replyToComment(
+						this.#owner,
+						this.#repo,
+						this.#number,
+						commentId,
+						`✅ Fixed in \`${headSha.slice(0, 7)}\`.\n${marker}`,
+					)
+				).id,
+			}),
+		);
+		await this.#intent(
+			`resolve.thread.${threadId}`,
+			async () => undefined, // resolving is idempotent on GitHub
+			async () => {
+				return { ok: await this.#gh.resolveThread(threadId) };
 			},
 		);
 	}
+}
+
+/** A 422 caused by an inline anchor (line/path/hunk outside the diff), as opposed to a request-wide rejection. */
+function isAnchorError(e: unknown): boolean {
+	const err = e as { message?: string; response?: { data?: { message?: string; errors?: unknown } } };
+	const data = err.response?.data;
+	const text = `${err.message ?? ""} ${data?.message ?? ""} ${JSON.stringify(data?.errors ?? "")}`;
+	return /\b(line|start_line|path|position|hunk|side|diff)\b/i.test(text);
 }
