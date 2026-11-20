@@ -173,6 +173,7 @@ export function aggregate(input: AggregateInput): Aggregated {
 		(a, b) =>
 			Number(isDeterministic(b.finding)) - Number(isDeterministic(a.finding)) ||
 			SEVERITY_RANK[b.finding.severity] - SEVERITY_RANK[a.finding.severity] ||
+			Number(a.finding.meta?.rank ?? 999) - Number(b.finding.meta?.rank ?? 999) ||
 			a.finding.path.localeCompare(b.finding.path) ||
 			a.finding.startLine - b.finding.startLine,
 	);

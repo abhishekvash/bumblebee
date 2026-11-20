@@ -24,6 +24,7 @@ const Env = z.object({
 		.string()
 		.optional()
 		.transform((v) => v === "1" || v === "true"),
+	// "*" (treat every author as the bot) is a dry-run convenience; the server refuses it (see server.ts)
 	BB_BOT_LOGIN: z.string().default("bumblebee[bot]"),
 	BB_COMMAND: z.string().default("@bumblebee"),
 	GITHUB_APP_ID: z.string().optional(),

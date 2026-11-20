@@ -67,6 +67,8 @@ const SCANNER_FILES = [
 	"ruff.toml",
 	".hadolint.yaml",
 	"osv-scanner.toml",
+	".github/actionlint.yaml",
+	".github/actionlint.yml",
 ];
 
 function splitFrontmatter(text: string): { data: unknown; body: string } {

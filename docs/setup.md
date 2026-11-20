@@ -11,7 +11,7 @@
   - Checks: RW;
   - Issues: RW;
   - Metadata: R.
-- Events: `pull_request`, `issue_comment`, `pull_request_review_comment`, `check_run`, `push`, `installation`, `installation_repositories`, plus `merge_group` if you use merge queues.
+- Events: `pull_request`, `issue_comment`, `pull_request_review_comment`, `check_run`, `push`, `installation`, `installation_repositories`. (Merge queues aren't supported yet: Bumblebee doesn't handle `merge_group`, so don't make it a required check on a branch that uses a merge queue.)
 - Save the private key as `secrets/github-app.private-key.pem` and the webhook secret as `secrets/github-webhook-secret.txt`. Set `GITHUB_APP_ID` in `.env`.
 
 ## 3. Configure

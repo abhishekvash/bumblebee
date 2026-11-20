@@ -51,8 +51,8 @@ export async function graphFor(mirror: string, sha: string, repo: string): Promi
 	return g;
 }
 
-// biome-ignore lint/suspicious/noExplicitAny: runtime generics
 export async function atlasContext(
+	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
 	runtime: any,
 	a: { repo: string; mirror: string; baseSha: string; changed: readonly string[] },
 	context: Context,

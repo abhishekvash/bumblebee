@@ -286,7 +286,7 @@ export async function consolidate(
 
 /** Apply placements: merged findings are marked, keepers get merged wording, and each gets inline or summary. */
 export function applyConsolidation(findings: readonly Finding[], c: ConsolidateOutcome | null | undefined): Finding[] {
-	if (!c || c.status !== "done") return [...findings];
+	if (c?.status !== "done") return [...findings];
 	const sevByKeeper = new Map<string, Severity>();
 	for (const f of findings) {
 		const p = c.placements[fingerprint(f)];

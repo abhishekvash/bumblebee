@@ -64,6 +64,7 @@ const BOT_LOGINS = /\[bot\]$|^(dependabot|dependabot-preview|renovate|github-act
 export const isBotUser = (u: { login?: string; type?: string } | null | undefined): boolean =>
 	!!u && (u.type === "Bot" || BOT_LOGINS.test(u.login ?? ""));
 
+// biome-ignore lint/suspicious/noExplicitAny: untyped GitHub webhook payloads
 type Json = Record<string, any>;
 
 function snapshot(installationId: number, payload: Json): PrSnapshot {

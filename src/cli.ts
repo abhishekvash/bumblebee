@@ -49,6 +49,15 @@ async function main(): Promise<void> {
 			console.log(JSON.stringify(await callAdmin(adminSocket(), "status"), null, 2));
 			return;
 		}
+		case "refresh-osv": {
+			const r = (await callAdmin(adminSocket(), "refresh-osv", undefined, 1_900_000)) as {
+				ok?: boolean;
+				detail?: string;
+			};
+			console.log(r?.detail ?? JSON.stringify(r));
+			process.exitCode = r?.ok ? 0 : 1;
+			return;
+		}
 		case "login": {
 			const provider = args[0];
 			if (!provider) throw new Error("usage: bumblebee login <provider>   (e.g. openai-codex)");

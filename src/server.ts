@@ -25,7 +25,7 @@ import { ReplyTask, ReviewTask } from "./durable/tasks/registry.ts";
 import { ReplyTools } from "./durable/tasks/reply-tools.ts";
 import { Workspace } from "./git/workspace.ts";
 import { GitHubApp } from "./github/app.ts";
-import type { GitHubPort, PullInfo } from "./github/client.ts";
+import type { GitHubPort } from "./github/client.ts";
 import { isBotUser, type PrSnapshot } from "./github/events.ts";
 import { mountWebhooks } from "./github/webhooks.ts";
 import { log } from "./log.ts";
@@ -86,6 +86,8 @@ export async function openHarness(
 }
 
 export async function startServer(config: Config): Promise<void> {
+	if (config.BB_BOT_LOGIN === "*")
+		throw new Error('BB_BOT_LOGIN="*" is for dry runs only: the server would treat every author as the bot');
 	mkdirSync(config.BB_DATA_DIR, { recursive: true });
 	// one server per data directory: pi-durable has no cross-process locking, and the socket helpers unlink live paths
 	acquireInstanceLock(join(config.BB_DATA_DIR, "run", "server.lock"));
@@ -399,7 +401,7 @@ export async function reconcilePass(
 						snap,
 						merged: p.merged,
 						// `mergeSha` once PullInfo carries GitHub's merge_commit_sha (see report); the router falls back to head
-						mergeSha: p.merged ? ((p as PullInfo & { mergeSha?: string | null }).mergeSha ?? null) : null,
+						mergeSha: p.merged ? (p.mergeSha ?? null) : null,
 					},
 					settings,
 					ctx,

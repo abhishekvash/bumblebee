@@ -227,7 +227,7 @@ export function renderSummary(s: SummaryInput): { summary: string; overflow: str
 		`${s.posted} new inline comment(s) this run · ${s.openEntries.length} open · ${s.hidden} below threshold`,
 	);
 	if (s.summaryOnly.length) {
-		out.push("", "<details><summary>Not on a commented line (" + s.summaryOnly.length + ")</summary>", "");
+		out.push("", `<details><summary>Not on a commented line (${s.summaryOnly.length})</summary>`, "");
 		for (const p of s.summaryOnly)
 			out.push(
 				`- ${ICON[p.finding.severity]} **${p.finding.title}** — \`${p.finding.path}:${p.finding.startLine}\` (${originLabel(p)}, fp \`${p.fp}\`)`,

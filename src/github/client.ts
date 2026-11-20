@@ -37,6 +37,8 @@ export type PullInfo = {
 	cloneUrl: string;
 	/** The repo's default branch (stacked PRs read config from it, not from their parent PR's branch). */
 	defaultBranch?: string;
+	/** GitHub's merge commit for a merged PR (null otherwise). */
+	mergeSha?: string | null;
 };
 
 export type Thread = {
@@ -365,6 +367,7 @@ function toPull(p: any): PullInfo {
 		body: p.body ?? "",
 		cloneUrl: p.base.repo.clone_url,
 		...(p.base.repo.default_branch ? { defaultBranch: p.base.repo.default_branch as string } : {}),
+		mergeSha: (p.merge_commit_sha as string | null | undefined) ?? null,
 	};
 }
 

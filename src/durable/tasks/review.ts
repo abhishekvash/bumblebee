@@ -8,6 +8,7 @@ import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDocFamily, defineTask, type Tx } from "@earendil-works/pi-durable";
 import { RetryLater } from "../../agents/subagent.ts";
+import { matchesAny } from "../../config/repo-config.ts";
 import { AnchorMap, toReviewComment } from "../../github/diff.ts";
 import { Publisher } from "../../github/outbox.ts";
 import { type Aggregated, aggregate } from "../../review/aggregate.ts";
@@ -76,6 +77,8 @@ type Work = {
 		findings: AiOutcome["findings"];
 		ran: string[];
 		failed: string[];
+		/** Blocking checks that couldn't run: they fail the gate (fail closed). */
+		failedBlocking?: { name: string; detail: string }[];
 		tokens: number;
 		usd: number;
 		ranOrigins: string[];
@@ -373,7 +376,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 		scan: guarded("scan", async (task, runtime, context) => {
 			if (await superseded(runtime, task.input, context)) return finishSuperseded(runtime, task.input, context);
 			const w = (await work(runtime, context))!;
-			const scans = await scan(w.prepared as Prepared, scratchFor(w.prepared!.worktree, "scan"));
+			const scans = await scan(w.prepared as Prepared, scratchFor(w.prepared!.worktree, "scan"), runtime.signal);
 			await saveWork(runtime, context, "ai", (x) => {
 				x.scans = scans;
 			});
@@ -397,6 +400,10 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				scratch: scratchFor(p.worktree, "checks"),
 				astGrepBin: astGrepBin(),
 				aiEnabled: task.input.aiEnabled && p.base.config.ai,
+				// blocking checks look at the whole PR (not just the delta) and compare against the merge base
+				prPaths: p.changedPaths.filter((f) => !matchesAny(f, p.base.config.exclude)),
+				mergeBase: p.mergeBase,
+				signal: runtime.signal,
 			};
 			if (p.base.config.pipeline === "funnel") {
 				// stage 1 in parallel: native OCR (Sol), focused checks, design review, the blind Opus hunter;
@@ -473,7 +480,10 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			const ledger: Record<string, LedgerEntry> = { ...(ledgerDoc?.entries ?? {}) };
 
 			// 1. gate: complete scanner results, before any presentation filtering
-			const gate: GateResult = computeGate(scans, ledger, { checkFindings: w.checks?.findings ?? [] });
+			const gate: GateResult = computeGate(scans, ledger, {
+				checkFindings: w.checks?.findings ?? [],
+				failedChecks: w.checks?.failedBlocking ?? [],
+			});
 
 			// 2. presentation
 			const anchors = AnchorMap.fromDiff(p.diff);
@@ -492,6 +502,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				ledger,
 				minSeverity: p.base.config.minSeverity,
 				completedScanners: new Set(scans.filter((x) => x.completion === "ok").map((x) => x.scanner)),
+				scannerCoverage: new Map(scans.filter((x) => x.covered).map((x) => [x.scanner, new Set(x.covered)] as const)),
 				deltaPaths: new Set(p.deltaPaths),
 				reranOrigins: new Set([...(w.ai?.ranOrigins ?? []), ...(w.checks?.ranOrigins ?? [])]),
 			});
@@ -559,7 +570,10 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				// never auto-resolve a thread with a human reply unless it agrees (plan §4)
 				const t = e.commentId ? threadByComment.get(e.commentId) : undefined;
 				const humanReplied = (t?.replies ?? []).some((r) => r.author !== s.botLogin);
-				if (e.commentId && e.threadId && !humanReplied && !t?.isResolved)
+				const threadStillOpen = Object.values(nextLedger).some(
+					(o) => o.fp !== fp && o.threadId === e.threadId && o.status === "open" && !agg.fixed.includes(o.fp),
+				);
+				if (e.commentId && e.threadId && !humanReplied && !t?.isResolved && !threadStillOpen)
 					await pub.resolveFixed(fp, e.commentId, e.threadId, input.headSha);
 				nextLedger[fp] = { ...e, status: "fixed", lastSeenSha: input.headSha };
 				fixedNow.push(nextLedger[fp]!);
@@ -575,7 +589,11 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			];
 			const tokens = (w.ai?.tokens ?? 0) + (w.checks?.tokens ?? 0);
 			const usd = (w.ai?.usd ?? 0) + (w.checks?.usd ?? 0);
-			const fsum = w.funnel ? funnelSummary(allFindings, w.funnel, p.base.config.minSeverity) : null;
+			const shownInLists = allFindings.filter((f) => {
+				const st = ledger[fingerprint(f)]?.status;
+				return st !== "suppressed" && st !== "waived";
+			});
+			const fsum = w.funnel ? funnelSummary(shownInLists, w.funnel, p.base.config.minSeverity) : null;
 			const { summary, overflow } = renderSummary({
 				runId,
 				headSha: input.headSha,
@@ -761,12 +779,9 @@ async function runLead(
 	const metaDoc = await runtime.snapshot(LeadDoc, input.pr, context);
 	const meta = metaDoc?.json ? JSON.parse(metaDoc.json) : undefined;
 	const headAncestor = meta ? await isAncestor(p.mirror, meta.headSha, p.headSha) : true;
-	const stat = await (await import("../../git/workspace.ts")).git(p.mirror, [
-		"diff",
-		"--stat",
-		"--no-color",
-		`${p.deltaFrom}..${p.headSha}`,
-	]);
+	const { fitDiff } = await import("../../review/diff-budget.ts");
+	const { prDiff } = await import("../../git/workspace.ts");
+	const stat = fitDiff(await prDiff(p.mirror, p.deltaFrom, p.headSha), 120_000).text;
 	const r = await leadTurn(
 		runtime,
 		{
