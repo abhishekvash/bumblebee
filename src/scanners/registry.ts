@@ -5,6 +5,7 @@
  */
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { OPT_IN_SCANNERS } from "./advisory.ts";
 import { betterleaks } from "./betterleaks.ts";
 import { opengrepScanner } from "./opengrep.ts";
 import { osvScanner } from "./osv.ts";
@@ -37,7 +38,13 @@ export function scannersFor(settings: ScannerSettings): Scanner[] {
 		opengrepScanner(settings.opengrepRules),
 		...(settings.extra ?? []),
 	];
-	return all.filter((s) => s.security || settings.enabled?.[s.name] !== false);
+	return all.filter((s) =>
+		s.security
+			? true
+			: OPT_IN_SCANNERS.has(s.name)
+				? settings.enabled?.[s.name] === true
+				: settings.enabled?.[s.name] !== false,
+	);
 }
 
 const breaker = new Map<string, { failures: number; openUntil: number }>();

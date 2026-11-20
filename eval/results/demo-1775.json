@@ -1,0 +1,99 @@
+{
+  "result": {
+    "status": "completed",
+    "result": {
+      "conclusion": "success",
+      "posted": 9
+    }
+  },
+  "capture": [
+    {
+      "event": "check.create",
+      "data": {
+        "headSha": "fb1066ad75f3f46aab12a5d06a3ea10fe1ed7501",
+        "externalId": "Profound-Club/profound-rep-monorepo#1775:1",
+        "name": "Bumblebee",
+        "status": "in_progress",
+        "title": "Reviewing…",
+        "summary": "Bumblebee is reviewing `fb1066a`."
+      }
+    },
+    {
+      "event": "review",
+      "data": {
+        "commitId": "fb1066ad75f3f46aab12a5d06a3ea10fe1ed7501",
+        "body": "🐝 Bumblebee found 7 new issue(s) in `fb1066a`.\n<!-- bb:run=1.12 -->",
+        "comments": [
+          {
+            "path": "backend/preview_profile_snapshot_email.py",
+            "side": "RIGHT",
+            "start_side": "RIGHT",
+            "start_line": 142,
+            "line": 143,
+            "body": "🔴 **Recipient email address is logged to stderr and echoed to stdout**\n\n`log_struct` passes `recipient=recipient`, and `StructuredFormatter` prints every extra as key=value. The receipt JSON printed to stdout also contains the address. Captured command logs therefore hold recipient email addresses. Log only the message ID, status and variant.\n\nAlso in this hunk (1):\n- L99: Preview send path skips SEND_EMAILS_ENABLED and test-user allowlist gates\n\n<sub>AI review (Sol, verified by Opus) · `ocr.security` · fp `06bda1d98327b49d` `3c88c804279cd5d9` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=06bda1d98327b49d,3c88c804279cd5d9 -->"
+          },
+          {
+            "path": "backend/src/services/profile_snapshot_email.py",
+            "side": "RIGHT",
+            "start_side": "RIGHT",
+            "start_line": 194,
+            "line": 216,
+            "body": "🟠 **No UTM parameters added to any email link**\n\nThe PR says every navigation link (auth URL, encoded destination, role apply, footer) carries utm_source=profound, utm_medium=email, utm_campaign=u1-user-introduction. Nothing in the service or templates adds any UTM query string: setup/section URLs, owner_link, role apply_url, unsubscribe and privacy URLs are all emitted raw. Campaign attribution for these emails will be lost. Add a helper that merges UTMs into both the outer /auth URL and the encoded redirect destination, and apply it to the role and footer links.\n\n<sub>AI review (Opus) · `intent` · fp `0bc97c82fed98b4b` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=0bc97c82fed98b4b -->"
+          },
+          {
+            "path": "backend/templates/email/u1_launch.html",
+            "side": "RIGHT",
+            "line": 5,
+            "body": "🟠 **Item links lose their target for owners who haven't published**\n\nThe story, edge and invite links go through `/auth?redirect=/<slug>/<section>/<id>`. The `$slug` route guard sends owners whose setup is pending to bare `/profile-review`, which drops the item. That is the exact audience of this email. For unpublished owners, generate `/profile-review?open=<kind>:<id>` links, as the PR description says, in both the HTML and plain-text templates.\n\n<sub>AI review (Sol + Opus agree) · `ocr.bug` · fp `107eac5f493e51ba` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=107eac5f493e51ba -->"
+          },
+          {
+            "path": "backend/preview_profile_snapshot_email.py",
+            "side": "RIGHT",
+            "start_side": "RIGHT",
+            "start_line": 103,
+            "line": 104,
+            "body": "🟡 **Receipt is claimed before local MIME build and .eml write**\n\nThe `attempting` receipt is created with mode `x` before `build_email_with_attachments` runs and before the .eml file is written. If either step fails, the recipient is marked as attempted even though SES was never called. A rerun then raises FileExistsError on that receipt and aborts the loop, so later recipients are never reached. Do all local preparation before claiming the receipt, and skip and report existing receipts instead of aborting.\n\n<sub>AI review (Sol, verified by Opus) · `ocr.bug` · fp `7bd86876414a1412` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=7bd86876414a1412 -->"
+          },
+          {
+            "path": "backend/src/models/profile_snapshot_email.py",
+            "side": "RIGHT",
+            "start_side": "RIGHT",
+            "start_line": 44,
+            "line": 45,
+            "body": "🟡 **Empty entity_group_id or invite id rejects the whole snapshot**\n\nThe profile service turns missing IDs into `\"\"`: `entity_group_id` for stories and edges, and `id` for invites (`p.get(\"id\", \"\")` in `_transform_people_i_want_to_meet`). The DTOs accept those empty strings, but `SnapshotStory`, `SnapshotEdge` and `SnapshotInvite` require `min_length=1`. So one record without an ID makes `ProfileSnapshotSource` validation fail, and no email renders. Fix: accept empty strings in the snapshot models. Then either skip those cards in `build_profile_snapshot` or render them without a detail link (or link them by record `id`).\n\n```suggestion\nentity_group_id: str = \"\"  # then filter or fall back to record id in build_profile_snapshot\n```\n\n<sub>AI review (Sol + Opus agree) · `ocr.bug` · fp `248d544da4699b39` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=248d544da4699b39 -->"
+          },
+          {
+            "path": "backend/src/services/profile_snapshot_email.py",
+            "side": "RIGHT",
+            "start_side": "RIGHT",
+            "start_line": 72,
+            "line": 74,
+            "body": "🟡 **\"Spotted in N stories\" counts hidden edge story references**\n\nThe edge reference filter checks only whether the referenced story is in the snapshot. It ignores `reference.is_visible`. The owner overview drops hidden references before counting evidence, so the email can show a higher count than the profile. Add `reference.is_visible and` to the condition.\n\n```suggestion\nif reference.is_visible and reference.story_entity_group_id in story_ids:\n```\n\nAlso in this hunk (1):\n- L100: Latest ended position overrides the profile's current designation in the headline\n\n<sub>AI review (Sol, verified by Opus) · `ocr.bug` · fp `e53a915df91bf30d` `463f697cdb43a125` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=e53a915df91bf30d,463f697cdb43a125 -->"
+          },
+          {
+            "path": "backend/src/services/profile_snapshot_email.py",
+            "side": "RIGHT",
+            "start_side": "RIGHT",
+            "start_line": 139,
+            "line": 147,
+            "body": "🔵 **228-line service mixes snapshot projection and email rendering**\n\nThe new file is over the 200-LOC limit in AGENTS.md. It holds two concerns: projecting profile data (`build_profile_snapshot`) and rendering the email (`render_profile_snapshot_email`). Move the projection and its helpers into a separate module.\n\n<sub>check: one-concern-per-file · `one-concern-per-file` · fp `882f9e21cda272c9` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=882f9e21cda272c9 -->"
+          }
+        ]
+      }
+    },
+    {
+      "event": "summary",
+      "data": "<!-- bb:summary -->\n## 🐝 Bumblebee review\n\n**Gate: ✅ success** · head `fb1066a` · policy `2026-11-20.1`\n\n### Security scanners\n| scanner | result | findings | time |\n|---|---|---|---|\n| betterleaks | ✅ ok | 0 | 0.1s |\n| opengrep | ✅ ok | 0 | 0.3s |\n| ruff | ✅ ok | 0 | 0.1s |\n\n### AI review\n3 reviewer(s), 16 finding(s)\nOpus checked 17 claim(s) from OCR, checks and linters against the code: 15 confirmed, 2 unverified, 0 refuted with quotes.\nOpus independent review: 4 finding(s), 3 also reported by OCR.\n1 duplicate finding(s) merged across reviewers.\n\n<details><summary>Worth a look (8)</summary>\n\n- **Recipient containing '/' breaks receipt and .eml file paths** · `backend/preview_profile_snapshot_email.py:102` · ai:ocr · confirmed, low\n- **Preview send uses SES client with SDK retries enabled** · `backend/preview_profile_snapshot_email.py:122` · ai:ocr · confirmed, low\n- **The only role link wraps the whole layout table.** · `backend/templates/email/u1_launch.html:233` · ai:ocr · unverified\n- **Preview output dir and files are created with default permissions** · `backend/preview_profile_snapshot_email.py:69` · ai:ocr · confirmed, medium\n- **The admin export can contain an active story and a pending revision with the same `entity_group_id`.** · `backend/templates/email/u1_launch.html:52` · ai:ocr · unverified\n- **Weak URL validation allows bare-host profile URL and empty role URL** · `backend/src/services/profile_snapshot_email.py:148` · ai:ocr · confirmed, low\n- **Uncaught ValidationError can print profile data into stderr traceback** · `backend/preview_profile_snapshot_email.py:61` · ai:ocr · confirmed, medium\n- **File reads and writes use the locale encoding instead of UTF-8** · `backend/preview_profile_snapshot_email.py:82` · ai:ocr · confirmed, low\n\n</details>\n\n### Focused checks\n- ✅ analytics-events (0 finding(s))\n- ✅ one-concern-per-file (1 finding(s))\n\n### Design\n### [reuse] backend/src/models/profile_snapshot_email.py:L94\n\n**What:** `ProfileSnapshotSource` and its nested input models redeclare the admin profile-view contract even though the CLI consumes that exact export.\n**Evidence:** [`preview_profile_snapshot_email.py:61`](backend/preview_profile_snapshot_email.py#L61) parses the export into the mirror; [`schemas/admin.py:30`](backend/src/schemas/admin.py#L30) already defines its typed shape. The declarations already differ: [`schemas/profile.py:378`](backend/src/schemas/profile.py#L378) defines the edge group ID with an empty default, while [`models/profile_snapshot_email.py:59`](backend/src/models/profile_snapshot_email.py#L59) requires a nonempty value.\n**Why it hurts:** Locality. A change to the export can require edits in two model hierarchies, and it is unclear which one owns input validation.\n**Principle:** Structural duplication counts even when text differs (Fowler, *Refactoring*, “Duplicated Code”).\n**Deeper shape:** **Reuse as-is.** Parse with `AdminProfileViewResponse` at the CLI seam and pass the canonical typed values to the builder. Delete the mirror input hierarchy; keep the email projection for selection, enrichment, and snapshot JSON. Apply any linkability requirements in the projection, not by redefining the export.\n\n```python\ndef build_profile_snapshot(\n    *, profile: ProfileResponse, items: ProfileItemsResponse,\n    work_experience_text: str, fourth_card: FourthCard, briefing_minutes: int | None,\n) -> ProfileSnapshot: ...\n# Refactoring: Change Function Declaration\n```\n\n**Cost:** medium, because several nested models are currently used for both input and output.\n\n### [depth] backend/preview_profile_snapshot_email.py:L48\n\n**What:** The CLI must know which fourth card a variant selects even though the renderer applies the same rule again.\n**Evidence:** The CLI resolves the card and writes the builder's output to [`snapshot.json`](backend/preview_profile_snapshot_email.py#L85), while [`render_profile_snapshot_email:173`](backend/src/services/profile_snapshot_email.py#L173) independently overrides the card on a copy before rendering HTML and text.\n**Why it hurts:** Locality. A variant change requires two edits to keep the JSON artifact and rendered message aligned; callers have to coordinate two inputs that describe one layout decision.\n**Principle:** Information leakage: same knowledge in two modules (Ousterhout, *A Philosophy of Software Design*, ch. 5).\n**Deeper shape:** Resolve the card when building the snapshot and carry the variant on that same value. Both rendering and artifact output consume the resolved snapshot. Keep the manual card choice for previews without a variant.\n\n```python\ndef build_profile_snapshot(\n    *, source: ProfileSnapshotSource, variant: U1EmailVariant | None = None,\n    fourth_card_override: FourthCard | None = None, briefing_minutes: int | None = None,\n) -> ProfileSnapshot: ...\n# Refactoring: Move Function\n```\n\n**Cost:** small, because the CLI is the only current caller and can stop passing a separate variant to the renderer.\n\n### [reuse] backend/src/services/profile_snapshot_email.py:L214\n\n**What:** The render context hands both templates the ingredients for owner links instead of the resolved links.\n**Evidence:** [`u1_launch.html:4`](backend/templates/email/u1_launch.html#L4) and [`text/u1_launch.txt:1`](backend/templates/email/text/u1_launch.txt#L1) each concatenate and encode the same auth destination. Both also supply the section names for story, edge, and invite cards.\n**Why it hurts:** Locality. Changing an owner route or its encoding requires coordinated edits in both output formats. Both templates could consume the same finished URL and retain control over how it is displayed.\n**Principle:** Structural duplication counts even when text differs (Fowler, *Refactoring*, “Duplicated Code”).\n**Deeper shape:** **Converge.** Resolve links once for the shared render context and remove both macros. The inputs that vary are the profile path and the card's route segment and ID. Preserve the configured auth host and existing review destinations.\n\n```python\ndef build_snapshot_links(\n    *, site_url: str, profile_path: str, snapshot: ProfileSnapshot,\n) -> SnapshotLinks: ...\n# Refactoring: Extract Function\n```\n\n**Cost:** small, because the two templates already share a render context.\n\n### [cohesion] backend/src/services/profile_snapshot_email.py:L10\n\n**What:** Rendering a preview imports the SES event handler because that module also owns the shared Jinja implementation.\n**Evidence:** [`ses_email.py:155`](backend/src/events/handlers/ses_email.py#L155) owns the environments and [`ses_email.py:198`](backend/src/events/handlers/ses_email.py#L198) owns event delivery. [`meeting_invite_email.py:114`](backend/src/services/meeting_invite_email.py#L114) is another existing caller that goes through the event handler just to render templates.\n**Why it hurts:** Leverage and locality. Reusing template rendering pulls in the event handler's hiring, worker, and delivery imports; changes to shared template configuration live alongside unrelated event policy.\n**Principle:** Single responsibility: one reason to change (Martin, *Clean Code*, SRP).\n**Deeper shape:** Move the existing Jinja environments and rendering functions into a shared email-template module. Have all three callers import it directly, with no forwarding wrapper. Preserve strict undefined checks, HTML-only escaping, and event-specific delivery handling.\n\n```python\n# src/services/email_templates.py\ndef render_email_template(*, name: str, variables: dict, html: bool = False) -> str: ...\ndef render_email_subject(*, template: str, variables: dict) -> str: ...\n# Refactoring: Move Function\n```\n\n**Cost:** medium, because the event handler also renders inline subjects and registers a compensation filter that must retain the same behavior.\n\nintentional duplication, checked against [`backend/src/services/profile_headline.py`](backend/src/services/profile_headline.py#L19): the persisted default uses visible positions, while the snapshot deliberately includes unpublished content.\n\n**Out of scope:** Preview delivery safeguards and interrupted-send recovery were not assessed for correctness.\n\n### Findings\n9 new inline comment(s) this run · 22 open · 13 below threshold\n\n<sub>Cost: 3,597,790 tokens · ~$1.870 list-price · ocr/gpt-6.2-sol, claude-code/claude-opus-5-5</sub>\n<sub>Reviewed: `fb1066a` · run 1.12</sub>\n<!-- bb:run=1.12 -->"
+    },
+    {
+      "event": "check.update",
+      "data": {
+        "status": "completed",
+        "conclusion": "success",
+        "title": "No blocking findings",
+        "summary": "Policy `2026-11-20.1`\n",
+        "text": "- betterleaks: ok, 0 finding(s)\n- opengrep: ok, 0 finding(s)\n- ruff: ok, 0 finding(s)\n\n"
+      }
+    }
+  ]
+}

@@ -1,6 +1,10 @@
 /**
- * Advisory scanners (never block; their completion failures are notes, not gate failures):
- *   ruff (S,B) for Python · zizmor + actionlint for GitHub workflows · hadolint for Dockerfiles · fallow audit for JS/TS.
+ * Advisory scanners (never block; their completion failures are notes, not gate failures). Scope rule (user decision,
+ * 2026-11-20): general lint and type checking belong to the repo's own CI, so Bumblebee only runs analysis whose
+ * findings need triage: security, complexity, duplication.
+ *   ruff (S: security rules only) for Python · zizmor (workflow security) · hadolint (Dockerfiles) ·
+ *   fallow audit for JS/TS (complexity and duplication only; dead code is lint).
+ *   actionlint (workflow lint) is off by default; a repo can enable it with `scanners: { actionlint: true }`.
  * Each runs only on changed files of its kind, and only findings on lines that are NEW versus merge-base count:
  * pre-existing debt is filtered by re-running on the base copy of the same files and diffing by rule + line text.
  * Config/ignore files come from BASE (written into scratch), never the PR head.
@@ -125,7 +129,7 @@ export const ruff = advisory(
 		const args = [
 			"check",
 			"--select",
-			"S,B",
+			"S",
 			"--output-format",
 			"json",
 			"--no-cache",
@@ -301,8 +305,7 @@ export const fallow = advisory(
 				category: "maintainability",
 			});
 		};
-		for (const [kind, v] of Object.entries(d.dead_code ?? {}))
-			if (Array.isArray(v)) for (const o of v) if (o && typeof o === "object") add(kind, o as Record<string, unknown>);
+		// dead code (unused exports, files, dependencies) is lint: the repo's CI owns it
 		for (const o of d.complexity?.findings ?? [])
 			if (o && typeof o === "object") add("complexity", o as Record<string, unknown>);
 		for (const g of d.duplication?.clone_groups ?? [])
@@ -319,3 +322,6 @@ async function writeTmp(ctx: ScanContext, name: string, content: string): Promis
 }
 
 export const ADVISORY_SCANNERS: readonly Scanner[] = [ruff, hadolint, actionlint, zizmor, fallow];
+
+/** Advisory scanners that only run when a repo opts in (`scanners: { <name>: true }` in .bumblebee/config.yml). */
+export const OPT_IN_SCANNERS: ReadonlySet<string> = new Set(["actionlint"]);

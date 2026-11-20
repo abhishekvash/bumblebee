@@ -1,0 +1,123 @@
+{
+  "result": {
+    "status": "completed",
+    "result": {
+      "conclusion": "success",
+      "posted": 10
+    }
+  },
+  "capture": [
+    {
+      "event": "check.create",
+      "data": {
+        "headSha": "46157ea2705760963d27516e616918a34145cf40",
+        "externalId": "Profound-Club/profound-rep-monorepo#1759:1",
+        "name": "Bumblebee",
+        "status": "in_progress",
+        "title": "Reviewing…",
+        "summary": "Bumblebee is reviewing `46157ea`."
+      }
+    },
+    {
+      "event": "review",
+      "data": {
+        "commitId": "46157ea2705760963d27516e616918a34145cf40",
+        "body": "🐝 Bumblebee found 10 new issue(s) in `46157ea`.\n<!-- bb:run=1.12 -->",
+        "comments": [
+          {
+            "path": "backend/src/services/admin_hiring_recommendations.py",
+            "side": "RIGHT",
+            "start_side": "RIGHT",
+            "start_line": 75,
+            "line": 77,
+            "body": "🟠 **Admin refresh test still expects the old two-kwarg dispatch**\n\n`test_admin_hiring_refresh_queues_cron_worker` asserts that `send_task` was called with only `job_id` and `token`. The service now sends five more kwargs, so `assert_called_once_with` fails. Update the expected kwargs in the test.\n\n<sub>AI review (Sol, verified by Opus) · `ocr.test` · fp `7be817c6450a8154` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=7be817c6450a8154 -->"
+          },
+          {
+            "path": "backend/src/services/admin_hiring_recommendations.py",
+            "side": "RIGHT",
+            "start_side": "RIGHT",
+            "start_line": 78,
+            "line": 82,
+            "body": "🟡 **Expanded refresh task kwargs break older workers during rolling deploys**\n\nThe admin endpoint now sends `run_id`, `trigger`, `requested_at`, `owner_id` and `admin_id` to `src.workers.hiring_recommendations.refresh`. During an ECS rollout, a worker still running the old `refresh(self, job_id, token)` signature raises `TypeError` on the unexpected kwargs. The API has already returned 202, and the claim stays held until the lease expires. Put the new metadata in Celery headers, or deploy workers that accept the new kwargs before the publishers that send them.\n\n<sub>AI review (Sol, verified by Opus) · `ocr.bug` · fp `b8d01f3884cb90a1` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=b8d01f3884cb90a1 -->"
+          },
+          {
+            "path": "backend/src/services/admin_hiring_recommendations.py",
+            "side": "RIGHT",
+            "start_side": "RIGHT",
+            "start_line": 102,
+            "line": 104,
+            "body": "🟡 **Retried refreshes are tracked as new weekly_schedule runs**\n\nWhen a dispatch fails (admin or scheduled), `finish_attempt_sync` clears `generation_token` and sets only `next_refresh_at` 15 minutes later. `dispatch_due` hardcodes `trigger=\"weekly_schedule\"` and creates a new run ID. As a result, the `will_retry=True` failure event never links to the run that recovers it, `initiated_by_user_id` is lost, and admin refreshes are misattributed. Store the original run ID, trigger and initiator on the pool when you schedule the retry, and reuse them in `dispatch_due`. Alternatively, emit a distinct `retry` trigger.\n\n<sub>AI review (Sol, verified by Opus) · `ocr.bug` · fp `ddecb429bfb78add` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=ddecb429bfb78add -->"
+          },
+          {
+            "path": "backend/src/services/hiring_recommendation_generation.py",
+            "side": "RIGHT",
+            "start_side": "RIGHT",
+            "start_line": 172,
+            "line": 189,
+            "body": "🟡 **Two separate code paths emit stage=publication filter events with different denominators**\n\nThe matcher already emits `filter::complete` with stage=\"publication\" and stage_input_count=len(checked_ids). publish_candidates_sync emits more stage=\"publication\" events with stage_input_count=len(generated). One candidate can also count under both candidate_unavailable and existing_recommendation. In PostHog the two producers can't be told apart, so per-stage sums and rates are wrong. Fix: give the post-fit checks their own stage name (for example \"pool_publication\") and make the reasons mutually exclusive.\n\n<sub>AI review (Opus) · `analytics` · fp `cb8728a6cfd060d9` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=cb8728a6cfd060d9 -->"
+          },
+          {
+            "path": "backend/src/workers/hiring_recommendations.py",
+            "side": "RIGHT",
+            "start_side": "RIGHT",
+            "start_line": 165,
+            "line": 180,
+            "body": "🟡 **Retry attempts report queue_wait_ms measured from the original request**\n\nThe failure-retry path passes the original `requested_at` into the retried task's kwargs. The retry's `refresh::start` then computes queue_wait_ms from the first request. That figure includes the whole failed attempt plus the retry countdown, so queue-wait numbers for attempt_number>1 are badly inflated. Fix: pass a fresh requested_at (the current time) when retrying, or keep the original under a separate property.\n\n<sub>AI review (Opus) · `analytics` · fp `e3c735e9167bf1b0` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=e3c735e9167bf1b0 -->"
+          },
+          {
+            "path": "web-app/src/features/hiring/manage-matches/recommendations/components/RecommendationsPanel.tsx",
+            "side": "RIGHT",
+            "start_side": "RIGHT",
+            "start_line": 94,
+            "line": 99,
+            "body": "🟡 **Save and pass clicks emit two events each**\n\n`toggleSave` already calls `trackSaveRecommendation`, which emits `hiring_manager_role_matching::cta_save_recommendation::click`. The new code then also emits `hire::cta_save_candidate_recommendation::click` for the same click. Pass does the same: `trackPassRecommendation` plus `hire::cta_reject_candidate_recommendation::click`. Each user action is counted twice under different names, which makes funnels ambiguous. Consolidate into one emitter in `recommendation-analytics.ts` and add `job_id` and `surface` there.\n\n<sub>check: analytics-events · `analytics-events` · fp `25821bf9c9807943` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=25821bf9c9807943 -->"
+          },
+          {
+            "path": "web-app/src/features/hiring/manage-matches/recommendations/components/RecommendationsPanel.tsx",
+            "side": "RIGHT",
+            "start_side": "RIGHT",
+            "start_line": 113,
+            "line": 117,
+            "body": "🟡 **Card view can fire without attribution and never be resent**\n\n`useHireAnalyticsProps` builds its props from two separate queries (activity and role brief) and returns an empty bundle until they resolve. Cards render as soon as the recommendations query resolves, so a visible card can emit `hire::card_candidate_recommendation::view` without activity_id, activity_type, activity_step or role_id. The `viewed` set then blocks any later emit with full attribution. Wait until the attribution queries settle before capturing and adding the key to `viewed`, or pass the IDs you already know directly.\n\n<sub>check: analytics-events · `analytics-events` · fp `ea1e861c1868649d` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=ea1e861c1868649d -->"
+          },
+          {
+            "path": "web-app/src/features/hiring/manage-matches/recommendations/components/RecommendationsPanel.tsx",
+            "side": "RIGHT",
+            "start_side": "RIGHT",
+            "start_line": 278,
+            "line": 283,
+            "body": "🟡 **Exposure observer counts any sliver as a view and can miss zero-ratio entries**\n\nThe observer uses the default threshold `[0]` and accepts any `intersectionRatio > 0`, so a card that only peeks into the viewport counts as viewed and is then permanently deduplicated. Separately, if a card first touches the edge (isIntersecting true, ratio 0), that entry is ignored. Further scrolling doesn't cross any threshold, so no new entry arrives and the impression may never be tracked. Pass an explicit threshold (e.g. `{ threshold: 0.5 }`) and check `intersectionRatio >= 0.5` in the callback.\n\n<sub>check: analytics-events · `analytics-events` · fp `e35c7d9a2a107ecd` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=e35c7d9a2a107ecd -->"
+          },
+          {
+            "path": "web-app/src/features/hiring/manage-matches/recommendations/components/RecommendationsPanel.tsx",
+            "side": "RIGHT",
+            "line": 286,
+            "body": "🟡 **Inline exposure observer recreates on every render and checks only the first entry; reuse useProfileExposure logic**\n\n`renderCard` creates a new `onVisible` arrow function on every render, and that function is a dependency of the effect. Every panel state change therefore disconnects and recreates an IntersectionObserver for every card in the grid and the deck. The callback also destructures only `[entry]`, so when several entries are batched it can read a stale first entry and drop the impression. `useProfileExposure` already handles both cases: it keeps the latest callback in a ref and checks `entries.some(...)`. Extract a shared viewport-exposure hook, or at least keep `onVisible` in a ref, key the effect on candidate identity, and check every entry.\n\n<sub>AI review (Sol, verified by Opus) · `ocr.performance` · fp `aa001acc49fcfbc6` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=aa001acc49fcfbc6 -->"
+          },
+          {
+            "path": "backend/src/services/hiring_recommendations.py",
+            "side": "RIGHT",
+            "start_side": "RIGHT",
+            "start_line": 185,
+            "line": 204,
+            "body": "🔵 **Analytics payload building is embedded in generation, decision and worker modules**\n\n`publish_candidates_sync` (generation), `decide_candidate_sync` (decision) and the `refresh` worker each build PostHog payloads inline: filter-reason counts, decision/replacement events, queue-wait and failure payloads. That mixes telemetry into the domain logic and grows each file. Move the payload builders into helpers in `hiring_recommendation_analytics.py` (e.g. `tracking.publication_complete`, `tracking.decision`, `tracking.start(requested_at)`, `tracking.fail(...)`). Then each call site makes a single call after commit or at the lifecycle boundary.\n\n<sub>check: one-concern-per-file · `one-concern-per-file` · fp `e59ece1de7623392` · reply to discuss or mark false positive</sub>\n<!-- bb:run=1.12 --><!-- bb:fp=e59ece1de7623392 -->"
+          }
+        ]
+      }
+    },
+    {
+      "event": "summary",
+      "data": "<!-- bb:summary -->\n## 🐝 Bumblebee review\n\n**Gate: ✅ success** · head `46157ea` · policy `2026-11-20.1`\n\n### Security scanners\n| scanner | result | findings | time |\n|---|---|---|---|\n| betterleaks | ✅ ok | 0 | 0.1s |\n| opengrep | ✅ ok | 0 | 0.5s |\n| ruff | ✅ ok | 1 | 0.1s |\n| fallow | ✅ ok | 1 | 3.0s |\n\n### AI review\n3 reviewer(s), 11 finding(s)\nOpus checked 19 claim(s) from OCR, checks and linters against the code: 14 confirmed, 3 unverified, 2 refuted with quotes.\nOpus independent review: 4 finding(s), 0 also reported by OCR.\n8 duplicate finding(s) merged across reviewers.\n\n<details><summary>Worth a look (5)</summary>\n\n- **complexity: `RecommendationsPanel`** · `web-app/src/features/hiring/manage-matches/recommendations/components/RecommendationsPanel.tsx:39` · scanner:fallow · reported, low\n- **Owner lookup failure silently drops refresh telemetry events** · `backend/src/services/hiring_recommendation_analytics.py:16` · ai:ocr · confirmed, low\n- **The refresh claim is already active here, but the refresh task has not been sent.** · `backend/src/services/admin_hiring_recommendations.py:71` · ai:ocr · unverified\n- **Viewport intersection does not tell you whether the browser tab is visible.** · `web-app/src/features/hiring/manage-matches/recommendations/components/RecommendationsPanel.tsx:279` · ai:ocr · unverified\n- **Include the committed pool version so decision events can be ordered reliably.** · `backend/src/services/hiring_recommendations.py:191` · ai:ocr · unverified\n\n</details>\n\n<details><summary>Refuted by Opus (2)</summary>\n\n- **S311: Standard pseudo-random generators are not suitable for cryptographic purposes** · `backend/src/workers/hiring_recommendations.py:209` · scanner:ruff · not_a_defect: backend/src/workers/hiring_recommendations.py:209         delay = random.randint(30, 60)\n        tracking.event(\n            \"refresh::update\",\n            stat\n- **Keep telemetry off the decision response path.** · `backend/src/services/hiring_recommendations.py:185` · ai:ocr · not_a_defect: backend/src/events/emitter.py:135         \"\"\"Emit a notification-only event; a broker hiccup is logged, never raised.\n\n        For events whose loss must not fa\n\n</details>\n\n### Focused checks\n- ✅ analytics-events (3 finding(s))\n- ✅ one-concern-per-file (4 finding(s))\n\n### Design\n### [Seam placement] backend/src/recommendation_engine/adapters/profound/job_candidate_matching.py:L263\n\n**What:** The shared matcher accepts an untyped callback that makes its implementation author hiring analytics events instead of report matching facts.\n\n**Evidence:** The matcher constructs event names and payloads at [retrieval](backend/src/recommendation_engine/adapters/profound/job_candidate_matching.py#L253), [assessment](backend/src/recommendation_engine/adapters/profound/job_candidate_matching.py#L376), and [revalidation](backend/src/recommendation_engine/adapters/profound/job_candidate_matching.py#L645). The [hiring refresh](backend/src/services/hiring_recommendation_generation.py#L67) is the sole caller that supplies the callback, passing `tracking.event` directly. The [admin adapter](backend/src/recommendation_engine/adapters/profound/admin.py#L286) consumes matching results without analytics. The matcher already records eligibility and assessment diagnostics beside these calls.\n\n**Why it hurts:** Locality: changing an event name, property, or reporting breakdown requires editing the shared matcher. The extra eligibility tally is also easy to mistake for the existing diagnostic tally, which has different counting rules.\n\n**Principle:** Information leakage: same knowledge in two modules (APoSD ch. 5).\n\n**Deeper shape:** Report typed matching snapshots at the existing checkpoints and move event names, payload mapping, and reason fan-out to hiring analytics. Derive each snapshot from the decision data at its checkpoint; keep distinct populations explicit rather than substituting the legacy log counters. Retrieval still reports if assessment subsequently fails.\n\n```python\n# Matcher interface fragment\non_stage: Callable[[MatchStageSnapshot], None] | None = None\n# Hiring analytics\n def capture_match_stage(tracking: RefreshAnalytics, stage: MatchStageSnapshot) -> None: ...\n# Refactoring: Move Function\n```\n\n**Cost:** medium — replace the callback protocol and map the three existing checkpoints without changing ranking or timing.\n\n### [Cohesion] backend/src/workers/hiring_recommendations.py:L131\n\n**What:** Refresh request metadata travels as independent kwargs whose defaults and retry behavior are spread across dispatchers and the worker.\n\n**Evidence:** [Admin dispatch](backend/src/services/admin_hiring_recommendations.py#L73) and [scheduled dispatch](backend/src/workers/hiring_recommendations.py#L85) assemble the same field bundle; the [processing retry](backend/src/workers/hiring_recommendations.py#L273) repeats it to rotate only the token. The [initial-index dispatcher](backend/src/workers/recommendation_index.py#L185) still sends only the original two fields, so its interpretation is owned by the worker's defaults rather than by the origin.\n\n**Why it hurts:** Locality: adding a run property requires coordinating multiple payload builders and the retry path. Stable run identity and the rotating delivery token have different lifetimes but are forwarded together by hand.\n\n**Principle:** Data clumps travel together (Refactoring, “Data Clumps”).\n\n**Deeper shape:** Replace the five loose kwargs with one serialized request context. Build it at each origin, carry it unchanged through retries, and normalize old messages once at worker entry during rollout. Keep claims and origin-specific dispatch failure handling where they are.\n\n```python\ndef refresh(self, job_id: str, token: str, *, request: RefreshRequestPayload | None = None) -> None: ...\n# Refactoring: Introduce Parameter Object\n```\n\n**Cost:** medium — migrate three producers and the retry path while retaining support for queued messages.\n\n### [Seam placement] backend/src/events/worker.py:L101\n\n**What:** The generic dispatcher has to recognize a hiring event-name prefix to supply a PostHog-only timestamp.\n\n**Evidence:** [Hiring analytics](backend/src/services/hiring_recommendation_analytics.py#L21) owns the event prefix and already restricts routing to PostHog. The worker repeats the prefix to inject a reserved property that only the [PostHog handler](backend/src/events/handlers/posthog.py#L135) consumes. [LinkedIn analytics](backend/src/services/analytics.py#L78) already supplies handler-only metadata at the emit site, without a dispatcher branch.\n\n**Why it hurts:** Locality: renaming the hiring family or adding timely captures for another family requires a generic worker edit. The PostHog metadata also passes through the generic router as if it were ordinary payload.\n\n**Principle:** General-purpose modules are deeper (APoSD ch. 6).\n\n**Deeper shape:** Delete the prefix branch; stamp the reserved metadata at the recommendation emit site and consume it in PostHog as today. Preserve capture-time ordering across queue delays and leave other event families unchanged.\n\n```python\n# Hiring analytics; owns stamping before enqueue\ndef emit(event: str, user_id: str, **properties: object) -> None: ...\n# Refactoring: Move Function\n```\n\n**Cost:** small — relocate the stamp to the existing emitter module; no router interface change.\n\n### [Cohesion] web-app/src/features/hiring/manage-matches/recommendations/components/RecommendationsPanel.tsx:L92\n\n**What:** The panel has to know that one Save or Pass gesture produces both a legacy capture and a new catalog capture.\n\n**Evidence:** The panel calls `trackSaveRecommendation` and then captures the new save event inline; [Pass does the same](web-app/src/features/hiring/manage-matches/recommendations/components/RecommendationsPanel.tsx#L131). The existing [recommendation analytics module](web-app/src/features/hiring/manage-matches/recommendations/lib/recommendation-analytics.ts#L6) already distinguishes save intent, pass intent, and reason submission.\n\n**Why it hurts:** Locality: changing or retiring a capture requires revisiting the interaction handlers as well as the analytics module. Save and Pass are separate actions, but each should have one analytics call site per gesture.\n\n**Principle:** Together vs apart (APoSD ch. 9).\n\n**Deeper shape:** Move both new captures into the existing action modules and pass the card attribution once. Keep the legacy save/unsave capture, the new save-only guard, and intent capture before mutation or sheet open.\n\n```ts\nexport function trackSaveRecommendation(card: RecommendationCardAttribution, saved: boolean): void;\nexport function trackPassRecommendation(card: RecommendationCardAttribution): void;\n// Refactoring: Move Function\n```\n\n**Cost:** small — move the event mappings and update the two gesture handlers.\n\n### [Reuse] backend/src/services/hiring_recommendation_analytics.py:L13\n\n**What:** Hiring analytics implements a second projected lookup of a job by ID.\n\n**Evidence:** [`HiringServiceSync.find_jd_by_id`](backend/src/services/hiring.py#L1236) queries the same collection and filter and already accepts a projection. The [admin refresh](backend/src/services/admin_hiring_recommendations.py#L27) uses it for the same job record.\n\n**Why it hurts:** Locality: lookup changes have two owners when the only analytics-specific behavior is extracting an owner ID and tolerating an unavailable lookup.\n\n**Principle:** Search before you write (Local heuristics).\n\n**Deeper shape:** **reuse as-is** — delete the raw query from the analytics implementation and call the existing projected lookup. Keep the best-effort fallback in analytics so the general lookup does not acquire analytics error semantics.\n\n```python\n# Existing interface; no extension needed\n def find_jd_by_id(self, job_id, *, projection: dict[str, int] | None = None) -> dict | None: ...\n# Refactoring: Inline Function (remove the duplicate lookup implementation)\n```\n\n**Cost:** small — substitute one lookup and keep the owner projection and fallback intact.\n\nIntentional duplication, checked against `web-app/src/features/landing/hooks/useRevealOnView.ts`: animation reveal and screen-entry analytics have different lifetimes and fallback policies.\n\n### Findings\n10 new inline comment(s) this run · 29 open · 19 below threshold\n\n<sub>Cost: 3,852,746 tokens · ~$2.015 list-price · ocr/gpt-6.2-sol, claude-code/claude-opus-5-5</sub>\n<sub>Reviewed: `46157ea` · run 1.12</sub>\n<!-- bb:run=1.12 -->"
+    },
+    {
+      "event": "check.update",
+      "data": {
+        "status": "completed",
+        "conclusion": "success",
+        "title": "No blocking findings",
+        "summary": "Policy `2026-11-20.1`\n",
+        "text": "- betterleaks: ok, 0 finding(s)\n- opengrep: ok, 0 finding(s)\n- ruff: ok, 1 finding(s)\n- fallow: ok, 1 finding(s)\n\n"
+      }
+    }
+  ]
+}
