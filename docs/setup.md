@@ -65,15 +65,20 @@ docker compose exec bumblebee node src/cli.ts status                # shows whic
 ```yaml
 # .bumblebee/config.yml (all optional)
 enabled: true
-minSeverity: medium        # AI findings below this are hidden
+minSeverity: medium        # AI findings below this go to the summary, not inline
+maxInline: 15              # optional cap on inline AI comments (off by default)
 exclude: ["**/generated/**"]
 ai: true
-lead: false                # cross-file lead pass: +recall, +70% cost (see eval/RESULTS.md)
+pipeline: funnel           # funnel (default) | legacy
 checks: { design: true }
-scanners: { fallow: true, ruff: true, hadolint: true, zizmor: true, actionlint: true }  # security scanners can't be disabled
-models: { review: deep }   # deep | fast
+scanners: { fallow: true, ruff: true, hadolint: true, zizmor: true, actionlint: false }  # security scanners can't be disabled
 background: "Payments service; money is integer cents."
 ```
+
+Scope: general lint and type checking belong to the repo's own CI, not to Bumblebee. Bumblebee only runs analysis
+whose findings need triage and noise control: secrets, vulnerable dependencies, curated security rules (blocking),
+ruff's security rules (`S`) for Python, fallow's complexity and duplication for JS/TS (not dead code), zizmor for
+workflow security, and hadolint for Dockerfiles. actionlint (workflow lint) is off unless a repo turns it on.
 - `.bumblebee/review.md`: free-form review notes for this repo (system prompt).
 - `.bumblebee/learnings.md`: accepted learnings (maintained via the rolling `bumblebee/learnings` PR).
 - `.bumblebee/checks/*.md`: focused checks. See `docs/checks.md`.
