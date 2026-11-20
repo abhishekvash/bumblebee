@@ -1,0 +1,905 @@
+{
+  "summary": {
+    "at": "2026-11-20T12:17:24.226Z",
+    "runs": 2,
+    "known": 18,
+    "recall": {
+      "stage1": 14,
+      "inline": 8,
+      "shown": 14,
+      "hunt": 4,
+      "huntUnique": 0
+    },
+    "comments": {
+      "inline": 27,
+      "summary": 52,
+      "merged": 15,
+      "refuted": 6,
+      "huntOnly": 0
+    },
+    "wronglyRefuted": 0,
+    "invalidRefutations": 1,
+    "usd": 6.23,
+    "seconds": 909
+  },
+  "results": [
+    {
+      "id": "bmt-pr38-5cab613",
+      "rep": 0,
+      "known": 9,
+      "confirmedKnown": 0,
+      "seconds": 439,
+      "ocrSource": "saved gpt-6.2-sol 75242a7d",
+      "scans": [
+        "betterleaks:ok:0",
+        "osv:ok:0",
+        "opengrep:ok:0",
+        "fallow:ok:3"
+      ],
+      "claims": 50,
+      "verify": {
+        "status": "done",
+        "chunks": 7,
+        "reruns": 1,
+        "reads": 112,
+        "invalidRefutations": 1,
+        "confirmed": 38,
+        "unverified": 10,
+        "refuted": 2,
+        "unchecked": 0,
+        "usd": 2.443
+      },
+      "hunt": {
+        "status": "done",
+        "ledgerRows": 8,
+        "failingRows": 2,
+        "findings": 1,
+        "unverified": 0,
+        "reads": 15,
+        "usd": 0.361
+      },
+      "codemode": {
+        "verify": {
+          "conversations": 7,
+          "turns": 36,
+          "scripts": 29,
+          "directReadCalls": 0,
+          "readCallSitesPerScript": [
+            2,
+            4,
+            2,
+            2,
+            3,
+            3,
+            2,
+            1,
+            3,
+            3,
+            3,
+            2,
+            2,
+            2,
+            1,
+            6,
+            2,
+            5,
+            3,
+            3,
+            2,
+            2,
+            1,
+            2,
+            3,
+            2,
+            4,
+            3,
+            2
+          ]
+        },
+        "hunt": {
+          "conversations": 1,
+          "turns": 4,
+          "scripts": 3,
+          "directReadCalls": 0,
+          "readCallSitesPerScript": [
+            2,
+            2,
+            3
+          ]
+        },
+        "consolidate": {
+          "conversations": 1,
+          "turns": 1,
+          "scripts": 0,
+          "directReadCalls": 0,
+          "readCallSitesPerScript": []
+        }
+      },
+      "recall": {
+        "stage1": 7,
+        "inline": 4,
+        "shown": 7,
+        "hunt": 1,
+        "huntUnique": 0
+      },
+      "consolidate": {
+        "status": "done",
+        "findings": 51,
+        "groups": 42,
+        "inline": 13,
+        "merged": 9,
+        "forced": 0,
+        "missing": 0,
+        "usd": 0.171
+      },
+      "comments": {
+        "inline": 13,
+        "summary": 28,
+        "merged": 7,
+        "refuted": 2,
+        "huntOnly": 0
+      },
+      "wronglyRefuted": [],
+      "huntUnique": [],
+      "inline": [
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/app-init.ts:87",
+          "title": "Startup clock restore ignores clock sync being turned off during the permission request",
+          "body": "`initializeMIDI` captures `clockSettings` before it awaits `requestMIDIAccess()`. If the user turns clock sync off in Settings while that request is still pending, `handleClockToggle(false)` tears the listener down. When access is granted afterwards, `startClockSync` still runs from the old snapshot and attaches a listener, so DAW clock ticks change the tempo while Settings shows sync as off. After the await, re-read `midiState.clockSync.enabled`/`selectedInputId` (and the output `enabled`/`selectedDeviceId` from `midiState`) instead of the startup snapshot."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/routes/+page.svelte:291",
+          "title": "Failed tag refresh after a committed save causes duplicate saves on retry",
+          "body": "`saveProgression` and `addSavedProgression` both run before `getAllTags()`. If the tag read rejects, the catch shows \"Failed to save\" and returns false, so the modal keeps the form open for a retry. Every retry creates a new record (`crypto.randomUUID()`), so the library gets duplicates. Fix: return true once `saveProgression` resolves, and refresh tags in a separate try/catch (or merge `saved.tags` into the current tags)."
+        },
+        {
+          "sev": "high",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/routes/+page.svelte:285",
+          "title": "Pending save closes and clears a reopened save dialog",
+          "body": "Only the Save button is disabled while saving. Cancel and Escape still close the dialog, and reopening it resets the form so the user can type a new draft. When the first save resolves, the page sets `saveModalOpen = false`, which closes the reopened dialog. Then `handleSave` sees `saved !== false` and calls `resetForm()`, which wipes the new draft. Fix: block dismissal while `saving` (disable Cancel and ignore close requests), or record a session token at submit and only close or reset if it is still current."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/stores/progression.svelte.ts:837",
+          "title": "Loading short saved progressions pads them with rests, changing loop length",
+          "body": "`loadProgressionToCanvas` pads any saved progression shorter than 4 with nulls. A 2-slot loop saved by the previous version (which allowed going down to 1 slot) therefore loads as a 4-slot loop with two bars of silence. Because `removeSlot` now refuses to go below 4, the user cannot get the original length back. This contradicts the PR's statement that short saves are not padded. Keep the saved length, or pad only in the display."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/keyboard-shortcuts.ts:281",
+          "title": "Repeated Ctrl/Cmd+S keydowns are not suppressed once the save dialog is open",
+          "body": "The muted callbacks are checked against the current UI state, not against how the first press was handled. After the first Ctrl/Cmd+S opens the save modal, `hasOverlay()` returns true (and the page handler also returns early when an input has focus). Repeat keydowns therefore return false, are never `preventDefault`ed, and can trigger the browser's Save Page. The reverse also happens: muted `onSelectSlot` always returns true. Record which keys were consumed on first press, suppress only those repeats before the overlay and typing guards, and clear the record on keyup and blur."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/keyboard-shortcuts.ts:289",
+          "title": "Modified Space and extra-modifier Save/Export are still hijacked",
+          "body": "The new modifier guard runs after `handleGlobalKey` and `handleModifier`. Ctrl/Alt/Meta+Space therefore still toggles playback and is consumed. `handleModifier` also matches `s`/`e` with any extra modifiers, so Ctrl+Shift+S (Firefox's screenshot shortcut) opens Save instead of reaching the browser. Check for exact modifiers in the Space binding and in `handleModifier`, while still allowing Shift for `?`."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/ChordInspector.svelte:180",
+          "title": "Delete chord focuses empty slot's wrapper, so Enter adds chord elsewhere",
+          "body": "After Delete chord the slot is empty, so the first selector in `focusSlotAfterClose` finds nothing and focus lands on the non-interactive `[data-slot-index]` div (role=group). The slot is also deselected. Pressing Enter with a ready chord therefore runs `onAddChord`, which fills the first empty slot, not necessarily the slot that has focus. Prefer the slot's `[data-empty-placement]` button before falling back to the wrapper."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/PaletteChord.svelte:130",
+          "title": "Dragleave from previous card clears the new card's drop highlight",
+          "body": "Browsers fire `dragenter` on the new card before `dragleave` on the old one. Card B sets `dropTargetIndex = B`, then card A's leave runs `handleDragLeaveChord`, which sets it back to null without checking. Nothing restores the highlight while the pointer stays on B, so moving straight from one card to the next loses the reorder indicator. Fix: pass the leaving card's index and clear only when `dropTargetIndex === index`."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/settings/MIDISettingsSection.svelte:58",
+          "title": "Clock-sync Enable button stays clickable while MIDI permission is pending",
+          "body": "`handleClockToggle` awaits `ensureMIDIAccess()` before it changes any state, and the Enable button has no pending or disabled state. While the prompt is open, `isEnabled` is still false, so every extra click calls `onToggle(true)` again and starts another access request and enable sequence. Results that arrive late still call `setClockSyncEnabled`, `startClockSync` and persist, even if Settings has closed or a newer toggle has already superseded the request. Fix: track a `pending` flag that disables the button (or ignores toggles while set), and drop stale results with a request token."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/settings/MIDISettingsSection.svelte:64",
+          "title": "Saved clock input that appears after startup or enable never gets a listener attached",
+          "body": "`startClockSync` attaches a listener only when `selectMIDIInput` finds the saved input. If the device is missing at startup or when sync is enabled, nothing is attached. The clock statechange handler only clears the receiving state, and Refresh only calls `updateMIDIInputs(getMIDIInputs())`. Once the device is plugged in, the picker shows it as selected with \"Waiting for clock...\", but no ticks are processed. Fix: reconcile the enabled clock input in `handleRefreshInputs` and on statechange, the same way `reconcileSelectedOutput` handles outputs. Call `startClockSync(selectedInputId)` when sync is enabled, the input is present and no listener is active."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/settings/MIDISettingsSection.svelte:55",
+          "title": "Startup MIDI permission denial leaves clock sync showing Enabled, and Refresh can't retry",
+          "body": "`initMIDIClockSettings(clockSettings)` restores `enabled: true` before `requestMIDIAccess()` runs. If access is denied, startup returns early and the store still says enabled. Settings then shows \"Enabled\", and Refresh calls `getMIDIInputs()`, which returns [] because `midiAccess` is null, so the user sees \"No MIDI inputs found\". The only way to retry permission is to toggle sync off and on. Fix: have Refresh call `ensureMIDIAccess()` when access is missing, or don't mark sync enabled until access is granted."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/midi-output.ts:205",
+          "title": "Pending strum attacks from the old chord fire on the newly selected port",
+          "body": "`selectMIDIOutput` sends All Notes Off to the old port, but it leaves the chord's strum attack timers and note-off timers scheduled. Those timers call `sendNoteOn` and `sendNoteOff`, which look up `selectedOutput` when they fire. If the user switches ports partway through a strum, the rest of the old chord starts on the new port and only stops at that chord's release. Cancel the pending strum attacks when switching ports, or tag each chord with an output generation and skip sends from an older one."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/midi-output.ts:132",
+          "title": "Statechange reconnects the saved output while MIDI output is disabled",
+          "body": "The output module's `statechange` listener now stays active alongside the clock's. Any statechange, including the one fired when a clock input port opens, runs `reconcileSelectedOutput`. That function calls `connectMIDIOutput(selectedDeviceId)` without checking `midiState.enabled`. Startup now requests MIDI access when only clock sync is enabled, so a saved but disabled output gets selected and marked as connected. Later `stopAllMIDI` or `disposeMIDI` calls then send CC123 to it. Gate the reconnect branch on `midiState.enabled` and keep the device-list refresh unconditional."
+        }
+      ],
+      "summaryList": [
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/app.css:240",
+          "title": "Onboarding tour still smooth-scrolls under reduced motion"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/app.css:244",
+          "title": "The sweep still moves for a full second in reduced-motion mode, even when there is no preview to time."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/app.css:239",
+          "title": "Transport progress bar ignores reduced motion (inline width via RAF)"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/app.css:67",
+          "title": "Add-slot icon briefly loses contrast during hover color transition"
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/lib/components/ui/button/button.svelte:12",
+          "title": "The default button can fall below 4.5:1 on hover."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/ProgressionSlot.svelte:52",
+          "title": "Focus lost when removing a slot takes the canvas down to 4"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/lib/stores/progression.svelte.ts:570",
+          "title": "Directly choosing Root after an audition clamps the chord to Root still won’t clear the saved inversion."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/LibraryRail.svelte:274",
+          "title": "Selected rail button's accent text competes with always-present muted text"
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/SaveProgressionModal.svelte:219",
+          "title": "Tag suggestion option selects only on mousedown, with no click handler"
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/lib/components/SaveProgressionModal.svelte:61",
+          "title": "When suggestions are available, this cancels Up/Down even during IME composition, preventing the user from navigating the IME’s candidate…"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/lib/components/SaveProgressionModal.svelte:179",
+          "title": "`availableTags` can refresh asynchronously after a library deletion."
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/SaveProgressionModal.svelte:178",
+          "title": "aria-controls references a listbox ID that is not rendered"
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/SaveProgressionModal.svelte:61",
+          "title": "filteredSuggestions derives a function, so every call refilters tags"
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/lib/components/SavedProgressionItem.svelte:155",
+          "title": "Both actions remove the native keyboard focus outline."
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/indexeddb.ts:65",
+          "title": "Explicit transaction abort produces error message ending in 'undefined'"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/lib/components/PaletteChord.svelte:129",
+          "title": "Native drag events can report a null `relatedTarget` on transitions between a card and its children."
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/lib/components/PaletteChord.svelte:170",
+          "title": "The native button can place a chord on Space keyup outside a dialog if the page shortcut does not consume keydown (for example, the page …"
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/PaletteChord.svelte:184",
+          "title": "Hidden slot/palette action buttons can still be tapped on hybrid touch devices"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/audition-controller.ts:465",
+          "title": "Hung audio startup leaves the sequence preview pending forever"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/audition-controller.ts:465",
+          "title": "Silent sequences now wait for audio startup and can report failure"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/lib/utils/quality-sweep.ts:203",
+          "title": "The fallback only uses a later `pointermove`."
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/MIDISetupModal.svelte:80",
+          "title": "MIDI test reports success without checking the send result"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/MIDISetupModal.svelte:86",
+          "title": "Closing the MIDI modal through the bound prop doesn't reset test feedback"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/midi-clock.ts:59",
+          "title": "Stale tick history after a disconnect or timer delay skews the computed BPM"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/midi-clock.ts:182",
+          "title": "Stale clock timeout can cancel a fresh MIDI Start"
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/lib/utils/midi-output.ts:143",
+          "title": "A rejected retry leaves the existing `midiAccess` in place but without its hot-plug listener."
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/midi-output.ts:408",
+          "title": "Late-boundary re-anchor check uses the previous cycle's length"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/midi-output.ts:205",
+          "title": "Output switch sends All Notes Off on all 16 channels unconditionally"
+        }
+      ],
+      "refutedList": [
+        {
+          "src": "ocr",
+          "at": "src/lib/components/SaveProgressionModal.svelte:107",
+          "title": "The new `onSave` contract explicitly allows throwing, but this branch swallows the error without any user feedback.",
+          "why": "handled_at",
+          "quote": "src/routes/+page.svelte:286 } catch (error) {\n\t\t\tconsole.error('Failed to save progression:', error);\n\t\t\ttoast.error('Failed to save progression', {\n\t\t\t\tdescription: 'There was an error saving your progression. Please try again.'\n\t\t\t});\n\t\t\treturn false;"
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/audio-playback.ts:470",
+          "title": "The follow-up protects against a missed rebuild, but it doesn’t protect the repeats already prepared for the upcoming lap.",
+          "why": "handled_at",
+          "quote": "src/lib/utils/audio-playback.ts:500 pendingStructuralRebuildEventId = Tone.Transport.scheduleOnce(\n\t\t\t\trebuildLoopScheduleBeforeBoundary,\n\t\t\t\tticks(activeTiming.totalDuration - 1)\n\t\t\t);"
+        }
+      ]
+    },
+    {
+      "id": "bmt-pr38-5cab613",
+      "rep": 1,
+      "known": 9,
+      "confirmedKnown": 0,
+      "seconds": 470,
+      "ocrSource": "saved gpt-6.2-sol 75242a7d",
+      "scans": [
+        "betterleaks:ok:0",
+        "osv:ok:0",
+        "opengrep:ok:0",
+        "fallow:ok:3"
+      ],
+      "claims": 50,
+      "verify": {
+        "status": "done",
+        "chunks": 7,
+        "reruns": 1,
+        "reads": 113,
+        "invalidRefutations": 0,
+        "confirmed": 38,
+        "unverified": 8,
+        "refuted": 4,
+        "unchecked": 0,
+        "usd": 2.449
+      },
+      "hunt": {
+        "status": "done",
+        "ledgerRows": 10,
+        "failingRows": 3,
+        "findings": 3,
+        "unverified": 1,
+        "reads": 21,
+        "usd": 0.612
+      },
+      "codemode": {
+        "verify": {
+          "conversations": 7,
+          "turns": 41,
+          "scripts": 34,
+          "directReadCalls": 0,
+          "readCallSitesPerScript": [
+            2,
+            4,
+            3,
+            1,
+            2,
+            2,
+            3,
+            2,
+            3,
+            1,
+            2,
+            2,
+            2,
+            3,
+            3,
+            2,
+            2,
+            2,
+            5,
+            2,
+            3,
+            3,
+            2,
+            3,
+            3,
+            1,
+            2,
+            4,
+            3,
+            4,
+            4,
+            3,
+            1,
+            2
+          ]
+        },
+        "hunt": {
+          "conversations": 1,
+          "turns": 5,
+          "scripts": 4,
+          "directReadCalls": 0,
+          "readCallSitesPerScript": [
+            5,
+            6,
+            6,
+            4
+          ]
+        },
+        "consolidate": {
+          "conversations": 1,
+          "turns": 1,
+          "scripts": 0,
+          "directReadCalls": 0,
+          "readCallSitesPerScript": []
+        }
+      },
+      "recall": {
+        "stage1": 7,
+        "inline": 4,
+        "shown": 7,
+        "hunt": 3,
+        "huntUnique": 0
+      },
+      "consolidate": {
+        "status": "done",
+        "findings": 49,
+        "groups": 39,
+        "inline": 14,
+        "merged": 10,
+        "forced": 0,
+        "missing": 0,
+        "usd": 0.195
+      },
+      "comments": {
+        "inline": 14,
+        "summary": 24,
+        "merged": 8,
+        "refuted": 4,
+        "huntOnly": 0
+      },
+      "wronglyRefuted": [],
+      "huntUnique": [],
+      "inline": [
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/app-init.ts:87",
+          "title": "Startup clock restore uses stale settings after awaiting MIDI access",
+          "body": "`initializeMIDI` captures `clockSettings` before awaiting `requestMIDIAccess()` and uses that snapshot after the await. If the user turns clock sync off in Settings while the permission prompt is still open, `handleClockToggle(false)` tears down the listener. A later grant still calls `startClockSync` with the old input, so clock ticks drive `updatePlaybackTempo` while Settings shows sync as off. After the await, re-read `midiState.clockSync.enabled`/`selectedInputId` and `midiState.enabled`/`selectedDeviceId`."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/ProgressionSlot.svelte:52",
+          "title": "Focus lost when removing a slot drops the canvas to 4 slots",
+          "body": "`handleRemoveSlot` calls `removeSlot(index)` and never restores focus afterwards. When there are 5 slots, `canRemoveSlot` becomes false for every slot after the removal, so `{#if canRemoveSlot}` unmounts all the Remove buttons, including the one that has focus. Keyboard focus then falls back to the document body. After removing, call `focusSlotAfterClose(Math.min(index, progression.length - 1))`, as the inspector removal path already does."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/stores/progression.svelte.ts:837",
+          "title": "Loading a short saved progression pads it with silent slots",
+          "body": "`loadProgressionToCanvas` adds nulls until the progression reaches `MIN_PROGRESSION_SLOTS`. A saved 2-slot loop therefore plays on the canvas with 2 extra rest slots. Because `removeSlot` refuses to go below 4, the user cannot get the original length back. This contradicts the PR description, which says short saves still play at their saved length. Keep the loaded array at its saved length and do any padding only in the display."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/keyboard-shortcuts.ts:281",
+          "title": "Key-repeat handling returns the wrong result: held Ctrl/Cmd+S falls through to Save Page, rejected digits are reported as handled",
+          "body": "When a key repeats, the handler runs again against the current UI. The first Ctrl/Cmd+S opens the save modal. On repeats, the overlay or typing guard makes the handler return `false`, so `preventDefault` isn't called and the browser's Save Page dialog opens. The reverse also happens: the muted callbacks (`() => true`) report an out-of-range digit (e.g. `9` with four slots) as handled on repeats, even though the first press was rejected. Fix: record the result of the first press per key and return it for repeats, before the overlay and typing guards. Clear the record on keyup or blur. Test both the first keydown and the repeated keydown."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/keyboard-shortcuts.ts:289",
+          "title": "Global and save/export shortcuts ignore extra modifiers",
+          "body": "The new modifier guard runs only after `handleGlobalKey` and `handleModifier`. So Ctrl/Alt+Space still toggles playback and is consumed, and `handleModifier` accepts Ctrl+Shift+S or Ctrl+Alt+E. For example, Ctrl+Shift+S, which is the screenshot shortcut in Firefox, opens the app's Save dialog and its default is suppressed. Require exact modifiers: no ctrl/meta/alt for Space, and mod without Shift or Alt for S and E. Keep Shift allowed for `?`."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/SaveProgressionModal.svelte:261",
+          "title": "In-flight save clears or closes a form the user changed or reopened",
+          "body": "While `onSave` is pending, only the Save button is disabled. The inputs stay editable, and Cancel and dialog dismissal still work. When the earlier save resolves, the page sets `saveModalOpen = false`, which closes a dialog the user cancelled and reopened. `resetForm()` then clears the new draft. Fix: lock the inputs, Cancel and dismissal while `saving`, or tag each save with a dialog-session token and skip the reset/close when the token no longer matches."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/SaveProgressionModal.svelte:219",
+          "title": "Tag suggestion option selects only on mousedown, not on click",
+          "body": "The `li` option calls `addTag` only from `onmousedown`. Assistive technology that activates an element with a synthesized `click` and no mousedown cannot select a suggestion this way. Keep `mousedown` only for `preventDefault()` so the input keeps focus, and move `addTag(suggestion)` into an `onclick` handler."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/ChordInspector.svelte:180",
+          "title": "Delete chord moves focus to a non-interactive wrapper, so Enter adds globally",
+          "body": "After Delete chord, the slot is empty and has no `[data-slot-selection]`, so `focusSlotAfterClose` focuses the `role=group` wrapper (`tabindex=-1`). `isInteractiveTarget` doesn't treat the wrapper as interactive, and the slot was deselected. Pressing Enter then runs `onAddChord`, which fills the first empty slot instead of the focused one. Prefer `[data-slot-index=N] [data-empty-placement]` before the wrapper in `focusSlotAfterClose`."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/settings/MIDISettingsSection.svelte:58",
+          "title": "Clock-sync Enable button stays clickable while MIDI permission is pending",
+          "body": "`handleClockToggle` awaits `ensureMIDIAccess()` before it changes any state. The Enable button is never disabled and `isEnabled` stays false during the wait, so every extra click calls `onToggle(true)` again. Each click sends its own `requestMIDIAccess`, and each one then runs `setClockSyncEnabled`, `startClockSync` and persist. Nothing checks whether a result is stale, so a grant that resolves late still enables and persists sync even if Settings has closed. Fix: track a `pending` flag that disables the button and ignores re-entry, and drop results from a request that a newer toggle has replaced."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/settings/MIDISettingsSection.svelte:64",
+          "title": "Saved clock input that appears after startup or enable never gets a listener",
+          "body": "If the saved clock input is missing when sync starts (at startup in app-init or when enabling in Settings), `selectMIDIInput` returns false and `startClockSync` never calls `setupClockListener`. Neither the Refresh button nor midi-clock's statechange handler re-selects the saved input when it shows up. The picker shows it as selected with \"Waiting for clock...\", but nothing is listening. Fix: on Refresh or hot-plug, when sync is enabled and the saved input is now present but not selected, call `startClockSync(selectedInputId)` again."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/settings/MIDISettingsSection.svelte:55",
+          "title": "Denied/failed startup MIDI permission leaves clock sync shown as Enabled with no retry",
+          "body": "At startup, `initMIDIClockSettings` restores `enabled: true` before MIDI access is requested. If `requestMIDIAccess()` fails, `initializeMIDI` returns silently and records no error. Settings still shows \"Enabled\" with \"No MIDI inputs found\". Refresh only re-reads `getMIDIInputs()` and never asks for access again, so the only way to recover is to toggle sync off and on. Fix: record the permission failure, and have Refresh call `ensureMIDIAccess()` when access is missing, then restore the saved source. Alternatively, show a permission-retry action."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/midi-output.ts:205",
+          "title": "Output switch lets pending strum attacks and note-offs reach the new port",
+          "body": "`selectMIDIOutput` sends All Notes Off to the old port and then replaces `selectedOutput`. It does not cancel the strum attack timers or the loop note-off timers. Those timers call `sendNoteOn`/`sendNoteOff`, which look up `selectedOutput` only when they fire. If a strummed chord is still in progress during a switch, its remaining notes start on the new port, and that chord's note-offs also go to the new port. Fix: cancel each playing chord's pending attacks when switching ports, or tag each chord with the output it started on and skip sends when that output is no longer selected."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/midi-output.ts:408",
+          "title": "Late-boundary re-anchor check uses the previous cycle's length",
+          "body": "`scheduleNextLoop` compares `drift` with `totalLoopMs` from the cycle that just ended, not the cycle about to be scheduled. Take a loop that shrinks (fewer slots, or a faster `loopBpm`) at a boundary where the timer fires late. If the drift is at least the new cycle length but less than the old one, there is no re-anchor. Every slot is then skipped by `releaseTimeMs - lateByMs <= 0`, and the next boundary is scheduled with delay `max(0, totalLoopMs - drift) = 0`, so a whole cycle is lost. Fix: compute the new cycle's length (timeline × `eighthNoteMs(loopBpm)`) first, and compare drift against that before re-anchoring."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/midi-output.ts:132",
+          "title": "Statechange reconnects the saved output while MIDI output is disabled",
+          "body": "Now that `handleStateChange` is not overwritten by midi-clock, every statechange event calls `stateChangeCallback`. The toggle registers `reconcileSelectedOutput` there unconditionally. `reconcileSelectedOutput` connects the saved device without checking `midiState.enabled`. At startup with output disabled but clock sync on, opening the clock input fires a statechange. That selects the saved output and marks it connected, and later `stopAllMIDI`/`disposeMIDI` sends All Notes Off to it. Fix: keep refreshing the device list, but skip the reconnect in `reconcileSelectedOutput` when `!midiState.enabled`."
+        }
+      ],
+      "summaryList": [
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/app.css:240",
+          "title": "Onboarding tour ignores reduced motion through Driver.js smoothScroll"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/app.css:67",
+          "title": "Add-slot plus icon fades out mid-hover after foreground token change"
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/lib/components/ui/button/button.svelte:12",
+          "title": "The default button can fall below 4.5:1 on hover."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/ProgressionSlot.svelte:130",
+          "title": "Hidden hover-only actions stay tappable on hybrid touch devices"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/lib/stores/progression.svelte.ts:570",
+          "title": "Directly choosing Root after an audition clamps the chord to Root still won’t clear the saved inversion."
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/LibraryRail.svelte:274",
+          "title": "Selected rail button keeps competing muted text and hover utilities"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/SaveProgressionModal.svelte:106",
+          "title": "A failed tag refresh after a committed save causes duplicate saves"
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/lib/components/SaveProgressionModal.svelte:61",
+          "title": "When suggestions are available, this cancels Up/Down even during IME composition, preventing the user from navigating the IME’s candidate…"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/lib/components/SaveProgressionModal.svelte:179",
+          "title": "`availableTags` can refresh asynchronously after a library deletion."
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/SaveProgressionModal.svelte:61",
+          "title": "filteredSuggestions is a cached function, so the tag list is refiltered on every call"
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/SavedProgressionItem.svelte:155",
+          "title": "Popover actions drop the focus outline; the light-mode accent fill is too faint"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/indexeddb.ts:65",
+          "title": "Explicit-abort rejection message ends in 'undefined'"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/lib/components/PaletteChord.svelte:170",
+          "title": "The native button can place a chord on Space keyup outside a dialog if the page shortcut does not consume keydown (for example, the page …"
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/PaletteChord.svelte:130",
+          "title": "Palette dragleave clears the drop highlight while the pointer is still over a card"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/audio-playback.ts:470",
+          "title": "Edit between prep and commit overwrites prepared repeats with stale timing"
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/lib/utils/audition-controller.ts:465",
+          "title": "Audio startup can stay pending rather than reject when the browser blocks `AudioContext.resume()`."
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/audition-controller.ts:465",
+          "title": "Silent audition sequences now wait on, and can fail at, audio startup"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/quality-sweep.ts:203",
+          "title": "Suppressed dragstart point never starts the sweep"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/MIDISetupModal.svelte:80",
+          "title": "Failed MIDI test send still shows 'Sent!' status"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/components/MIDISetupModal.svelte:86",
+          "title": "Closing the MIDI modal through the bound prop keeps the old test status"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/midi-clock.ts:182",
+          "title": "Start/Continue leaves old clock timeout armed, which can cancel new playback"
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/midi-clock.ts:246",
+          "title": "Long tick gaps get averaged into the clock BPM (disconnect, or a stall before the timeout fires)"
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "v": "unverified",
+          "at": "src/lib/utils/midi-output.ts:143",
+          "title": "A rejected retry leaves the existing `midiAccess` in place but without its hot-plug listener."
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "v": "confirmed",
+          "at": "src/lib/utils/midi-output.ts:205",
+          "title": "Output switch sends All Notes Off on all 16 channels, even when idle"
+        }
+      ],
+      "refutedList": [
+        {
+          "src": "ocr",
+          "at": "src/app.css:244",
+          "title": "The sweep still moves for a full second in reduced-motion mode, even when there is no preview to time.",
+          "why": "not_a_defect",
+          "quote": "src/app.css:243 /* Functional, not decorative: the sweep shows how long the chord preview plays */"
+        },
+        {
+          "src": "ocr",
+          "at": "src/app.css:239",
+          "title": "The transport’s progress bar still sweeps across each playing chord with Reduce Motion enabled.",
+          "why": "not_a_defect",
+          "quote": "src/app.css:243 /* Functional, not decorative: the sweep shows how long the chord preview plays */"
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/SaveProgressionModal.svelte:107",
+          "title": "The new `onSave` contract explicitly allows throwing, but this branch swallows the error without any user feedback.",
+          "why": "handled_at",
+          "quote": "src/routes/+page.svelte:286 toast.error('Failed to save progression', {"
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/SaveProgressionModal.svelte:178",
+          "title": "The listbox is unmounted when there are no matches or the popup is closed, but `aria-controls` still points to its ID.",
+          "why": "not_a_defect",
+          "quote": "src/lib/components/SaveProgressionModal.svelte:177 aria-expanded={suggestionsVisible}"
+        }
+      ]
+    }
+  ]
+}
