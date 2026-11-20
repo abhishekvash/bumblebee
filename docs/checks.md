@@ -7,7 +7,7 @@ Each file is one check: YAML frontmatter plus instructions. Checks load from the
 name: no-raw-sql-in-handlers      # required, unique
 paths: ["src/api/**/*.ts"]       # required: runs only when changed files match
 severity: high                   # severity of its findings (critical|high|medium|low)
-model: fast                      # fast | deep (LLM checks)
+model: fast                      # fast | deep; accepted but not used yet (every LLM check runs on the fast tier)
 blocking: false                  # only deterministic checks (rule + llm: false) can block
 rule: ./rules/no-raw-sql.yml     # optional ast-grep rule (path relative to .bumblebee/checks/)
 llm: true                        # with `rule`: false = ast-grep hits ARE the findings; true = the LLM confirms each hit
