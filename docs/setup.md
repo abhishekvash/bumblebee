@@ -33,7 +33,10 @@ docker compose exec bumblebee node src/cli.ts login openai-codex   # ChatGPT/Cod
 docker compose exec bumblebee claude auth login                    # Claude subscription via Claude Code CLI
 docker compose exec bumblebee node src/cli.ts status                # shows which providers are configured
 ```
-- Optional API-key fallbacks go in `.env`: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`. `OPENAI_API_KEY` is also used for embeddings (M7).
+- `OPENAI_API_KEY` (`.env`): the design check's similarity index (text-embedding-3-large @1024; ~$1 for a 1.7k-file repo) and a paid fallback.
+  Put it in its own OpenAI project with a monthly budget cap.
+- `TYPESAFE_API_KEY` (`.env`): Jev classifier for the design check (triage + screening).
+- `ANTHROPIC_API_KEY` (optional): paid Claude fallback when the Claude Code subscription is rate-limited.
 - Use **dedicated bot seats** for subscriptions where possible (see the subscription ToS risk in `PLAN.md`).
 
 ## 6. Operate
@@ -47,7 +50,44 @@ docker compose exec bumblebee node src/cli.ts status                # shows whic
 | betterleaks | 1.10.1 | sha256 from upstream `checksums.txt` |
 | osv-scanner | 2.7.1 | sha256 from upstream `osv-scanner_SHA256SUMS` |
 | opengrep | 2.0.0 | sha256 recorded by us (upstream publishes sigstore sig/cert only) |
+| ruff | 0.17.6 | sha256 from upstream `.sha256` |
+| actionlint | 1.7.12 | sha256 from upstream `checksums.txt` |
+| hadolint | 2.15.1 | sha256 recorded by us (GPL-3.0, unmodified binary) |
+| zizmor | 1.32.0 | sha256 recorded by us |
+| fallow | 3.44.0 | npm version pin (self-verifies its signed native binary) |
+| ast-grep | 0.51.3 | npm version pin (lockfile) |
 | open-code-review (ocr) | 1.13.13 | npm version pin |
 | Claude Code CLI | 2.1.328 | npm version pin; auto-update disabled |
 | pi-durable / pi-ai / chord / pi-schema | 1.5.2 | exact npm pins + lockfile |
 | pi-claude-code | git `d5b5e04` | vendored source, compiled in the image |
+
+## Per-repo configuration (`.bumblebee/` on the default branch)
+```yaml
+# .bumblebee/config.yml (all optional)
+enabled: true
+minSeverity: medium        # AI findings below this are hidden
+exclude: ["**/generated/**"]
+ai: true
+lead: false                # cross-file lead pass: +recall, +70% cost (see eval/RESULTS.md)
+checks: { design: true }
+scanners: { fallow: true, ruff: true, hadolint: true, zizmor: true, actionlint: true }  # security scanners can't be disabled
+models: { review: deep }   # deep | fast
+background: "Payments service; money is integer cents."
+```
+- `.bumblebee/review.md`: free-form review notes for this repo (system prompt).
+- `.bumblebee/learnings.md`: accepted learnings (maintained via the rolling `bumblebee/learnings` PR).
+- `.bumblebee/checks/*.md`: focused checks. See `docs/checks.md`.
+
+## Commands (PR comments)
+- `@bumblebee review`: full re-review (write access required).
+- `@bumblebee waive <fp> <reason>`: waive a blocking finding (write access, not the PR author).
+- `@bumblebee atlas <feature>`: show an atlas page (once product pages exist).
+- Replies in Bumblebee threads are answered. "False positive" on an AI finding suppresses it for this PR.
+
+## Local development
+```sh
+pnpm install && pnpm build:vendor
+BB_TOOLS_DIR=$PWD/.tools node src/cli.ts review owner/repo#123 --dry-run [--show-prompt] [--no-ai]
+node eval/run.ts eval/cases/subset20.json --out eval/results/x.json      # quality eval
+```
+Dev tools use `~/.pi/agent/auth.json` (or `BB_CREDENTIALS`) **in place** and the `gh` token for reads.
