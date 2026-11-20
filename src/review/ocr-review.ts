@@ -80,7 +80,14 @@ export async function ocrReview(a: {
 		...(a.exclude.length ? ["--exclude", a.exclude.join(",")] : []),
 		...(a.background ? ["--background", a.background.slice(0, 4000)] : []),
 	];
-	const r = await exec(a.bin, argv, { cwd: a.worktree, timeoutMs: (timeoutMin + 5) * 60_000 });
+	// session-id routes each OCR conversation to one ChatGPT backend so its growing prefix stays cached (OCR issue
+	// #1845 / PR #1944, unmerged as of 1.13.13). Measured on one PR: 12% → 89% cached input. OCR merges env headers
+	// into extra_headers, where {ocr_session_key} expands per conversation; harmless on the API route.
+	const r = await exec(a.bin, argv, {
+		cwd: a.worktree,
+		timeoutMs: (timeoutMin + 5) * 60_000,
+		env: { OCR_LLM_EXTRA_HEADERS: process.env.OCR_LLM_EXTRA_HEADERS ?? "session-id={ocr_session_key}" },
+	});
 	const seconds = Math.round((Date.now() - t0) / 1000);
 	let d: { status?: string; comments?: OcrComment[]; summary?: { total_tokens?: number } };
 	try {
