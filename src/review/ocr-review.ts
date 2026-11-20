@@ -55,9 +55,12 @@ export async function ocrReview(a: {
 	timeoutMin?: number;
 	/** Reuse an earlier OCR session for the same range and model (crash/restart recovery). Default true. */
 	resume?: boolean;
+	/** The review task's signal: superseding or closing the PR stops OCR. */
+	signal?: AbortSignal;
 }): Promise<OcrReviewOutcome> {
 	const t0 = Date.now();
-	const prior = a.resume === false ? undefined : await resumableSession(a.bin, a.worktree, a.from, a.to, a.model);
+	const prior =
+		a.resume === false ? undefined : await resumableSession(a.bin, a.worktree, a.from, a.to, a.model, a.signal);
 	if (prior) {
 		const r = await runOcr(a, prior);
 		// OCR refuses a resume whose inputs changed (rules, provider, model, diff); then run fresh
@@ -79,11 +82,13 @@ export async function resumableSession(
 	from: string,
 	to: string,
 	model: string | undefined,
+	signal?: AbortSignal,
 ): Promise<string | undefined> {
 	const repo = await fs.realpath(worktree).catch(() => worktree);
 	const r = await exec(bin, ["session", "list", "--repo", repo, "--json", "--limit", "20"], {
 		cwd: worktree,
 		timeoutMs: 30_000,
+		...(signal ? { signal } : {}),
 	});
 	if (r.code !== 0) return undefined;
 	try {
@@ -153,16 +158,29 @@ async function runOcr(
 		cwd: a.worktree,
 		timeoutMs: timeoutMin > 0 ? (timeoutMin + 5) * 60_000 : 6 * 3600_000,
 		env: { OCR_LLM_EXTRA_HEADERS: process.env.OCR_LLM_EXTRA_HEADERS ?? "session-id={ocr_session_key}" },
+		...(a.signal ? { signal: a.signal } : {}),
+	});
+	a.signal?.throwIfAborted();
+	const limited = /usage limit|rate limit|quota/i.test(r.stdout + r.stderr);
+	const fail = (why: string) => ({
+		status: "failed" as const,
+		detail: `ocr review failed (exit ${r.code}): ${why}${limited ? " (model usage limit reached)" : ""}`,
+		...(limited ? { quota: true } : {}),
+		findings: [],
+		tokens: 0,
 	});
 	let d: { status?: string; comments?: OcrComment[]; summary?: { total_tokens?: number } };
 	try {
 		d = JSON.parse(r.stdout);
 	} catch {
-		const why = r.spawnError ?? tail(r.stderr || r.stdout);
-		return { status: "failed", detail: `ocr review failed (exit ${r.code}): ${why}`, findings: [], tokens: 0 };
+		return fail(r.spawnError ?? tail(r.stderr || r.stdout));
 	}
-	const findings = ocrFindings(d.comments ?? []);
-	const quota = /usage limit|rate limit|quota/i.test(r.stdout + r.stderr) && d.status !== "complete";
+	// valid JSON of the wrong shape is a controlled OCR failure, not a crash of the review phase
+	if (!d || typeof d !== "object" || (d.comments !== undefined && !Array.isArray(d.comments)))
+		return fail("unexpected output shape");
+	const comments = (d.comments ?? []).filter(validComment);
+	const findings = ocrFindings(comments);
+	const quota = limited && d.status !== "complete";
 	const status = d.status === "complete" ? "done" : findings.length ? "partial" : "failed";
 	return {
 		status,
@@ -173,6 +191,23 @@ async function runOcr(
 		findings,
 		tokens: d.summary?.total_tokens ?? 0,
 	};
+}
+
+/** A usable OCR comment: a repo-relative path, a positive line, and text. */
+function validComment(c: unknown): c is OcrComment {
+	const x = c as Partial<OcrComment> | null;
+	return (
+		!!x &&
+		typeof x.path === "string" &&
+		x.path.length > 0 &&
+		!x.path.startsWith("/") &&
+		!x.path.split("/").includes("..") &&
+		Number.isInteger(x.start_line) &&
+		(x.start_line as number) >= 1 &&
+		(x.end_line === undefined ||
+			(Number.isInteger(x.end_line) && (x.end_line as number) >= (x.start_line as number))) &&
+		typeof x.content === "string"
+	);
 }
 
 /** OCR comments (CLI JSON output or session log `review_item_done` entries) as findings. */

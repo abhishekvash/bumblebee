@@ -12,6 +12,8 @@ import { applyConsolidation, type ConsolidateOutcome, consolidate } from "../age
 import { type HuntOutcome, hunt } from "../agents/hunt.ts";
 import { type VerifyOutcome, verifyClaims } from "../agents/verify.ts";
 import { prDiff } from "../git/workspace.ts";
+import { AnchorMap } from "../github/diff.ts";
+import { RetryLater } from "../models/admission.ts";
 import { ROLES } from "../models/index.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import type { ChecksOutcome } from "./checks.ts";
@@ -19,6 +21,7 @@ import { type Finding, fingerprint, originKey, SEVERITY_RANK, type Severity } fr
 import { type OcrReviewOutcome, ocrReview } from "./ocr-review.ts";
 import type { AiOutcome, Prepared } from "./pipeline.ts";
 import { scratchFor } from "./pipeline.ts";
+import { redactSecrets } from "./redact.ts";
 import type { FunnelRow, FunnelSummary } from "./render.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: runtime generics
@@ -31,6 +34,9 @@ export type FunnelWork = {
 };
 
 const diffFor = (p: Prepared) => (paths: readonly string[]) => prDiff(p.mirror, p.deltaFrom, p.headSha, paths);
+
+const OCR_QUOTA_RETRIES = 6;
+const OCR_QUOTA_WAIT_MS = 30 * 60_000;
 
 /** Native OCR review of the delta. Memoized per task, so a rerun after a crash doesn't pay for it twice. */
 export async function ocrStage(runtime: RT, p: Prepared, context: Context): Promise<OcrReviewOutcome> {
@@ -51,7 +57,18 @@ export async function ocrStage(runtime: RT, p: Prepared, context: Context): Prom
 		exclude: p.base.config.exclude,
 		scratch: scratchFor(p.worktree, "ocr"),
 		...(p.base.config.background ? { background: p.base.config.background } : {}),
+		signal: runtime.signal,
 	});
+	if (r.quota) {
+		// usage limit: wait for the model and rerun (resuming OCR's session) instead of trusting a partial pass; after
+		// OCR_QUOTA_RETRIES waits, go on with what it produced
+		for (let n = 0; n < OCR_QUOTA_RETRIES; n++) {
+			const k = `${key}:quota:${n}`;
+			if (await runtime.memo(k, context)) continue;
+			await runtime.memo(k, true, context);
+			throw new RetryLater(Date.now() + OCR_QUOTA_WAIT_MS, r.detail ?? "OCR usage limit reached");
+		}
+	}
 	if (r.status !== "failed" && !r.quota) await runtime.memo(key, r, context);
 	return r;
 }
@@ -62,10 +79,8 @@ export function huntStage(runtime: RT, p: Prepared, pr: { title: string; body: s
 		{
 			key: `hunt-${p.deltaFrom.slice(0, 8)}-${p.headSha.slice(0, 8)}`,
 			changedPaths: p.deltaPaths,
-			...(p.areas && p.areas.areas.length > 1
-				? { areas: p.areas.areas.map((x) => ({ name: x.name, paths: x.paths })) }
-				: {}),
-			diff: p.diff,
+			// the area plan is filtered of excluded and generated files; honour it for one area too (no plan: all paths)
+			...(p.areas ? { areas: p.areas.areas.map((x) => ({ name: x.name, paths: x.paths })) } : {}),
 			diffFor: diffFor(p),
 			title: pr.title,
 			body: pr.body,
@@ -151,7 +166,10 @@ export function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null 
 	});
 	const added: Finding[] = [];
 	for (const h of fw.hunt?.findings ?? []) {
-		const twin = out.findIndex((o) => o.origin.kind === "ai" && o.origin.reviewer === "ocr" && overlaps(o, h));
+		// a refuted OCR claim nearby is not the same finding: the hunter's stays (the consolidator merges real duplicates)
+		const twin = out.findIndex(
+			(o) => o.origin.kind === "ai" && o.origin.reviewer === "ocr" && o.meta?.verify !== "refuted" && overlaps(o, h),
+		);
 		if (twin >= 0) {
 			const o = out[twin]!;
 			out[twin] = { ...o, meta: { ...o.meta, alsoFoundBy: "opus" } };
@@ -162,7 +180,7 @@ export function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null 
 	added.sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);
 	const perArea = new Map<string, number>();
 	const kept = added.filter((f) => {
-		const k = String(f.meta?.area ?? "");
+		const k = String(f.meta?.areaId ?? f.meta?.area ?? "");
 		const n = perArea.get(k) ?? 0;
 		perArea.set(k, n + 1);
 		return n < HUNT_CAP_PER_AREA;
@@ -190,6 +208,10 @@ export function consolidateStage(
 			title: pr.title,
 			minSeverity: p.base.config.minSeverity,
 			...(p.base.config.maxInline !== undefined ? { maxInline: p.base.config.maxInline } : {}),
+			anchorable: (() => {
+				const anchors = AnchorMap.fromDiff(p.diff);
+				return (f: Finding) => anchors.anchor(f.path, f.startLine, f.endLine, f.side ?? "RIGHT") !== undefined;
+			})(),
 		},
 		context,
 	);
@@ -232,7 +254,8 @@ export function funnelOutcome(ocr: OcrReviewOutcome | null, fw: FunnelWork): AiO
 		usd: (v?.usd ?? 0) + (h?.usd ?? 0),
 		models: [`ocr/${ROLES.ocr.chain[0]!.modelId}`, ...new Set([v?.model, h?.model].filter((x): x is string => !!x))],
 		fallbackUsed: false,
-		ranOrigins: [...(ok(ocr?.status) ? ["ai:ocr"] : []), ...(ok(h?.status) ? ["ai:hunt"] : [])],
+		// only a complete pass re-reviewed every delta path; a partial one must not mark absent findings possibly fixed
+		ranOrigins: [...(ocr?.status === "done" ? ["ai:ocr"] : []), ...(h?.status === "done" ? ["ai:hunt"] : [])],
 	};
 }
 
@@ -261,7 +284,10 @@ export function funnelSummary(findings: readonly Finding[], fw: FunnelWork, minS
 		.map((f) => row(f, v(f) === "unverified" ? "unverified" : `${v(f) ?? "reported"}, ${f.severity}`));
 	const refuted = findings
 		.filter((f) => v(f) === "refuted")
-		.map((f) => row(f, `${String(f.meta?.refutation ?? "refuted")}: ${String(f.meta?.quote ?? "").slice(0, 160)}`));
+		// the quote is source text from the PR: redact credentials before it is published
+		.map((f) =>
+			row(f, `${String(f.meta?.refutation ?? "refuted")}: ${redactSecrets(String(f.meta?.quote ?? "")).slice(0, 160)}`),
+		);
 	const checks = Object.values(fw.verify?.checks ?? {});
 	return {
 		...(fw.verify
