@@ -11,8 +11,9 @@
  */
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
-import { git } from "../git/workspace.ts";
 import type { Finding, Severity } from "../review/finding.ts";
+import { exportBase, regularFiles } from "./export.ts";
+import { POLICIES } from "./policy.ts";
 import { exec, type ScanContext, type Scanner, type ScanResult, tail } from "./types.ts";
 
 type Raw = {
@@ -26,22 +27,20 @@ type Raw = {
 	category: string;
 };
 
-/** Copy `files` at `sha` into `root` (missing files are skipped). Returns the files written. */
-async function exportFiles(mirror: string, sha: string, files: readonly string[], root: string): Promise<string[]> {
-	const out: string[] = [];
-	for (const f of files) {
-		const content = await git(mirror, ["show", `${sha}:${f}`]).catch(() => undefined);
-		if (content === undefined) continue;
-		await fs.mkdir(join(root, f, ".."), { recursive: true });
-		await fs.writeFile(join(root, f), content);
-		out.push(f);
-	}
-	return out;
-}
-
-async function lineAt(root: string, path: string, line: number): Promise<string> {
-	const text = await fs.readFile(join(root, path), "utf8").catch(() => "");
-	return (text.split("\n")[line - 1] ?? "").replace(/\s+/g, " ").trim();
+/** Normalized text of 1-based `line` in root/path; each file is read once per scan. */
+function lineReader(root: string): (path: string, line: number) => Promise<string> {
+	const cache = new Map<string, Promise<string[]>>();
+	return async (path, line) => {
+		let lines = cache.get(path);
+		if (!lines) {
+			lines = fs
+				.readFile(join(root, path), "utf8")
+				.catch(() => "")
+				.then((t) => t.split("\n"));
+			cache.set(path, lines);
+		}
+		return ((await lines)[line - 1] ?? "").replace(/\s+/g, " ").trim();
+	};
 }
 
 /**
@@ -52,6 +51,8 @@ function advisory(
 	name: string,
 	select: (p: string) => boolean,
 	runOn: (ctx: ScanContext, root: string, files: string[]) => Promise<Raw[] | { error: string }>,
+	/** The tool does its own new-vs-base attribution: skip exporting and re-running the base copy. */
+	opts: { ownBaseline?: boolean } = {},
 ): Scanner {
 	return {
 		name,
@@ -59,35 +60,37 @@ function advisory(
 		applies: (ctx) => ctx.changedPaths.some(select),
 		async run(ctx): Promise<ScanResult> {
 			const t0 = Date.now();
-			const files = ctx.changedPaths.filter(select);
-			const headFiles: string[] = [];
-			for (const f of files) if (await fs.stat(join(ctx.worktree, f)).catch(() => undefined)) headFiles.push(f);
+			const failed = (detail: string): ScanResult => ({
+				scanner: name,
+				completion: "tool_failed",
+				security: false,
+				findings: [],
+				durationMs: Date.now() - t0,
+				detail,
+			});
+			const headFiles = await regularFiles(ctx.worktree, ctx.changedPaths.filter(select));
 			const baseRoot = join(ctx.scratch, "base");
-			const baseFiles = await exportFiles(ctx.mirror, ctx.mergeBase, headFiles, baseRoot);
+			const exported = opts.ownBaseline ? { files: [] } : await exportBase(ctx, headFiles, baseRoot);
+			if ("error" in exported) return failed(exported.error);
+			const baseFiles = exported.files;
 			const [head, base] = await Promise.all([
 				runOn(ctx, ctx.worktree, headFiles),
 				baseFiles.length ? runOn(ctx, baseRoot, baseFiles) : Promise.resolve([] as Raw[]),
 			]);
 			const durationMs = Date.now() - t0;
-			if ("error" in head)
-				return {
-					scanner: name,
-					completion: "tool_failed",
-					security: false,
-					findings: [],
-					durationMs,
-					detail: head.error,
-				};
+			if ("error" in head) return failed(head.error);
+			// without a baseline every pre-existing finding would look new: report the comparison as incomplete
+			if ("error" in base) return failed(`baseline: ${base.error}`);
+			const baseLine = lineReader(baseRoot);
+			const headLine = lineReader(ctx.worktree);
 			const baseKeys = new Map<string, number>();
-			if (!("error" in base)) {
-				for (const r of base) {
-					const k = `${r.rule}|${r.path}|${await lineAt(baseRoot, r.path, r.startLine)}`;
-					baseKeys.set(k, (baseKeys.get(k) ?? 0) + 1);
-				}
+			for (const r of base) {
+				const k = `${r.rule}|${r.path}|${await baseLine(r.path, r.startLine)}`;
+				baseKeys.set(k, (baseKeys.get(k) ?? 0) + 1);
 			}
 			const findings: Finding[] = [];
 			for (const r of head) {
-				const text = await lineAt(ctx.worktree, r.path, r.startLine);
+				const text = await headLine(r.path, r.startLine);
 				const k = `${r.rule}|${r.path}|${text}`;
 				const pre = (baseKeys.get(k) ?? 0) > 0;
 				if (pre) baseKeys.set(k, baseKeys.get(k)! - 1);
@@ -102,11 +105,12 @@ function advisory(
 					title: r.title.slice(0, 140),
 					body: `${r.body}\n\n<sub>${name} · advisory</sub>`,
 					anchorText: text || `L${r.startLine}`,
-					blocking: false,
+					// advisory: the versioned policy table says these never block
+					blocking: !pre && (POLICIES[name]?.blocks({ severity: r.severity, rule: r.rule }) ?? false),
 					meta: { preexisting: pre },
 				});
 			}
-			return { scanner: name, completion: "ok", security: false, findings, durationMs };
+			return { scanner: name, completion: "ok", security: false, findings, durationMs, covered: headFiles };
 		},
 	};
 }
@@ -134,10 +138,11 @@ export const ruff = advisory(
 			"json",
 			"--no-cache",
 			"--exit-zero",
-			...(cfg !== undefined ? ["--config", await writeTmp(ctx, "ruff.toml", cfg)] : ["--isolated"]),
+			...(cfg !== undefined ? ["--config", await writeTmp(ctx, root, "ruff.toml", cfg)] : ["--isolated"]),
+			"--",
 			...files,
 		];
-		const r = await exec(ctx.bin("ruff"), args, { cwd: root, timeoutMs: 120_000 });
+		const r = await exec(ctx.bin("ruff"), args, { cwd: root, timeoutMs: 120_000, signal: ctx.signal });
 		if (r.spawnError || r.code !== 0) return { error: r.spawnError ?? `exit ${r.code}: ${tail(r.stderr)}` };
 		type R = {
 			code: string;
@@ -166,16 +171,26 @@ export const hadolint = advisory(
 	(p) => /(^|\/)(Dockerfile|Containerfile)([.-][\w.-]+)?$|\.dockerfile$/i.test(p),
 	async (ctx, root, files) => {
 		const out: Raw[] = [];
-		const cfg = ctx.baseFiles[".hadolint.yaml"];
+		if (files.length === 0) return out;
+		// always an explicit config (base, or an empty one) so a `.hadolint.yaml` added by the PR is never discovered
+		const cfg = await writeTmp(ctx, root, "hadolint.yaml", ctx.baseFiles[".hadolint.yaml"] ?? "{}\n");
 		for (const f of files) {
-			const r = await exec(
-				ctx.bin("hadolint"),
-				["--no-fail", "-f", "json", ...(cfg !== undefined ? ["-c", await writeTmp(ctx, "hadolint.yaml", cfg)] : []), f],
-				{ cwd: root, timeoutMs: 60_000 },
-			);
+			const r = await exec(ctx.bin("hadolint"), ["--no-fail", "-f", "json", "-c", cfg, "--", f], {
+				cwd: root,
+				timeoutMs: 60_000,
+				signal: ctx.signal,
+			});
 			if (r.spawnError) return { error: r.spawnError };
+			// --no-fail already maps lint findings to exit 0; any other exit is an invocation or input error
+			if (r.code !== 0) return { error: `exit ${r.code}: ${tail(r.stderr)}` };
 			type R = { code: string; file: string; line: number; level: string; message: string };
-			for (const x of JSON.parse(r.stdout || "[]") as R[])
+			let parsed: R[];
+			try {
+				parsed = JSON.parse(r.stdout || "[]") as R[];
+			} catch {
+				return { error: `bad JSON: ${tail(r.stdout)}` };
+			}
+			for (const x of parsed)
 				out.push({
 					rule: x.code,
 					path: f,
@@ -195,10 +210,13 @@ export const hadolint = advisory(
 const WORKFLOW = (p: string) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(p);
 export const actionlint = advisory("actionlint", WORKFLOW, async (ctx, root, files) => {
 	if (files.length === 0) return [];
-	const r = await exec(ctx.bin("actionlint"), ["-format", "{{json .}}", "-no-color", ...files], {
-		cwd: root,
-		timeoutMs: 60_000,
-	});
+	// explicit config (base, or empty) on both sides: never discover a `.github/actionlint.yaml` added by the PR
+	const cfg = await writeTmp(ctx, root, "actionlint.yaml", ctx.baseFiles[".github/actionlint.yaml"] ?? "{}\n");
+	const r = await exec(
+		ctx.bin("actionlint"),
+		["-config-file", cfg, "-format", "{{json .}}", "-no-color", "--", ...files],
+		{ cwd: root, timeoutMs: 60_000, signal: ctx.signal },
+	);
 	if (r.spawnError) return { error: r.spawnError };
 	if (r.code !== 0 && r.code !== 1) return { error: `exit ${r.code}: ${tail(r.stderr)}` };
 	type R = { message: string; filepath: string; line: number; kind: string };
@@ -217,10 +235,15 @@ export const actionlint = advisory("actionlint", WORKFLOW, async (ctx, root, fil
 // ── zizmor (workflow security) ─────────────────────────────────────────────
 export const zizmor = advisory("zizmor", WORKFLOW, async (ctx, root, files) => {
 	if (files.length === 0) return [];
-	const r = await exec(ctx.bin("zizmor"), ["--format", "json", "--offline", "--no-progress", ...files], {
-		cwd: root,
-		timeoutMs: 120_000,
-	});
+	const r = await exec(
+		ctx.bin("zizmor"),
+		["--format", "json", "--offline", "--no-progress", "--no-config", "--", ...files],
+		{
+			cwd: root,
+			timeoutMs: 120_000,
+			signal: ctx.signal,
+		},
+	);
 	if (r.spawnError) return { error: r.spawnError };
 	// zizmor exits non-zero when it finds issues (10-14); >1 with empty stdout is a tool error
 	if (!r.stdout.trim().startsWith("[")) return { error: `exit ${r.code}: ${tail(r.stderr)}` };
@@ -235,7 +258,8 @@ export const zizmor = advisory("zizmor", WORKFLOW, async (ctx, root, files) => {
 		determinations: { severity: string; confidence: string };
 		locations: Loc[];
 	};
-	const sev = (s: string): Severity => (s === "High" ? "high" : s === "Medium" ? "medium" : "low");
+	const SEV: Record<string, Severity> = { High: "high", Medium: "medium" };
+	const sev = (s: string): Severity => SEV[s] ?? "low";
 	const out: Raw[] = [];
 	for (const x of JSON.parse(r.stdout) as R[]) {
 		if (x.determinations.confidence === "Low" && x.determinations.severity !== "High") continue;
@@ -264,10 +288,13 @@ export const fallow = advisory(
 		// fallow analyses the whole project graph; only meaningful at head (root === worktree). Base copies of single
 		// files have no project around them, so base runs return nothing and every head finding counts as new.
 		if (root !== ctx.worktree || files.length === 0) return [];
-		const r = await exec(ctx.bin("fallow"), ["audit", "--format", "json", "--changed-since", ctx.mergeBase], {
-			cwd: root,
-			timeoutMs: 300_000,
-		});
+		// explicit empty config: a fallow config added or changed by the PR must not change what is reported
+		const cfg = await writeTmp(ctx, root, "fallowrc.json", "{}\n");
+		const r = await exec(
+			ctx.bin("fallow"),
+			["audit", "--format", "json", "--changed-since", ctx.mergeBase, "-c", cfg],
+			{ cwd: root, timeoutMs: 300_000, signal: ctx.signal },
+		);
 		if (r.spawnError) return { error: r.spawnError };
 		const start = r.stdout.indexOf("{");
 		if (start < 0) return r.code === 0 ? [] : { error: `exit ${r.code}: ${tail(r.stderr)}` };
@@ -313,10 +340,14 @@ export const fallow = advisory(
 				if (o && typeof o === "object") add("duplication", o as Record<string, unknown>);
 		return out;
 	},
+	{ ownBaseline: true },
 );
 
-async function writeTmp(ctx: ScanContext, name: string, content: string): Promise<string> {
-	const p = join(ctx.scratch, name);
+/** Stage a config file in scratch; head and base runs get separate copies so concurrent runs never share a file. */
+async function writeTmp(ctx: ScanContext, root: string, name: string, content: string): Promise<string> {
+	const dir = join(ctx.scratch, root === ctx.worktree ? "cfg-head" : "cfg-base");
+	await fs.mkdir(dir, { recursive: true });
+	const p = join(dir, name);
 	await fs.writeFile(p, content);
 	return p;
 }

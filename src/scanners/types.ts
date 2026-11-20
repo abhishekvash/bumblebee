@@ -11,6 +11,8 @@ export type ScanResult = {
 	readonly findings: Finding[];
 	readonly durationMs: number;
 	readonly detail?: string;
+	/** File-scoped scanners: the paths actually analysed. Only these can have open findings marked fixed. */
+	readonly covered?: readonly string[];
 };
 
 export type ScanContext = {
@@ -50,7 +52,8 @@ export function exec(
 			{
 				cwd: opts.cwd,
 				timeout: opts.timeoutMs ?? 300_000,
-				maxBuffer: 256 << 20,
+				// bounded per child (scanners run in parallel, two children each): over-budget output fails the run
+				maxBuffer: 64 << 20,
 				signal: opts.signal,
 				env: {
 					PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
@@ -60,10 +63,16 @@ export function exec(
 				},
 			},
 			(error, stdout, stderr) => {
-				const e = error as (NodeJS.ErrnoException & { code?: number | string }) | null;
-				if (e && typeof e.code === "string")
+				const e = error as
+					| (NodeJS.ErrnoException & { code?: number | string; killed?: boolean; signal?: string | null })
+					| null;
+				if (!e) return resolve({ code: 0, stdout, stderr });
+				if (typeof e.code === "string")
 					return resolve({ code: null, stdout, stderr, spawnError: `${e.code}: ${e.message}` });
-				resolve({ code: e ? (typeof e.code === "number" ? e.code : 1) : 0, stdout, stderr });
+				// timeout / abort / signal: the run did not finish, so its output is not a result (never a synthetic exit 1)
+				if (e.killed || e.signal || typeof e.code !== "number")
+					return resolve({ code: null, stdout, stderr, spawnError: `killed (${e.signal ?? "no exit code"})` });
+				resolve({ code: e.code, stdout, stderr });
 			},
 		);
 	});
