@@ -10,6 +10,8 @@ import type { Finding, Severity } from "./finding.ts";
 export type OcrReviewOutcome = {
 	status: "done" | "partial" | "failed";
 	detail?: string;
+	/** The model's usage limit cut the review short; callers retry later instead of trusting a partial result. */
+	quota?: boolean;
 	findings: Finding[];
 	tokens: number;
 	seconds: number;
@@ -109,10 +111,14 @@ export async function ocrReview(a: {
 			meta: { ocrSeverity: c.severity ?? null },
 		};
 	});
+	const quota = /usage limit|rate limit|quota/i.test(r.stdout + r.stderr) && d.status !== "complete";
 	const status = d.status === "complete" ? "done" : findings.length ? "partial" : "failed";
 	return {
 		status,
-		...(status !== "done" ? { detail: `ocr status ${d.status ?? "unknown"}` } : {}),
+		...(status !== "done"
+			? { detail: `ocr status ${d.status ?? "unknown"}${quota ? " (model usage limit reached)" : ""}` }
+			: {}),
+		...(quota ? { quota: true } : {}),
 		findings,
 		tokens: d.summary?.total_tokens ?? 0,
 		seconds,

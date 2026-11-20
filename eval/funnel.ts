@@ -288,6 +288,13 @@ for (const c of cases) {
 		if (den?.conversationId !== undefined) codemodeStats = await transcriptStats(h, den.conversationId);
 		await h.close(ctx);
 
+		if (ocrOut?.quota) {
+			console.log(`${c.id} STOP: model usage limit reached; not scoring a partial run`);
+			row.error = "quota";
+			results.push(row);
+			writeFileSync(out, JSON.stringify({ results }, null, 2));
+			process.exit(3);
+		}
 		// ---- score
 		const after = applyDenoise(stage1, den);
 		const shown = after.filter((f) => f.meta?.denoise !== "dropped");

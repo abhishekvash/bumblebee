@@ -106,7 +106,10 @@ For EVERY candidate, decide:
     critical = security hole, data loss or corruption, outage;
     high = user-visible bug or broken behaviour on a realistic path;
     medium = real bug on a narrower path, or a robustness gap with concrete consequences;
-    low = minor, cosmetic, or only theoretically reachable.
+    low = cosmetic, or only theoretically reachable.
+  Rate by what happens to users or data when the bug triggers, not by how sure you are or how small the fix is.
+  A real behaviour bug on a normal user path (UI unlocks too early, state gets stuck, a request is lost) is at
+  least medium even when the fix is one line.
   Rewrite the title (at most 12 words, names the defect) and the body (what breaks, in which situation, and the fix;
   2 to 5 sentences, no filler). Keep a code suggestion only when it is small and certainly correct.
 - drop: wrong (the code already handles it), speculative, not caused by this change, a style/naming/formatting nit,
