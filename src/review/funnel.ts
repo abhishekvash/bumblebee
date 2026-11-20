@@ -60,6 +60,9 @@ export function huntStage(runtime: RT, p: Prepared, pr: { title: string; body: s
 		{
 			key: `hunt-${p.deltaFrom.slice(0, 8)}-${p.headSha.slice(0, 8)}`,
 			changedPaths: p.deltaPaths,
+			...(p.areas && p.areas.areas.length > 1
+				? { areas: p.areas.areas.map((x) => ({ name: x.name, paths: x.paths })) }
+				: {}),
 			diff: p.diff,
 			diffFor: diffFor(p),
 			title: pr.title,
@@ -110,7 +113,8 @@ export function verifyStage(
 const overlaps = (a: Finding, b: Finding) =>
 	a.path === b.path && a.startLine <= b.endLine + 3 && b.startLine <= a.endLine + 3;
 
-const HUNT_CAP = 8;
+/** At most this many hunter-only findings per review area (so a big PR isn't capped like a small one). */
+const HUNT_CAP_PER_AREA = 8;
 
 /**
  * Apply verifier checks to stage-1 findings (rewrites keep the original fingerprint via meta.fpTitle) and add the
@@ -154,7 +158,14 @@ export function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null 
 		added.push(h);
 	}
 	added.sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);
-	return [...out, ...added.slice(0, HUNT_CAP)];
+	const perArea = new Map<string, number>();
+	const kept = added.filter((f) => {
+		const k = String(f.meta?.area ?? "");
+		const n = perArea.get(k) ?? 0;
+		perArea.set(k, n + 1);
+		return n < HUNT_CAP_PER_AREA;
+	});
+	return [...out, ...kept];
 }
 
 /**
@@ -259,6 +270,8 @@ export function funnelSummary(findings: readonly Finding[], fw: FunnelWork, minS
 		unverified: checks.filter((c) => c.status === "unverified").length,
 		refutedCount: checks.filter((c) => c.status === "refuted").length,
 		hunted: fw.hunt?.findings.length ?? 0,
+		...(fw.hunt?.areas && fw.hunt.areas > 1 ? { huntAreas: fw.hunt.areas } : {}),
+		...(fw.hunt?.omitted?.length ? { notInPrompt: fw.hunt.omitted.length } : {}),
 		huntOverlap: findings.filter((f) => f.meta?.alsoFoundBy === "opus").length,
 		merged: findings.filter((f) => f.meta?.placement === "merged").length,
 		...(fw.consolidate && fw.consolidate.status === "failed"

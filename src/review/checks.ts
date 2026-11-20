@@ -13,6 +13,7 @@ import { runSubagent } from "../agents/subagent.ts";
 import { type CheckDef, matchesAny } from "../config/repo-config.ts";
 import { prDiff } from "../git/workspace.ts";
 import { exec } from "../scanners/types.ts";
+import { fitDiff } from "./diff-budget.ts";
 import type { Finding, Severity } from "./finding.ts";
 
 export type ChecksOutcome = {
@@ -126,7 +127,7 @@ export async function runChecks(
 				key: `check-${check.name}`,
 				tier: "check",
 				instructions: checkInstructions(check),
-				input: reviewerInput({ title: a.title, body: a.body, files, diff: diff.slice(0, 120_000) }) + hitNote,
+				input: reviewerInput({ title: a.title, body: a.body, files, diff: fitDiff(diff, 120_000).text }) + hitNote,
 				worktree: a.worktree,
 				allowedPaths: new Set(files),
 				maxTurns: 20,

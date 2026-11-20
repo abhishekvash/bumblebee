@@ -9,7 +9,7 @@ import { reviewerInput, reviewerInstructions } from "../agents/prompts.ts";
 import { runSubagent } from "../agents/subagent.ts";
 import { type BaseConfig, loadBaseConfig, matchesAny } from "../config/repo-config.ts";
 import type { LedgerEntry } from "../durable/docs.ts";
-import { prDiff } from "../git/workspace.ts";
+import { git, prDiff } from "../git/workspace.ts";
 import { AnchorMap } from "../github/diff.ts";
 import { services } from "../runtime.ts";
 import { binResolver, runScanners, scannersFor } from "../scanners/registry.ts";
@@ -32,6 +32,10 @@ export type Prepared = {
 	incremental: boolean;
 	diff: string;
 	base: BaseConfig;
+	/** Review areas for big PRs and the stacking nudge (review/areas.ts). */
+	areas?: import("./areas.ts").AreaPlan;
+	/** Set when the PR targets a non-default branch (config was read from the default branch). */
+	stackedOn?: string;
 };
 
 export type PrepareInput = {
@@ -41,6 +45,8 @@ export type PrepareInput = {
 	headSha: string;
 	baseSha: string;
 	baseRef: string;
+	/** Default branch of the repo; when the PR targets another branch (a stacked PR), config is read from here. */
+	defaultBranch?: string;
 	generation: number;
 	lastReviewedSha: string | null;
 	full: boolean;
@@ -49,9 +55,11 @@ export type PrepareInput = {
 
 export async function prepare(i: PrepareInput): Promise<Prepared> {
 	const { workspace } = services();
+	const stacked = !!i.defaultBranch && i.defaultBranch !== i.baseRef;
 	await workspace.fetch(i.fullName, i.cloneUrl, i.token, [
 		`+refs/pull/${i.prNumber}/head:refs/bb/pr/${i.prNumber}`,
 		`+refs/heads/${i.baseRef}:refs/bb/base/${i.baseRef}`,
+		...(stacked ? [`+refs/heads/${i.defaultBranch}:refs/bb/base/${i.defaultBranch}`] : []),
 	]);
 	const co = await workspace.checkout(i.fullName, `pr${i.prNumber}-g${i.generation}`, i.headSha, i.baseSha);
 	const diff = await prDiff(co.mirror, co.mergeBase, i.headSha);
@@ -72,7 +80,34 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 			}
 		}
 	}
-	const base = await loadBaseConfig(co.mirror, co.mergeBase);
+	// Config comes from a commit the PR author can't change in this PR. For a stacked PR the base is the parent PR's
+	// branch (unmerged, same author), so read config from the default branch instead.
+	const configSha = stacked
+		? (await git(co.mirror, ["rev-parse", `refs/bb/base/${i.defaultBranch}`]).catch(() => co.mergeBase)).trim()
+		: co.mergeBase;
+	const base = await loadBaseConfig(co.mirror, configSha);
+	const { fileWeights, generatedByHeader, planAreas } = await import("./areas.ts");
+	const weights = await fileWeights(co.mirror, deltaFrom, i.headSha).catch(() => []);
+	const deltaSet = new Set(deltaPaths);
+	const generated = await generatedByHeader(co.mirror, i.headSha, weights).catch(() => new Set<string>());
+	// the import graph only matters when the PR is big enough to split (a full-repo parse costs ~30s on a monorepo)
+	const logic = weights.filter((w) => deltaSet.has(w.path) && !generated.has(w.path)).reduce((s, w) => s + w.weight, 0);
+	const graph =
+		logic > Number(process.env.BB_AREA_LINES ?? 1500)
+			? await (await import("../atlas/context.ts")).graphFor(co.mirror, i.headSha, i.fullName).catch(() => undefined)
+			: undefined;
+	const edges = new Map<string, string[]>();
+	for (const [f, deps] of Object.entries(graph?.imports ?? {}))
+		if (deltaSet.has(f))
+			edges.set(
+				f,
+				deps.filter((d) => deltaSet.has(d)),
+			);
+	const areas = planAreas(
+		weights.filter((w) => deltaSet.has(w.path)),
+		edges,
+		{ exclude: (p) => generated.has(p) || matchesAny(p, base.config.exclude) },
+	);
 	return {
 		repo: i.fullName,
 		worktree: co.worktree,
@@ -86,6 +121,8 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		incremental,
 		diff,
 		base,
+		areas,
+		...(stacked ? { stackedOn: i.baseRef } : {}),
 	};
 }
 

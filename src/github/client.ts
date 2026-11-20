@@ -35,6 +35,8 @@ export type PullInfo = {
 	title: string;
 	body: string;
 	cloneUrl: string;
+	/** The repo's default branch (stacked PRs read config from it, not from their parent PR's branch). */
+	defaultBranch?: string;
 };
 
 export type Thread = {
@@ -348,6 +350,7 @@ function toPull(p: any): PullInfo {
 		title: p.title ?? "",
 		body: p.body ?? "",
 		cloneUrl: p.base.repo.clone_url,
+		...(p.base.repo.default_branch ? { defaultBranch: p.base.repo.default_branch as string } : {}),
 	};
 }
 

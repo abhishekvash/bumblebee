@@ -25,6 +25,7 @@ import { bindReviewer, grepTool, listFilesTool, readFileTool, unbindReviewer } f
 import { commitValue } from "../../durable/util.ts";
 import { git } from "../../git/workspace.ts";
 import { buildSnapshot, loadSnapshot, search } from "../../index/embed.ts";
+import { fitDiff } from "../../review/diff-budget.ts";
 import type { Finding } from "../../review/finding.ts";
 import type { Prepared } from "../../review/pipeline.ts";
 import { ROOT, services } from "../../runtime.ts";
@@ -303,7 +304,7 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 					{
 						type: "input",
 						requestId: `design:${p.headSha}`,
-						content: `Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files: ${files.map((f) => `\`${f}\``).join(", ")}\n\n${untrusted("diff", diff.slice(0, 150_000))}`,
+						content: `Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files: ${files.map((f) => `\`${f}\``).join(", ")}\n\n${untrusted("diff", fitDiff(diff, 150_000).text)}`,
 					},
 					context,
 				);

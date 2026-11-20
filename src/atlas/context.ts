@@ -12,7 +12,8 @@ import { blastRadiusContext, buildImportGraph, type ImportGraph } from "./struct
 
 const MAX_CHARS = 2500;
 
-async function graphFor(mirror: string, sha: string, repo: string): Promise<ImportGraph | undefined> {
+/** Import graph at `sha`, cached on disk per repo (only the newest SHA is kept). */
+export async function graphFor(mirror: string, sha: string, repo: string): Promise<ImportGraph | undefined> {
 	const dir = join(services().config.paths.atlas, repo.replace("/", "__"));
 	const file = join(dir, `imports-${sha}.json`);
 	if (existsSync(file)) return JSON.parse(await fs.readFile(file, "utf8")) as ImportGraph;

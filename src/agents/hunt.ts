@@ -8,6 +8,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { fitDiff } from "../review/diff-budget.ts";
 import type { Finding } from "../review/finding.ts";
 import {
 	checkQuotes,
@@ -129,15 +130,17 @@ export type HuntOutcome = {
 	usd: number;
 	model?: string;
 	conversations: number[];
+	/** Number of review areas (hunter conversations). */
+	areas?: number;
+	/** Changed files whose diff didn't fit a hunter's prompt (it was told to read them). */
+	omitted?: string[];
 };
 
-/** Split a large change into 2 halves by directory, so each hunter conversation sees a manageable diff. */
-function bins(paths: readonly string[], diffChars: number): string[][] {
-	if (diffChars <= 150_000 || paths.length < 2) return [[...paths]];
-	const sorted = [...paths].sort();
-	const mid = Math.ceil(sorted.length / 2);
-	return [sorted.slice(0, mid), sorted.slice(mid)];
-}
+/** One review area: a slice of the change the hunter reviews as a unit (see review/areas.ts). */
+export type HuntArea = { name: string; paths: string[] };
+
+const HUNT_PARALLEL = Number(process.env.BB_HUNT_PARALLEL ?? 4);
+const DIFF_BUDGET = 180_000;
 
 export async function hunt(
 	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
@@ -145,6 +148,8 @@ export async function hunt(
 	a: {
 		key: string;
 		changedPaths: readonly string[];
+		/** Review areas; omitted or a single area means one conversation over the whole change. */
+		areas?: readonly HuntArea[];
 		diff: string;
 		diffFor: (paths: readonly string[]) => Promise<string>;
 		title: string;
@@ -168,28 +173,49 @@ export async function hunt(
 	};
 	if (a.changedPaths.length === 0) return { ...out, status: "skipped", detail: "no changed files" };
 	const changed = new Set(a.changedPaths);
-	const parts = bins(a.changedPaths, a.diff.length);
+	const parts: HuntArea[] =
+		a.areas && a.areas.length > 1 ? [...a.areas] : [{ name: "the whole change", paths: [...a.changedPaths] }];
 	const failures: string[] = [];
+	out.areas = parts.length;
+	out.omitted = [];
 	const instructions =
 		INSTRUCTIONS + (a.reviewMd ? `\n\n## Repository review notes (maintained by the team)\n${a.reviewMd.trim()}` : "");
+	const queue = parts.map((area, i) => ({ area, i }));
 	await Promise.all(
-		parts.map(async (paths, i) => {
-			const diff = parts.length === 1 ? a.diff : await a.diffFor(paths);
+		Array.from({ length: Math.min(HUNT_PARALLEL, queue.length) }, async () => {
+			for (let job = queue.shift(); job; job = queue.shift()) await runArea(job.area, job.i);
+		}),
+	);
+	async function runArea(area: HuntArea, i: number): Promise<void> {
+		{
+			const paths = area.paths;
+			const fitted = fitDiff(parts.length === 1 ? a.diff : await a.diffFor(paths), DIFF_BUDGET);
+			out.omitted!.push(...fitted.omitted);
+			const others = parts
+				.filter((_, j) => j !== i)
+				.map(
+					(p) =>
+						`- ${p.name}: ${p.paths
+							.slice(0, 12)
+							.map((x) => `\`${x}\``)
+							.join(", ")}${p.paths.length > 12 ? `, … (${p.paths.length - 12} more)` : ""}`,
+				)
+				.join("\n");
 			const input = [
 				parts.length > 1
-					? `This is part ${i + 1} of ${parts.length} of the change: review these files (read any others you need).`
+					? `This pull request is large, so it is reviewed in ${parts.length} areas by separate reviewers. Yours is area ${i + 1}: **${area.name}**. Review these files in depth. Other reviewers cover the other areas, so don't review their files, but DO check how your area's changes interact with them (callers, contracts, shared state): grep and read their files whenever a contract crosses the boundary.\n\nOther areas in this PR:\n${others}`
 					: "",
-				`Changed files: ${paths.map((p) => `\`${p}\``).join(", ")}`,
+				`Changed files in your area: ${paths.map((p) => `\`${p}\``).join(", ")}`,
 				untrusted("pr.title", a.title),
 				untrusted("pr.body", a.body.slice(0, 8000)),
-				untrusted("diff", diff.slice(0, 200_000)),
+				untrusted("diff", fitted.text),
 			]
 				.filter(Boolean)
 				.join("\n\n");
 			const r = await runSubagent(
 				runtime,
 				{
-					key: `${a.key}-p${i}`,
+					key: `${a.key}-a${i}`,
 					tier: "hunt",
 					instructions,
 					input,
@@ -200,7 +226,7 @@ export async function hunt(
 				context,
 			);
 			if (r.status !== "done") {
-				failures.push(r.detail);
+				failures.push(`${area.name}: ${r.detail}`);
 				return;
 			}
 			out.tokens += r.usage.tokens;
@@ -210,7 +236,7 @@ export async function hunt(
 			out.conversations.push(r.conversationId);
 			const note = r.notes.at(-1) as { ledger: RawRow[]; findings: RawFinding[] } | undefined;
 			if (!note) {
-				failures.push("ended without submit_hunt");
+				failures.push(`${area.name}: ended without submit_hunt`);
 				return;
 			}
 			out.ledgerRows += note.ledger.length;
@@ -239,11 +265,12 @@ export async function hunt(
 						reach: f.reach,
 						impact: f.impact,
 						trigger: f.trigger,
+						area: area.name,
 					},
 				});
 			}
-		}),
-	);
+		}
+	}
 	if (failures.length === parts.length) return { ...out, status: "failed", detail: failures.join("; ").slice(0, 400) };
 	if (failures.length) return { ...out, status: "partial", detail: failures.join("; ").slice(0, 400) };
 	return out;

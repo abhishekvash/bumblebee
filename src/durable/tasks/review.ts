@@ -309,6 +309,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				headSha: input.headSha,
 				baseSha: input.baseSha,
 				baseRef: input.baseRef,
+				...(pull.defaultBranch ? { defaultBranch: pull.defaultBranch } : {}),
 				generation: input.generation,
 				lastReviewedSha: st?.lastReviewedSha ?? null,
 				full: input.full,
@@ -561,6 +562,11 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					: {}),
 				...(w.checks ? { checks: { ran: w.checks.ran, failed: w.checks.failed } } : {}),
 				...(fsum ? { funnel: fsum } : {}),
+				...(p.areas?.stackNudge ? { stackNudge: p.areas.stackNudge } : {}),
+				...(p.areas && p.areas.areas.length > 1
+					? { areas: p.areas.areas.map((a) => ({ name: a.name, files: a.paths.length, lines: a.lines })) }
+					: {}),
+				...(p.areas?.skipped.length ? { skippedFiles: p.areas.skipped } : {}),
 				...(tokens > 0
 					? { cost: { tokens, usd, models: w.ai?.models ?? [], fallbackUsed: !!w.ai?.fallbackUsed } }
 					: {}),

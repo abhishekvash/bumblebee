@@ -73,6 +73,8 @@ export type FunnelSummary = {
 	refutedCount: number;
 	hunted: number;
 	huntOverlap: number;
+	huntAreas?: number;
+	notInPrompt?: number;
 	merged: number;
 	consolidateFailed?: string;
 	review: readonly FunnelRow[];
@@ -93,6 +95,11 @@ export type SummaryInput = {
 	design?: { status: "done" | "skipped" | "degraded" | "failed" | "disabled"; markdown?: string; detail?: string };
 	checks?: { ran: string[]; failed: string[] };
 	funnel?: FunnelSummary;
+	/** Advisory: the PR looks like several independent changes. */
+	stackNudge?: string;
+	areas?: readonly { name: string; files: number; lines: number }[];
+	/** Generated/lock/build files the AI reviewers skipped. */
+	skippedFiles?: readonly string[];
 	cost?: { tokens: number; usd: number; models: string[]; fallbackUsed?: boolean };
 	configErrors?: readonly string[];
 	hidden: number;
@@ -123,7 +130,16 @@ export function renderSummary(s: SummaryInput): { summary: string; overflow: str
 			: s.ai.status === "disabled"
 				? "disabled for this PR (bot author or repo config)"
 				: `${s.ai.status}${s.ai.detail ? `: ${s.ai.detail}` : ""}`;
+	if (s.stackNudge) out.push("", `> 💡 ${s.stackNudge}`);
 	out.push("", `### AI review`, aiLine);
+	if (s.areas?.length)
+		out.push(
+			`Large PR: reviewed in ${s.areas.length} areas (${s.areas.map((a) => `\`${a.name}\` ${a.files} files ~${a.lines} lines`).join(", ")}).`,
+		);
+	if (s.skippedFiles?.length)
+		out.push(
+			`<details><summary>Not AI-reviewed: ${s.skippedFiles.length} generated, lock or build file(s)</summary>\n\n${s.skippedFiles.map((f) => `- \`${f}\``).join("\n")}\n</details>`,
+		);
 	if (s.funnel) {
 		const d = s.funnel;
 		if (d.claims)
@@ -133,7 +149,13 @@ export function renderSummary(s: SummaryInput): { summary: string; overflow: str
 		if (d.verifyStatus === "failed" || d.verifyStatus === "partial")
 			out.push(`> ⚠️ Opus verifier ${d.verifyStatus}; unchecked claims are shown as reported: ${d.verifyDetail ?? ""}`);
 		if (d.hunted || d.huntOverlap)
-			out.push(`Opus independent review: ${d.hunted} finding(s), ${d.huntOverlap} also reported by OCR.`);
+			out.push(
+				`Opus independent review${d.huntAreas ? ` (${d.huntAreas} areas)` : ""}: ${d.hunted} finding(s), ${d.huntOverlap} also reported by OCR.`,
+			);
+		if (d.notInPrompt)
+			out.push(
+				`${d.notInPrompt} changed file(s) were too large to include in a reviewer's prompt; the reviewer was told to read them directly.`,
+			);
 		if (d.merged) out.push(`${d.merged} duplicate finding(s) merged across reviewers.`);
 		if (d.consolidateFailed)
 			out.push(`> ⚠️ Opus consolidation failed; findings placed by severity: ${d.consolidateFailed}`);

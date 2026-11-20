@@ -11,6 +11,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { fitDiff } from "../review/diff-budget.ts";
 import { type Finding, fingerprint, originKey, type Severity } from "../review/finding.ts";
 import {
 	checkQuotes,
@@ -225,7 +226,7 @@ export async function verifyClaims(
 			retry ? "Read every cited location before answering; answers given without reading are discarded." : "",
 			untrusted("pr.title", a.title),
 			untrusted("pr.body", a.body.slice(0, 8000)),
-			untrusted("diff", diff.slice(0, 120_000)),
+			untrusted("diff", fitDiff(diff, 120_000).text),
 		]
 			.filter(Boolean)
 			.join("\n\n");
