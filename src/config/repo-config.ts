@@ -6,6 +6,7 @@
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { listTree, showFile } from "../git/workspace.ts";
+import { services } from "../runtime.ts";
 
 const RepoConfigSchema = z
 	.object({
@@ -76,10 +77,21 @@ function splitFrontmatter(text: string): { data: unknown; body: string } {
 
 /**
  * Dev/demo only: BB_DEV_CONFIG_DIR points at a local directory whose `.bumblebee/` replaces the base branch's, so a
- * dry run can try checks on a repo that has none yet. Never set it on a server: config must come from base.
+ * dry run can try checks on a repo that has none yet. Honoured only inside a dry run: on a server config must come from
+ * base, even when the variable is inherited.
  */
-async function devOverlay(): Promise<((path: string) => Promise<string | undefined>) | undefined> {
+function devConfigDir(): string | undefined {
 	const dir = process.env.BB_DEV_CONFIG_DIR;
+	if (!dir) return undefined;
+	try {
+		return services().dryRun ? dir : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function devOverlay(): Promise<((path: string) => Promise<string | undefined>) | undefined> {
+	const dir = devConfigDir();
 	if (!dir) return undefined;
 	const { readFile } = await import("node:fs/promises");
 	const { join } = await import("node:path");
@@ -87,7 +99,7 @@ async function devOverlay(): Promise<((path: string) => Promise<string | undefin
 }
 
 async function devList(prefix: string): Promise<string[]> {
-	const dir = process.env.BB_DEV_CONFIG_DIR;
+	const dir = devConfigDir();
 	if (!dir) return [];
 	const { readdir } = await import("node:fs/promises");
 	const { join } = await import("node:path");
@@ -102,12 +114,20 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 	let config = RepoConfigSchema.parse({});
 	const rawConfig = (await read(".bumblebee/config.yml")) ?? (await read(".bumblebee/config.yaml"));
 	if (rawConfig !== undefined) {
-		const parsed = RepoConfigSchema.safeParse(parseYaml(rawConfig) ?? {});
-		if (parsed.success) config = parsed.data;
-		else
-			errors.push(
-				`.bumblebee/config.yml: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
-			);
+		let yaml: unknown;
+		try {
+			yaml = parseYaml(rawConfig) ?? {};
+		} catch (e) {
+			errors.push(`.bumblebee/config.yml: invalid YAML: ${(e as Error).message.split("\n")[0]}`);
+		}
+		if (yaml !== undefined) {
+			const parsed = RepoConfigSchema.safeParse(yaml);
+			if (parsed.success) config = parsed.data;
+			else
+				errors.push(
+					`.bumblebee/config.yml: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
+				);
+		}
 	}
 	const checks: CheckDef[] = [];
 	const checkFiles = dev ? await devList(".bumblebee/checks") : await listTree(mirror, baseSha, ".bumblebee/checks");
@@ -115,7 +135,14 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 		if (!file.endsWith(".md")) continue;
 		const text = await read(file);
 		if (text === undefined) continue;
-		const { data, body } = splitFrontmatter(text);
+		let split: { data: unknown; body: string };
+		try {
+			split = splitFrontmatter(text);
+		} catch (e) {
+			errors.push(`${file}: invalid YAML frontmatter: ${(e as Error).message.split("\n")[0]}`);
+			continue;
+		}
+		const { data, body } = split;
 		const fm = CheckFrontmatter.safeParse(data);
 		if (!fm.success) {
 			errors.push(`${file}: ${fm.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
@@ -125,7 +152,11 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 		if (fm.data.rule) {
 			const rulePath = fm.data.rule.startsWith("./") ? `.bumblebee/checks/${fm.data.rule.slice(2)}` : fm.data.rule;
 			ruleYaml = await read(rulePath);
-			if (ruleYaml === undefined) errors.push(`${file}: rule file ${fm.data.rule} not found on base`);
+			if (ruleYaml === undefined) {
+				// running it without its rule would silently turn it into a different (LLM) check
+				errors.push(`${file}: rule file ${fm.data.rule} not found on base; check not run`);
+				continue;
+			}
 		}
 		checks.push({ ...fm.data, file, instructions: body.trim(), ...(ruleYaml !== undefined ? { ruleYaml } : {}) });
 	}
@@ -159,6 +190,10 @@ export function globToRegExp(glob: string): RegExp {
 		} else if (c === "?") re += "[^/]";
 		else if (c === "{") {
 			const end = glob.indexOf("}", i);
+			if (end < 0) {
+				re += "\\{"; // unmatched: literal
+				continue;
+			}
 			re += `(?:${glob
 				.slice(i + 1, end)
 				.split(",")
