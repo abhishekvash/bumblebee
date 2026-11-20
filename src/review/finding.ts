@@ -50,20 +50,28 @@ export function originKey(o: Origin): string {
 }
 
 /** Collapse whitespace so reformatting doesn't change identity. */
+function collapse(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}
+/** Free text (AI titles/anchors): also case-insensitive. Deterministic anchors keep case: `eval(X)` ≠ `eval(x)`. */
 function normalize(text: string): string {
-	return text.replace(/\s+/g, " ").trim().toLowerCase();
+	return collapse(text).toLowerCase();
 }
 
 /**
  * Fingerprint: origin + rule + path + normalized anchor text (not line numbers), so a finding keeps its identity
  * when unrelated edits shift lines. Falls back to the line number only when no anchor text is known.
- * AI findings additionally key on the normalized title, because AI rules are free text.
+ * Non-deterministic findings (AI, design, LLM-backed checks) additionally key on the normalized title, because their
+ * rules are free text (an LLM check's rule is just the check name). Deterministic anchors are case-preserving, and
+ * scanners give repeated identical hits distinct anchors, so each occurrence has its own identity (and waiver).
  */
 export function fingerprint(f: Finding): string {
-	const anchor = f.anchorText !== undefined ? normalize(f.anchorText) : `L${f.startLine}`;
+	const deterministic = isDeterministic(f);
+	const canon = deterministic ? collapse : normalize;
+	const anchor = f.anchorText !== undefined ? canon(f.anchorText) : `L${f.startLine}`;
 	// fpTitle: the title before the Opus pass rewrote it, so a rewrite doesn't change identity
 	const title = typeof f.meta?.fpTitle === "string" ? f.meta.fpTitle : f.title;
-	const extra = f.origin.kind === "ai" || f.origin.kind === "design" ? normalize(title) : "";
+	const extra = deterministic ? "" : normalize(title);
 	return createHash("sha256")
 		.update([originKey(f.origin), f.rule, f.path, anchor, extra].join("\u0000"))
 		.digest("hex")

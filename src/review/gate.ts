@@ -5,6 +5,7 @@
 import type { LedgerEntry } from "../durable/docs.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import { type Finding, fingerprint, isDeterministic } from "./finding.ts";
+import { redactSecrets } from "./redact.ts";
 
 export type GateConclusion = "success" | "failure" | "neutral";
 export type GateResult = {
@@ -18,16 +19,28 @@ export type GateResult = {
 export function computeGate(
 	scans: readonly ScanResult[],
 	ledger: Readonly<Record<string, LedgerEntry>>,
-	opts: { paused?: boolean; checkFindings?: readonly Finding[] } = {},
+	opts: {
+		paused?: boolean;
+		checkFindings?: readonly Finding[];
+		/** Deterministic `blocking: true` focused checks that could not run: they gate like an incomplete scanner. */
+		failedChecks?: readonly { name: string; detail: string }[];
+	} = {},
 ): GateResult {
 	const reasons: string[] = [];
-	const incomplete = scans
+	// details come from tool output: redact before they reach the summary / Check Run, and keep them short
+	const safe = (d: string) => redactSecrets(d).slice(0, 300);
+	const incomplete: GateResult["incomplete"] = scans
 		.filter((s) => s.security && s.completion !== "ok" && s.completion !== "skipped")
-		.map((s) => ({ scanner: s.scanner, completion: s.completion, ...(s.detail ? { detail: s.detail } : {}) }));
+		.map((s) => ({ scanner: s.scanner, completion: s.completion, ...(s.detail ? { detail: safe(s.detail) } : {}) }));
 	for (const i of incomplete)
 		reasons.push(
 			`Security scanner \`${i.scanner}\` did not complete (${i.completion})${i.detail ? `: ${i.detail}` : ""}. Re-run the check once it is available.`,
 		);
+	for (const c of opts.failedChecks ?? []) {
+		const i = { scanner: `check:${c.name}`, completion: "tool_failed", detail: safe(c.detail) };
+		incomplete.push(i);
+		reasons.push(`Blocking focused check \`${c.name}\` did not complete: ${i.detail}. Fix the check or re-run.`);
+	}
 
 	const blocking: GateResult["blocking"] = [];
 	const waived: GateResult["waived"] = [];

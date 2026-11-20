@@ -8,10 +8,12 @@
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
-import { checkInstructions, reviewerInput } from "../agents/prompts.ts";
+import { checkInstructions, reviewerInput, untrusted } from "../agents/prompts.ts";
 import { runSubagent } from "../agents/subagent.ts";
 import { type CheckDef, matchesAny } from "../config/repo-config.ts";
 import { prDiff } from "../git/workspace.ts";
+import { exportBase, regularFiles } from "../scanners/export.ts";
+import { POLICIES } from "../scanners/policy.ts";
 import { exec } from "../scanners/types.ts";
 import { fitDiff } from "./diff-budget.ts";
 import type { Finding, Severity } from "./finding.ts";
@@ -20,6 +22,8 @@ export type ChecksOutcome = {
 	findings: Finding[];
 	ran: string[];
 	failed: string[];
+	/** Deterministic `blocking: true` checks that could not run; the gate treats them as incomplete (fail closed). */
+	failedBlocking: { name: string; detail: string }[];
 	tokens: number;
 	usd: number;
 	ranOrigins: string[];
@@ -35,24 +39,38 @@ type SgMatch = {
 
 async function astGrep(
 	ruleYaml: string,
-	worktree: string,
+	root: string,
 	files: readonly string[],
 	scratch: string,
 	bin: string,
+	signal?: AbortSignal,
 ): Promise<SgMatch[] | { error: string }> {
+	if (files.length === 0) return [];
 	const rulePath = join(scratch, `rule-${Math.random().toString(36).slice(2)}.yml`);
 	await fs.writeFile(rulePath, ruleYaml);
-	const r = await exec(bin, ["scan", "--rule", rulePath, "--json=compact", ...files], {
-		cwd: worktree,
+	// `--`: PR-controlled file names are operands, never options
+	const r = await exec(bin, ["scan", "--rule", rulePath, "--json=compact", "--", ...files], {
+		cwd: root,
 		timeoutMs: 120_000,
+		...(signal ? { signal } : {}),
 	});
 	if (r.spawnError) return { error: r.spawnError };
+	// ast-grep 0.51: 0 = scanned, 1 = scanned and found error-severity matches; anything else (8 = bad rule) failed
+	if (r.code !== 0 && r.code !== 1) return { error: `ast-grep exit ${r.code}: ${r.stderr.slice(-300)}` };
+	let parsed: unknown;
 	try {
-		return JSON.parse(r.stdout || "[]") as SgMatch[];
+		parsed = JSON.parse(r.stdout);
 	} catch {
-		return { error: `ast-grep: ${r.stderr.slice(-300)}` };
+		return { error: `ast-grep: no JSON output: ${r.stderr.slice(-300)}` };
 	}
+	if (!Array.isArray(parsed)) return { error: "ast-grep: output is not an array" };
+	for (const m of parsed as SgMatch[])
+		if (typeof m?.file !== "string" || typeof m.range?.start?.line !== "number" || typeof m.lines !== "string")
+			return { error: "ast-grep: unexpected match shape" };
+	return parsed as SgMatch[];
 }
+
+const MAX_HITS_IN_PROMPT = 200;
 
 export async function runChecks(
 	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
@@ -64,6 +82,14 @@ export async function runChecks(
 		from: string;
 		head: string;
 		deltaPaths: readonly string[];
+		/**
+		 * All (non-excluded) PR paths. Blocking deterministic checks run on these on every push, so a violation from an
+		 * earlier push keeps blocking until fixed. Falls back to `deltaPaths`.
+		 */
+		prPaths?: readonly string[];
+		/** Merge-base: ast-grep hits that already exist there are pre-existing and never block. */
+		mergeBase?: string;
+		signal?: AbortSignal;
 		title: string;
 		body: string;
 		scratch: string;
@@ -72,22 +98,68 @@ export async function runChecks(
 	},
 	context: Context,
 ): Promise<ChecksOutcome> {
-	const out: ChecksOutcome = { findings: [], ran: [], failed: [], tokens: 0, usd: 0, ranOrigins: [] };
+	const out: ChecksOutcome = {
+		findings: [],
+		ran: [],
+		failed: [],
+		failedBlocking: [],
+		tokens: 0,
+		usd: 0,
+		ranOrigins: [],
+	};
 	await fs.mkdir(a.scratch, { recursive: true });
 	for (const check of a.checks) {
-		const files = a.deltaPaths.filter((p) => matchesAny(p, check.paths));
+		const deterministic = !!check.rule && !check.llm;
+		const scope = deterministic && check.blocking ? (a.prPaths ?? a.deltaPaths) : a.deltaPaths;
+		const files = scope.filter((p) => matchesAny(p, check.paths));
 		if (files.length === 0) continue;
-		const origin = { kind: "check" as const, check: check.name, deterministic: !!check.ruleYaml && !check.llm };
+		const fail = (detail: string) => {
+			out.failed.push(`${check.name}: ${detail}`);
+			if (deterministic && check.blocking) out.failedBlocking.push({ name: check.name, detail });
+		};
+		// a configured rule that is missing on base must not silently turn into an AI check (or nothing)
+		if (check.rule && !check.ruleYaml) {
+			fail(`rule file ${check.rule} not found on base`);
+			continue;
+		}
+		const origin = { kind: "check" as const, check: check.name, deterministic };
 		let hits: SgMatch[] = [];
 		if (check.ruleYaml) {
-			const r = await astGrep(check.ruleYaml, a.worktree, files, a.scratch, a.astGrepBin);
+			const headFiles = await regularFiles(a.worktree, files);
+			const r = await astGrep(check.ruleYaml, a.worktree, headFiles, a.scratch, a.astGrepBin, a.signal);
 			if ("error" in r) {
-				out.failed.push(`${check.name}: ${r.error}`);
+				fail(r.error);
 				continue;
 			}
 			hits = r;
 			if (!check.llm) {
+				// hits already present at merge-base on the same file are pre-existing: shown nowhere, never blocking
+				const baseKeys = new Map<string, number>();
+				if (a.mergeBase) {
+					const baseRoot = join(a.scratch, `base-${check.name.replace(/[^\w.-]/g, "_")}`);
+					const exported = await exportBase(
+						{ mirror: a.mirror, mergeBase: a.mergeBase, headSha: a.head },
+						headFiles,
+						baseRoot,
+					);
+					const base =
+						"error" in exported
+							? exported
+							: await astGrep(check.ruleYaml, baseRoot, exported.files, a.scratch, a.astGrepBin, a.signal);
+					if ("error" in base) {
+						fail(`baseline: ${base.error}`);
+						continue;
+					}
+					for (const h of base) baseKeys.set(hitKey(h), (baseKeys.get(hitKey(h)) ?? 0) + 1);
+				}
+				const occurrences = new Map<string, number>();
 				for (const h of hits) {
+					const k = hitKey(h);
+					const preexisting = (baseKeys.get(k) ?? 0) > 0;
+					if (preexisting) baseKeys.set(k, baseKeys.get(k)! - 1);
+					// identical hits in one file are distinct occurrences (a waiver of one must not cover a new copy)
+					const n = (occurrences.get(k) ?? 0) + 1;
+					occurrences.set(k, n);
 					out.findings.push({
 						origin,
 						rule: check.name,
@@ -98,9 +170,15 @@ export async function runChecks(
 						category: "check",
 						title: h.message ?? `${check.name}`,
 						body: `${check.instructions.split("\n\n")[0]}\n\nMatched by focused check \`${check.name}\` (${check.file}).`,
-						anchorText: h.lines,
-						blocking: check.blocking,
-						meta: { blocking: check.blocking },
+						anchorText: n > 1 ? `${h.lines} #${n}` : h.lines,
+						blocking:
+							!preexisting &&
+							POLICIES["ast-grep"]!.blocks({
+								severity: check.severity as Severity,
+								rule: check.name,
+								meta: { blocking: check.blocking },
+							}),
+						meta: { blocking: check.blocking, preexisting },
 					});
 				}
 				out.ran.push(`${check.name} (ast-grep, ${hits.length} hit(s))`);
@@ -117,17 +195,42 @@ export async function runChecks(
 			out.ran.push(`${check.name} (skipped: AI disabled)`);
 			continue;
 		}
+		// a finished check's result is durable: a phase rerun (durable sleep, crash) must not re-read an empty binding
+		const memoKey = `check-result:${check.name}`;
+		const memo = await runtime.memo(memoKey, context);
+		if (memo) {
+			const m = memo as { findings: Finding[]; tokens: number; usd: number; ran: string };
+			out.tokens += m.tokens;
+			out.usd += m.usd;
+			out.ran.push(m.ran);
+			out.ranOrigins.push(`check:${check.name}`);
+			out.findings.push(...m.findings);
+			continue;
+		}
 		const diff = await prDiff(a.mirror, a.from, a.head, files);
+		// PR-controlled excerpts go inside an <untrusted> block; the instruction stays outside it. Bounded: the list is
+		// capped and the diff budget shrinks by its size.
+		const shown = hits.slice(0, MAX_HITS_IN_PROMPT);
+		const hitList = shown
+			.map((h) => `- ${h.file}:${h.range.start.line + 1}: ${h.lines.trim().slice(0, 200)}`)
+			.join("\n");
+		const omittedHits = hits.length - shown.length;
 		const hitNote = hits.length
-			? `\n\nStructural matches to examine (confirm or reject each):\n${hits.map((h) => `- ${h.file}:${h.range.start.line + 1}: ${h.lines.trim().slice(0, 200)}`).join("\n")}`
+			? `\n\nStructural matches to examine (confirm or reject each)${omittedHits ? `; ${omittedHits} more not listed, search the files for them` : ""}:\n${untrusted("ast-grep matches", hitList)}`
 			: "";
 		const r = await runSubagent(
 			runtime,
 			{
 				key: `check-${check.name}`,
-				tier: "check",
+				tier: check.model === "deep" ? "main" : "check",
 				instructions: checkInstructions(check),
-				input: reviewerInput({ title: a.title, body: a.body, files, diff: fitDiff(diff, 120_000).text }) + hitNote,
+				input:
+					reviewerInput({
+						title: a.title,
+						body: a.body,
+						files,
+						diff: fitDiff(diff, Math.max(20_000, 120_000 - hitNote.length)).text,
+					}) + hitNote,
 				worktree: a.worktree,
 				allowedPaths: new Set(files),
 				maxTurns: 20,
@@ -135,15 +238,12 @@ export async function runChecks(
 			context,
 		);
 		if (r.status !== "done") {
-			out.failed.push(`${check.name}: ${r.detail}`);
+			fail(r.detail);
 			continue;
 		}
-		out.tokens += r.usage.tokens;
-		out.usd += r.usage.usd;
-		out.ran.push(`${check.name} (${r.findings.length} finding(s))`);
-		out.ranOrigins.push(`check:${check.name}`);
+		const found: Finding[] = [];
 		for (const f of r.findings) {
-			out.findings.push({
+			found.push({
 				origin: { kind: "check", check: check.name, deterministic: false },
 				rule: check.name,
 				path: f.path,
@@ -157,6 +257,18 @@ export async function runChecks(
 				blocking: false,
 			});
 		}
+		const ran = `${check.name} (${found.length} finding(s))`;
+		await runtime.memo(memoKey, { findings: found, tokens: r.usage.tokens, usd: r.usage.usd, ran }, context);
+		out.tokens += r.usage.tokens;
+		out.usd += r.usage.usd;
+		out.ran.push(ran);
+		out.ranOrigins.push(`check:${check.name}`);
+		out.findings.push(...found);
 	}
+	// exported base copies and rule files are not needed after the run
+	await fs.rm(a.scratch, { recursive: true, force: true }).catch(() => undefined);
 	return out;
 }
+
+/** Baseline key of an ast-grep hit: rule + file + normalized matched text (line-shift stable). */
+const hitKey = (h: SgMatch) => `${h.ruleId ?? ""}|${h.file}|${h.lines.replace(/\s+/g, " ").trim()}`;

@@ -97,6 +97,11 @@ rules:
       - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
       - pattern-not: yaml.load(..., Loader=SafeLoader, ...)
       - pattern-not: yaml.load(..., Loader=yaml.CSafeLoader, ...)
+      - pattern-not: yaml.load(..., Loader=CSafeLoader, ...)
+      - pattern-not: yaml.load($S, yaml.SafeLoader)
+      - pattern-not: yaml.load($S, SafeLoader)
+      - pattern-not: yaml.load($S, yaml.CSafeLoader)
+      - pattern-not: yaml.load($S, CSafeLoader)
   - id: bumblebee.blocking.py.pickle-loads
     languages: [python]
     severity: ERROR
@@ -144,3 +149,5 @@ rules:
           - pattern: exec.CommandContext($CTX, "bash", "-c", $X)
       - pattern-not: exec.Command("sh", "-c", "...")
       - pattern-not: exec.Command("bash", "-c", "...")
+      - pattern-not: exec.CommandContext($CTX, "sh", "-c", "...")
+      - pattern-not: exec.CommandContext($CTX, "bash", "-c", "...")

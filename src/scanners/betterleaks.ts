@@ -6,6 +6,7 @@
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import type { Finding } from "../review/finding.ts";
+import { redactSecrets } from "../review/redact.ts";
 import { POLICIES } from "./policy.ts";
 import { exec, type ScanContext, type Scanner, type ScanResult, tail } from "./types.ts";
 
@@ -30,7 +31,9 @@ export const betterleaks: Scanner = {
 		const args = [
 			"git",
 			ctx.mirror,
-			`--log-opts=${ctx.mergeBase}..${ctx.headSha}`,
+			// --diff-merges=remerge: also scan what a merge commit itself introduced (conflict resolutions), which the plain
+			// patch log omits, without dropping side-branch commits
+			`--log-opts=${ctx.mergeBase}..${ctx.headSha} --diff-merges=remerge`,
 			"--report-format",
 			"json",
 			"--report-path",
@@ -72,7 +75,7 @@ export const betterleaks: Scanner = {
 				security: true,
 				findings: [],
 				durationMs,
-				detail: `exit ${r.code}: ${tail(r.stderr)}`,
+				detail: `exit ${r.code}: ${redactSecrets(tail(r.stderr, 300))}`,
 			};
 		let leaks: Leak[] = [];
 		try {
@@ -87,6 +90,9 @@ export const betterleaks: Scanner = {
 				detail: `report unreadable: ${(e as Error).message}`,
 			};
 		}
+		// identity: rule + file + line + a hash of the commit that introduced it. Two different secrets that land on the
+		// same line in different commits stay distinct, so a waiver covers exactly one leak (a rebase that rewrites the
+		// commit gives the leak a new identity; for secrets that is the safe direction)
 		const findings: Finding[] = leaks.map((l) => ({
 			origin: { kind: "scanner", tool: "betterleaks" },
 			rule: l.RuleID,
@@ -97,8 +103,7 @@ export const betterleaks: Scanner = {
 			category: "secret",
 			title: `Secret detected: ${l.RuleID}`,
 			body: `${l.Description}\n\nIntroduced in commit \`${l.Commit.slice(0, 10)}\`. **Rotate this credential**: removing it from the branch does not remove it from git history. If it is a false positive, a maintainer can waive it with \`@bumblebee waive <fp> <reason>\`.`,
-			// identity: rule + file + commit-independent position; commit sha is excluded so a rebase keeps identity
-			anchorText: `${l.RuleID}:${l.File}:${l.Fingerprint.split(":").slice(-1)[0] ?? l.StartLine}`,
+			anchorText: `${l.RuleID}:${l.File}:${l.Fingerprint.split(":").slice(-1)[0] ?? l.StartLine}:${l.Commit}`,
 			blocking: POLICIES.betterleaks!.blocks({ severity: "critical", rule: l.RuleID }),
 			meta: { commit: l.Commit, confidence: l.Attributes?.confidence ?? null },
 		}));

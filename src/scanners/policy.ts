@@ -5,7 +5,7 @@
  */
 import type { Severity } from "../review/finding.ts";
 
-export const POLICY_VERSION = "2026-11-20.1";
+export const POLICY_VERSION = "2026-11-21.1";
 
 export type ScannerPolicy = {
 	readonly security: boolean;
@@ -25,30 +25,23 @@ export const POLICIES: Record<string, ScannerPolicy> = {
 	},
 	osv: {
 		security: true,
-		blocks: (f) =>
-			f.severity === "critical" ||
-			f.severity === "high" ||
-			(f.meta?.severityKnown === false && f.meta?.malicious === true),
+		blocks: (f) => f.meta?.malicious === true || f.severity === "critical" || f.severity === "high",
 		description:
 			"A NEW vulnerable dependency (not present at merge-base) blocks at CVSS ≥ 7.0 (high/critical). Unknown severity does not block but is listed; known-malicious packages (MAL-*) always block.",
 	},
 	opengrep: {
 		security: true,
 		blocks: (f) =>
-			f.rule.startsWith(OPENGREP_BLOCKING_RULE_PREFIX) && (f.severity === "critical" || f.severity === "high"),
-		description: `Only curated rules (${OPENGREP_BLOCKING_RULE_PREFIX}*) at ERROR severity block; community rules are advisory.`,
+			f.rule.startsWith(OPENGREP_BLOCKING_RULE_PREFIX) &&
+			(f.severity === "critical" || f.severity === "high") &&
+			f.meta?.confidence === "HIGH",
+		description: `Only curated rules (${OPENGREP_BLOCKING_RULE_PREFIX}*) at ERROR severity and HIGH confidence block; community rules are advisory.`,
 	},
 	"ast-grep": {
 		security: false,
 		blocks: (f) => f.meta?.blocking === true,
 		description: "Focused checks with a deterministic rule and `blocking: true` block.",
 	},
-	govulncheck: {
-		security: false,
-		blocks: () => false,
-		description: "Advisory until the adapter is validated (plan M4).",
-	},
-	checkov: { security: false, blocks: () => false, description: "Advisory until the adapter is validated (plan M4)." },
 	zizmor: { security: false, blocks: () => false, description: "Advisory (plan M4)." },
 	fallow: { security: false, blocks: () => false, description: "Advisory." },
 	ruff: { security: false, blocks: () => false, description: "Advisory." },
@@ -58,7 +51,7 @@ export const POLICIES: Record<string, ScannerPolicy> = {
 
 /** CVSS base score → severity bucket. */
 export function cvssToSeverity(score: number | undefined): Severity | undefined {
-	if (score === undefined || Number.isNaN(score)) return undefined;
+	if (score === undefined || !Number.isFinite(score) || score < 0 || score > 10) return undefined;
 	if (score >= 9) return "critical";
 	if (score >= 7) return "high";
 	if (score >= 4) return "medium";

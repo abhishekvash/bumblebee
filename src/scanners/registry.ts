@@ -1,10 +1,13 @@
 /**
  * Scanner selection + execution. Each applicable scanner runs once, retried once on `tool_failed`.
  * A circuit breaker per scanner stops hammering a broken tool/upstream: after N consecutive infra failures it
- * short-circuits to `infra_unavailable` (still fail-closed, but fast) until the cool-down expires.
+ * short-circuits to `infra_unavailable` (still fail-closed, but fast) until the cool-down expires. The breaker is
+ * process-wide, so only shared-infrastructure failures count (the tool can't start, the DB/upstream is unavailable);
+ * a `tool_failed` caused by one repo's input or base config must not block every other repo.
  */
-import { existsSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, promises as fs, mkdirSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import { redactSecrets } from "../review/redact.ts";
 import { OPT_IN_SCANNERS } from "./advisory.ts";
 import { betterleaks } from "./betterleaks.ts";
 import { opengrepScanner } from "./opengrep.ts";
@@ -22,9 +25,11 @@ export type ScannerSettings = {
 };
 
 export function binResolver(toolsDir?: string): (name: string) => string {
+	// absolute: execFile resolves a relative command against the scanner's cwd (worktree/scratch), not the server's
+	const dir = toolsDir && !isAbsolute(toolsDir) ? resolve(toolsDir) : toolsDir;
 	return (name) => {
-		if (toolsDir) {
-			const p = join(toolsDir, name);
+		if (dir) {
+			const p = join(dir, name);
 			if (existsSync(p)) return p;
 		}
 		return name;
@@ -38,14 +43,17 @@ export function scannersFor(settings: ScannerSettings): Scanner[] {
 		opengrepScanner(settings.opengrepRules),
 		...(settings.extra ?? []),
 	];
-	return all.filter((s) =>
-		s.security
-			? true
-			: OPT_IN_SCANNERS.has(s.name)
-				? settings.enabled?.[s.name] === true
-				: settings.enabled?.[s.name] !== false,
-	);
+	return all.filter((s) => {
+		if (s.security) return true;
+		if (OPT_IN_SCANNERS.has(s.name)) return settings.enabled?.[s.name] === true;
+		return settings.enabled?.[s.name] !== false;
+	});
 }
+
+/** Failures of shared infrastructure (count toward the process-wide breaker), as opposed to repo-specific input. */
+const SPAWN_ERROR = /^E[A-Z]+:/;
+const isInfraFailure = (r: ScanResult) =>
+	r.completion === "infra_unavailable" || (r.completion === "tool_failed" && SPAWN_ERROR.test(r.detail ?? ""));
 
 const breaker = new Map<string, { failures: number; openUntil: number }>();
 const BREAKER_THRESHOLD = 3;
@@ -72,26 +80,32 @@ export async function runScanners(
 					detail: `circuit open after ${b.failures} consecutive failures; retry after ${new Date(b.openUntil).toISOString()}`,
 				} satisfies ScanResult;
 			}
-			let r = await s.run({ ...ctx, scratch }).catch(
-				(e: unknown) =>
-					({
-						scanner: s.name,
-						completion: "tool_failed",
-						security: s.security,
-						findings: [],
-						durationMs: 0,
-						detail: (e as Error).message,
-					}) satisfies ScanResult,
-			);
-			if (r.completion === "tool_failed") r = await s.run({ ...ctx, scratch }).catch(() => r);
+			const failed = (e: unknown): ScanResult => ({
+				scanner: s.name,
+				completion: "tool_failed",
+				security: s.security,
+				findings: [],
+				durationMs: 0,
+				detail: (e as Error).message,
+			});
+			let r: ScanResult;
+			try {
+				r = await s.run({ ...ctx, scratch }).catch(failed);
+				// no retry once the review is superseded/cancelled
+				if (r.completion === "tool_failed" && !ctx.signal?.aborted) r = await s.run({ ...ctx, scratch }).catch(() => r);
+			} finally {
+				// scratch holds exported source and reports: drop it once this scanner (and its retry) is done
+				await fs.rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+			}
 			if (r.completion === "ok") breaker.delete(s.name);
-			else {
+			else if (isInfraFailure(r)) {
 				const cur = breaker.get(s.name) ?? { failures: 0, openUntil: 0 };
 				cur.failures++;
 				if (cur.failures >= BREAKER_THRESHOLD) cur.openUntil = Date.now() + BREAKER_COOLDOWN_MS;
 				breaker.set(s.name, cur);
 			}
-			return r;
+			// details are checkpointed and published (summary, Check Run): never carry a credential from tool output
+			return r.detail === undefined ? r : { ...r, detail: redactSecrets(r.detail) };
 		}),
 	);
 }

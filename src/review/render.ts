@@ -8,38 +8,64 @@ import type { ScanResult } from "../scanners/types.ts";
 import type { CommentGroup, Placed } from "./aggregate.ts";
 import { isDeterministic } from "./finding.ts";
 import type { GateResult } from "./gate.ts";
+import { redactSecrets } from "./redact.ts";
 
 export const SUMMARY_MARKER = "<!-- bb:summary -->";
 export const runMarker = (runId: string) => `<!-- bb:run=${runId} -->`;
 export const fpMarker = (fps: readonly string[]) => `<!-- bb:fp=${fps.join(",")} -->`;
-export const parseFps = (body: string): string[] => /<!-- bb:fp=([\w,]+) -->/.exec(body)?.[1]?.split(",") ?? [];
+/**
+ * Fingerprints of a bot comment: only the trailing `<!-- bb:run=… --><!-- bb:fp=… -->` footer written by
+ * `renderComment` counts. Model or source text quoted earlier in the body can contain a look-alike marker.
+ */
+export const parseFps = (body: string): string[] =>
+	/<!-- bb:run=[\w.-]+ --><!-- bb:fp=([0-9a-f]{16}(?:,[0-9a-f]{16})*) -->\s*$/.exec(body)?.[1]?.split(",") ?? [];
+
+/** Neutralize marker look-alikes in model/source-controlled text so only our footer parses as a marker. */
+const unmark = (text: string) => text.replace(/<!--\s*bb:/g, "<!-- bb\u200b:");
+/** Published text from models, quotes or tools: redact credentials and neutralize markers. */
+const clean = (text: string) => unmark(redactSecrets(text));
 
 const ICON: Record<string, string> = { critical: "🔴", high: "🟠", medium: "🟡", low: "🔵", info: "⚪" };
 const MAX_SUMMARY = 60_000;
 
+function aiLabel(p: Placed, reviewer: string): string {
+	const meta = p.finding.meta;
+	if ((meta?.agreedBy as string[] | undefined)?.length === 2) return "AI review (Opus + Sol agree)";
+	switch (reviewer) {
+		case "main":
+		case "hunt":
+			return "AI review (Opus)";
+		case "lead":
+			return "AI review (cross-file)";
+		case "ocr":
+			if (meta?.alsoFoundBy === "opus") return "AI review (Sol + Opus agree)";
+			if (meta?.verify === "confirmed") return "AI review (Sol, verified by Opus)";
+			return "AI review (Sol)";
+		default:
+			return "AI review (Sol)";
+	}
+}
+
 function originLabel(p: Placed): string {
 	const o = p.finding.origin;
-	return o.kind === "scanner"
-		? o.tool
-		: o.kind === "ai"
-			? (p.finding.meta?.agreedBy as string[] | undefined)?.length === 2
-				? "AI review (Opus + Sol agree)"
-				: o.reviewer === "main"
-					? "AI review (Opus)"
-					: o.reviewer === "lead"
-						? "AI review (cross-file)"
-						: o.reviewer === "ocr"
-							? p.finding.meta?.alsoFoundBy === "opus"
-								? "AI review (Sol + Opus agree)"
-								: p.finding.meta?.verify === "confirmed"
-									? "AI review (Sol, verified by Opus)"
-									: "AI review (Sol)"
-							: o.reviewer === "hunt"
-								? "AI review (Opus)"
-								: "AI review (Sol)"
-			: o.kind === "check"
-				? `check: ${o.check}`
-				: "design";
+	switch (o.kind) {
+		case "scanner":
+			return o.tool;
+		case "ai":
+			return aiLabel(p, o.reviewer);
+		case "check":
+			return `check: ${o.check}`;
+		case "design":
+			return "design";
+	}
+}
+
+/** A suggestion replaces the commented range: only offer it when the anchor covers exactly the finding's lines. */
+function suggestionApplies(group: CommentGroup, f: Placed["finding"]): boolean {
+	const a = group.anchor;
+	if (a.side !== "RIGHT" || (f.side ?? "RIGHT") !== "RIGHT" || a.path !== f.path) return false;
+	const start = a.kind === "range" ? a.startLine : a.line;
+	return start === f.startLine && a.line === f.endLine;
 }
 
 export function renderComment(group: CommentGroup, runId: string): string {
@@ -47,13 +73,13 @@ export function renderComment(group: CommentGroup, runId: string): string {
 	const f = first!.finding;
 	const lines: string[] = [];
 	const blocking = group.members.some((m) => m.finding.blocking);
-	lines.push(`${ICON[f.severity] ?? ""} **${f.title}**${blocking ? " · ⛔ blocking" : ""}`);
+	lines.push(`${ICON[f.severity] ?? ""} **${clean(f.title)}**${blocking ? " · ⛔ blocking" : ""}`);
 	lines.push("");
-	lines.push(f.body);
-	if (f.suggestion) lines.push("", "```suggestion", f.suggestion, "```");
+	lines.push(clean(f.body));
+	if (f.suggestion && suggestionApplies(group, f)) lines.push("", "```suggestion", clean(f.suggestion), "```");
 	if (rest.length > 0) {
 		lines.push("", `Also in this hunk (${rest.length}):`);
-		for (const m of rest) lines.push(`- L${m.finding.startLine}: ${m.finding.title}`);
+		for (const m of rest) lines.push(`- L${m.finding.startLine}: ${clean(m.finding.title)}`);
 	}
 	lines.push(
 		"",
@@ -208,6 +234,19 @@ export function renderSummary(s: SummaryInput): { summary: string; overflow: str
 			);
 		out.push("", "</details>");
 	}
+	// summary-only findings from earlier runs that are still open: the summary is rebuilt each run, so list them again
+	const fresh = new Set(s.summaryOnly.map((p) => p.fp));
+	const earlier = s.openEntries.filter((e) => e.commentId === null && e.inSummary && !fresh.has(e.fp));
+	if (earlier.length) {
+		out.push(
+			"",
+			`<details><summary>Still open from earlier reviews, not on a commented line (${earlier.length})</summary>`,
+			"",
+		);
+		for (const e of earlier)
+			out.push(`- ${ICON[e.severity] ?? ""} **${e.title}** — \`${e.path}:${e.startLine}\` (fp \`${e.fp}\`)`);
+		out.push("", "</details>");
+	}
 	if (s.fixedNow.length)
 		out.push("", "### Fixed since last review", ...s.fixedNow.map((e) => `- ✅ ${e.title} (\`${e.path}\`)`));
 	if (s.possiblyFixed.length)
@@ -224,7 +263,8 @@ export function renderSummary(s: SummaryInput): { summary: string; overflow: str
 		);
 	out.push(`<sub>Reviewed: ${s.reviewedShas.map((x) => `\`${x.slice(0, 7)}\``).join(" → ")} · run ${s.runId}</sub>`);
 	out.push(runMarker(s.runId));
-	const full = out.join("\n");
+	// model text, verifier quotes and tool diagnostics all land here: redact credentials once, over the whole body
+	const full = redactSecrets(out.join("\n"));
 	if (full.length <= MAX_SUMMARY) return { summary: full, overflow: "" };
 	const cut = full.slice(0, MAX_SUMMARY - 200);
 	return {
@@ -244,14 +284,23 @@ export function renderCheck(
 			: gate.conclusion === "success"
 				? "No blocking findings"
 				: "Neutral";
-	const summary = [`Policy \`${POLICY_VERSION}\``, "", ...gate.reasons.map((r) => `- ${r}`)]
-		.join("\n")
-		.slice(0, 60_000);
-	const text = [
-		scans.map((s) => `- ${s.scanner}: ${s.completion}, ${s.findings.length} finding(s)`).join("\n"),
-		overflow,
-	]
-		.join("\n\n")
-		.slice(0, 60_000);
+	const summary = cap(
+		redactSecrets([`Policy \`${POLICY_VERSION}\``, "", ...gate.reasons.map((r) => `- ${r}`)].join("\n")),
+	);
+	const text = cap(
+		redactSecrets(
+			[scans.map((s) => `- ${s.scanner}: ${s.completion}, ${s.findings.length} finding(s)`).join("\n"), overflow].join(
+				"\n\n",
+			),
+		),
+	);
 	return { title, summary, text };
+}
+
+/** Check Run fields hold 65 535 chars: cut at a line boundary and say how much was left out. */
+function cap(text: string, max = 60_000): string {
+	if (text.length <= max) return text;
+	const cut = text.slice(0, text.lastIndexOf("\n", max - 200) + 1 || max - 200);
+	const omitted = text.slice(cut.length).split("\n").filter(Boolean).length;
+	return `${cut}\n…${omitted} more line(s) omitted (output limit).`;
 }

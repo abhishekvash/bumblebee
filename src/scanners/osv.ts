@@ -2,7 +2,7 @@
  * Dependency vulnerabilities, NEW versus merge-base: scan the base tree and the head tree under the same DB
  * snapshot, keep (package, version, vuln group) present at head but not at base.
  *
- * DB: `--offline-vulnerabilities` against a local cache refreshed nightly (`refreshOsvDb`). When the cache is
+ * DB: `--offline-vulnerabilities` against a local cache refreshed by `refreshOsvDb`. When the cache is
  * missing or too old the scan reports `infra_unavailable` (fail closed), never "clean".
  */
 import { promises as fs } from "node:fs";
@@ -13,7 +13,9 @@ import { cvssToSeverity, POLICIES } from "./policy.ts";
 import { exec, type ScanContext, type Scanner, type ScanResult, tail } from "./types.ts";
 
 const MANIFEST =
-	/(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lock|npm-shrinkwrap\.json|requirements[^/]*\.txt|poetry\.lock|Pipfile\.lock|uv\.lock|pdm\.lock|go\.mod|go\.sum|Cargo\.lock|Gemfile\.lock|composer\.lock|pom\.xml|gradle\.lockfile|packages\.lock\.json)$/;
+	/(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lock|npm-shrinkwrap\.json|requirements[^/]*\.txt|poetry\.lock|Pipfile\.lock|uv\.lock|pdm\.lock|go\.mod|go\.sum|Cargo\.lock|Gemfile\.lock|composer\.lock|pom\.xml|gradle\.lockfile|packages\.lock\.json|pubspec\.lock|mix\.lock)$/;
+/** `node_modules` as a whole path component (not `my_node_modules/`). */
+const node_modules = (p: string) => p.split("/").includes("node_modules");
 
 type OsvVuln = { id: string; aliases?: string[]; summary?: string; database_specific?: { severity?: string } };
 type OsvGroup = { ids: string[]; aliases?: string[]; max_severity?: string };
@@ -26,22 +28,47 @@ type OsvOutput = { results?: { source: { path: string }; packages: OsvPackage[] 
 
 export type OsvOptions = { dbDir: string; maxDbAgeMs: number };
 
-async function dbAgeMs(dbDir: string): Promise<number | undefined> {
-	try {
-		const st = await fs.stat(join(dbDir, ".bb-refreshed"));
-		return Date.now() - st.mtimeMs;
-	} catch {
-		return undefined;
+/**
+ * Ecosystems of the probe manifests (rules/osv-probe): one per ecosystem MANIFEST can activate, because an offline
+ * scan of an ecosystem with no downloaded DB fails (and the gate fails closed). The refresh must leave a DB for each.
+ */
+const PROBE_ECOSYSTEMS = [
+	"npm",
+	"Go",
+	"PyPI",
+	"crates.io",
+	"RubyGems",
+	"Packagist",
+	"Maven",
+	"NuGet",
+	"Pub",
+	"Hex",
+] as const;
+
+/**
+ * DB layout: each refresh downloads into a fresh `snapshots/<time>` dir and then atomically repoints the `current`
+ * symlink, so a base/head scan pair that resolved `current` once reads one immutable snapshot even while a refresh
+ * runs. A pre-snapshot cache (DB directly in `dbDir`) is still read until the first refresh.
+ */
+async function currentSnapshot(dbDir: string): Promise<{ dir: string; ageMs: number } | undefined> {
+	for (const dir of [await fs.realpath(join(dbDir, "current")).catch(() => undefined), dbDir]) {
+		if (!dir) continue;
+		const st = await fs.stat(join(dir, ".bb-refreshed")).catch(() => undefined);
+		if (st) return { dir, ageMs: Date.now() - st.mtimeMs };
 	}
+	return undefined;
 }
 
-/** Nightly: refresh the offline DB (needs network). Marks success with a stamp file. */
+/** Refresh the offline DB (needs network) into a new snapshot; publish it only after it is verified. */
 export async function refreshOsvDb(
 	bin: string,
 	dbDir: string,
 	ecosystemsProbeDir: string,
 ): Promise<{ ok: boolean; detail: string }> {
-	await fs.mkdir(dbDir, { recursive: true });
+	const snapshots = join(dbDir, "snapshots");
+	await fs.mkdir(snapshots, { recursive: true });
+	const snap = join(snapshots, new Date().toISOString().replace(/[:.]/g, "-"));
+	await fs.mkdir(snap);
 	const r = await exec(
 		bin,
 		[
@@ -57,12 +84,28 @@ export async function refreshOsvDb(
 		{
 			cwd: ecosystemsProbeDir,
 			timeoutMs: 1_800_000,
-			env: { OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY: dbDir },
+			env: { OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY: snap },
 		},
 	);
-	if (r.spawnError || (r.code !== 0 && r.code !== 1 && r.code !== 128))
-		return { ok: false, detail: r.spawnError ?? tail(r.stderr) };
-	await fs.writeFile(join(dbDir, ".bb-refreshed"), new Date().toISOString());
+	const discard = async (detail: string) => {
+		await fs.rm(snap, { recursive: true, force: true }).catch(() => undefined);
+		return { ok: false, detail };
+	};
+	// 128 = "no packages": the probe manifests were not read, so no DB was downloaded; that is a failure here
+	if (r.spawnError || (r.code !== 0 && r.code !== 1)) return discard(r.spawnError ?? tail(r.stderr));
+	const missing: string[] = [];
+	for (const eco of PROBE_ECOSYSTEMS)
+		if (!(await fs.stat(join(snap, "osv-scalibr", eco, "all.zip")).catch(() => undefined))) missing.push(eco);
+	if (missing.length) return discard(`refresh finished but no offline DB for: ${missing.join(", ")}`);
+	await fs.writeFile(join(snap, ".bb-refreshed"), new Date().toISOString());
+	// atomic publish: build the new link aside, rename over `current`
+	const link = join(dbDir, `current.${process.pid}.tmp`);
+	await fs.rm(link, { force: true });
+	await fs.symlink(snap, link);
+	await fs.rename(link, join(dbDir, "current"));
+	// keep the previous snapshot (a scan pair may still be reading it); drop older ones
+	const old = (await fs.readdir(snapshots)).sort().slice(0, -2);
+	for (const d of old) await fs.rm(join(snapshots, d), { recursive: true, force: true }).catch(() => undefined);
 	return { ok: true, detail: "refreshed" };
 }
 
@@ -70,10 +113,21 @@ async function scanTree(
 	bin: string,
 	dir: string,
 	dbDir: string,
-	offline: boolean,
+	manifests: number,
+	config: string | undefined,
 	signal?: AbortSignal,
 ): Promise<{ out?: OsvOutput; error?: string; infra?: boolean }> {
-	const args = ["scan", "source", "--format", "json", "-r", dir, ...(offline ? ["--offline-vulnerabilities"] : [])];
+	if (manifests === 0) return { out: { results: [] } };
+	const args = [
+		"scan",
+		"source",
+		"--format",
+		"json",
+		"--offline-vulnerabilities",
+		...(config !== undefined ? ["--config", config] : []),
+		"-r",
+		dir,
+	];
 	const r = await exec(bin, args, {
 		cwd: dir,
 		timeoutMs: 600_000,
@@ -81,8 +135,14 @@ async function scanTree(
 		signal,
 	});
 	if (r.spawnError) return { error: r.spawnError };
-	// exit codes: 0 no vulns, 1 vulns found, 128 no packages; 127/129+ errors (see plan research)
-	if (r.code === 128) return { out: { results: [] } };
+	// exit codes: 0 no vulns, 1 vulns found, 128 no packages; 127/129+ errors (see plan research). Manifests were
+	// exported, so "no packages" means extraction failed (e.g. a malformed lockfile): incomplete, not clean, unless
+	// every exported manifest really has zero packages.
+	if (r.code === 128) {
+		if (/found 0 packages/.test(r.stderr) && !/Error during extraction|could not extract/i.test(r.stderr))
+			return { out: { results: [] } };
+		return { error: `no packages extracted from ${manifests} manifest(s): ${tail(r.stderr, 300)}` };
+	}
 	if (r.code !== 0 && r.code !== 1)
 		return {
 			error: `exit ${r.code}: ${tail(r.stderr)}`,
@@ -97,9 +157,9 @@ async function scanTree(
 
 /** Export only manifest/lockfiles at `sha` into `dest` (cheap; avoids a full checkout of base). */
 async function exportManifests(mirror: string, sha: string, dest: string): Promise<number> {
-	const files = (await git(mirror, ["ls-tree", "-r", "--name-only", sha]))
-		.split("\n")
-		.filter((p) => MANIFEST.test(p) && !p.includes("node_modules/"));
+	const files = (await git(mirror, ["ls-tree", "-r", "-z", "--name-only", sha]))
+		.split("\0")
+		.filter((p) => MANIFEST.test(p) && !node_modules(p));
 	for (const f of files) {
 		const content = await git(mirror, ["show", `${sha}:${f}`]);
 		const out = join(dest, f);
@@ -134,9 +194,19 @@ export function osvScanner(opts: OsvOptions): Scanner {
 		applies: (ctx) => ctx.changedPaths.some((p) => MANIFEST.test(p)),
 		async run(ctx: ScanContext): Promise<ScanResult> {
 			const t0 = Date.now();
-			const age = await dbAgeMs(opts.dbDir);
-			const offline = age !== undefined;
-			if (offline && age > opts.maxDbAgeMs) {
+			const db = await currentSnapshot(opts.dbDir);
+			// fail closed: never fall back to the online API (no shared snapshot, and it sends the dependency list out)
+			if (db === undefined)
+				return {
+					scanner: "osv",
+					completion: "infra_unavailable",
+					security: true,
+					findings: [],
+					durationMs: 0,
+					detail: "no offline vulnerability DB yet; run `bumblebee refresh-osv` and re-run",
+				};
+			const age = db.ageMs;
+			if (age > opts.maxDbAgeMs) {
 				return {
 					scanner: "osv",
 					completion: "infra_unavailable",
@@ -150,12 +220,18 @@ export function osvScanner(opts: OsvOptions): Scanner {
 			const headDir = join(ctx.scratch, "osv-head");
 			await fs.mkdir(baseDir, { recursive: true });
 			await fs.mkdir(headDir, { recursive: true });
-			await exportManifests(ctx.mirror, ctx.mergeBase, baseDir);
-			await exportManifests(ctx.mirror, ctx.headSha, headDir);
+			const baseCount = await exportManifests(ctx.mirror, ctx.mergeBase, baseDir);
+			const headCount = await exportManifests(ctx.mirror, ctx.headSha, headDir);
+			// osv-scanner.toml (ignored vulns, overrides) from BASE, staged outside both scan trees, passed to both
+			let config: string | undefined;
+			if (ctx.baseFiles["osv-scanner.toml"] !== undefined) {
+				config = join(ctx.scratch, "osv-scanner.toml");
+				await fs.writeFile(config, ctx.baseFiles["osv-scanner.toml"]);
+			}
 			const bin = ctx.bin("osv-scanner");
 			const [base, head] = await Promise.all([
-				scanTree(bin, baseDir, opts.dbDir, offline, ctx.signal),
-				scanTree(bin, headDir, opts.dbDir, offline, ctx.signal),
+				scanTree(bin, baseDir, db.dir, baseCount, config, ctx.signal),
+				scanTree(bin, headDir, db.dir, headCount, config, ctx.signal),
 			]);
 			const durationMs = Date.now() - t0;
 			for (const s of [base, head]) {
@@ -174,7 +250,8 @@ export function osvScanner(opts: OsvOptions): Scanner {
 			const findings: Finding[] = [];
 			for (const [key, { pkg, group, path }] of after) {
 				if (before.has(key)) continue;
-				const score = group.max_severity ? Number(group.max_severity) : undefined;
+				const parsed = group.max_severity ? Number(group.max_severity) : undefined;
+				const score = cvssToSeverity(parsed) !== undefined ? parsed : undefined;
 				const severity = cvssToSeverity(score) ?? "medium";
 				const ids = group.ids;
 				const malicious = ids.some((i) => i.startsWith("MAL-"));
@@ -209,7 +286,7 @@ export function osvScanner(opts: OsvOptions): Scanner {
 				security: true,
 				findings,
 				durationMs,
-				detail: offline ? "offline DB" : "online (no offline DB cached yet)",
+				detail: "offline DB",
 			};
 		},
 	};
