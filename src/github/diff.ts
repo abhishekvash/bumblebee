@@ -44,15 +44,52 @@ export type Anchor =
 
 const HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
+const C_ESCAPES: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
+
+/** Undo git's C-style path quoting (`"a\\tb\\303\\251"`): named escapes and octal bytes, decoded as UTF-8. */
 function unquote(p: string): string {
-	if (p.startsWith('"') && p.endsWith('"')) return JSON.parse(p) as string;
-	return p;
+	if (!(p.length >= 2 && p.startsWith('"') && p.endsWith('"'))) return p;
+	const bytes: number[] = [];
+	const body = p.slice(1, -1);
+	for (let i = 0; i < body.length; i++) {
+		const ch = body[i]!;
+		if (ch !== "\\") {
+			bytes.push(...Buffer.from(ch, "utf8"));
+			continue;
+		}
+		const next = body[i + 1] ?? "";
+		const oct = /^[0-7]{3}/.exec(body.slice(i + 1));
+		if (oct) {
+			bytes.push(Number.parseInt(oct[0], 8));
+			i += 3;
+		} else {
+			bytes.push(C_ESCAPES[next] ?? next.charCodeAt(0));
+			i += 1;
+		}
+	}
+	return Buffer.from(bytes).toString("utf8");
 }
 
+/** `---`/`+++` path: git appends a TAB after names containing spaces; keep every other byte (incl. trailing spaces). */
 function stripPrefix(p: string): string | null {
-	const u = unquote(p.trim());
+	const u = unquote(p.endsWith("\t") ? p.slice(0, -1) : p);
 	if (u === "/dev/null") return null;
 	return u.replace(/^[ab]\//, "");
+}
+
+/** Paths from `diff --git a/X b/Y` when there are no ---/+++ lines (hunkless). Unquoted names may contain spaces. */
+function headerPaths(header: string): [string, string] | undefined {
+	const rest = header.slice("diff --git ".length);
+	const q = /^("(?:[^"\\]|\\.)*"|\S+) ("(?:[^"\\]|\\.)*"|\S+)$/.exec(rest);
+	if (q && (q[1]!.startsWith('"') || q[2]!.startsWith('"'))) return [q[1]!, q[2]!];
+	// unquoted, no rename (renames carry "rename from/to"): `a/P b/P`, so split in the middle
+	if ((rest.length - 1) % 2 === 0) {
+		const half = (rest.length - 1) / 2;
+		const a = rest.slice(0, half);
+		const b = rest.slice(half + 1);
+		if (rest[half] === " " && a.startsWith("a/") && b.startsWith("b/") && a.slice(2) === b.slice(2)) return [a, b];
+	}
+	return q ? [q[1]!, q[2]!] : undefined;
 }
 
 /** Parse `git diff` output (default prefixes, rename detection on). */
@@ -126,15 +163,18 @@ export function parseUnifiedDiff(text: string): FileDiff[] {
 		}
 		// header fallback for paths (renames without content, binary files, mode-only changes)
 		if (oldPath === null && newPath === null) {
-			const m = /^diff --git (\S+|"[^"]+") (\S+|"[^"]+")$/.exec(header);
+			const m = headerPaths(header);
 			if (m) {
-				oldPath = isNew ? null : stripPrefix(m[1]!);
-				newPath = isDeleted ? null : stripPrefix(m[2]!);
+				oldPath = isNew ? null : stripPrefix(m[0]);
+				newPath = isDeleted ? null : stripPrefix(m[1]);
 			}
 		}
 		if (renameFrom !== null) oldPath = renameFrom;
 		if (renameTo !== null) newPath = renameTo;
-		const status = isNew ? "added" : isDeleted ? "deleted" : renameFrom !== null ? "renamed" : "modified";
+		let status: FileDiff["status"] = "modified";
+		if (isNew) status = "added";
+		else if (isDeleted) status = "deleted";
+		else if (renameFrom !== null) status = "renamed";
 		files.push({ oldPath, newPath, status, binary, hunks });
 	}
 	return files;
@@ -174,7 +214,9 @@ export class AnchorMap {
 	anchor(path: string, startLine: number, endLine: number, side: Side = "RIGHT"): Anchor | undefined {
 		const f = side === "RIGHT" ? this.#byNewPath.get(path) : (this.#byOldPath.get(path) ?? this.#byNewPath.get(path));
 		if (f === undefined || f.binary) return undefined;
-		const p = side === "RIGHT" ? f.newPath : f.oldPath;
+		// GitHub identifies a PR file by its new path, on either side; only a deletion has just the old one
+		if (side === "RIGHT" && f.newPath === null) return undefined;
+		const p = f.newPath ?? f.oldPath;
 		if (p === null) return undefined;
 		const set = (h: Hunk) => (side === "RIGHT" ? h.right : h.left);
 		const lo = Math.min(startLine, endLine);

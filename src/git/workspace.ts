@@ -5,32 +5,58 @@
  */
 import { execFile } from "node:child_process";
 import { existsSync, promises as fs, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { redactSecrets } from "../review/redact.ts";
 
 const run = promisify(execFile);
 const MAX_BUFFER = 256 << 20;
+const TIMEOUT_MS = 15 * 60_000;
 
+/**
+ * Run git. The auth header travels in the child's environment (GIT_CONFIG_*), never argv, scoped to `url` when given.
+ * Global and system config are ignored, so a service account's `diff.noprefix` or `url.*.insteadOf` can't change
+ * output or redirect the header. Errors are redacted, since Node puts argv and stderr into the message.
+ */
 export async function git(
 	cwd: string,
 	args: readonly string[],
-	opts: { token?: string; input?: string } = {},
+	opts: { token?: string; url?: string; signal?: AbortSignal } = {},
 ): Promise<string> {
-	const auth = opts.token
-		? ["-c", `http.extraHeader=Authorization: Basic ${Buffer.from(`x-access-token:${opts.token}`).toString("base64")}`]
-		: [];
-	const { stdout } = await run("git", [...auth, "-c", "core.quotepath=off", "--no-pager", ...args], {
-		cwd,
-		maxBuffer: MAX_BUFFER,
-		env: {
-			PATH: process.env.PATH ?? "/usr/bin:/bin",
-			HOME: process.env.HOME ?? "/tmp",
-			GIT_TERMINAL_PROMPT: "0",
-			GIT_CONFIG_NOSYSTEM: "1",
-			LC_ALL: "C",
-		},
-	});
-	return stdout;
+	const auth: Record<string, string> = opts.token
+		? {
+				GIT_CONFIG_COUNT: "1",
+				GIT_CONFIG_KEY_0: opts.url ? `http.${opts.url}.extraHeader` : "http.extraHeader",
+				GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`x-access-token:${opts.token}`).toString("base64")}`,
+			}
+		: {};
+	try {
+		const { stdout } = await run(
+			"git",
+			["-c", "core.quotepath=off", "-c", "core.symlinks=false", "--no-pager", ...args],
+			{
+				cwd,
+				maxBuffer: MAX_BUFFER,
+				timeout: TIMEOUT_MS,
+				...(opts.signal ? { signal: opts.signal } : {}),
+				env: {
+					PATH: process.env.PATH ?? "/usr/bin:/bin",
+					HOME: process.env.HOME ?? "/tmp",
+					GIT_TERMINAL_PROMPT: "0",
+					GIT_CONFIG_NOSYSTEM: "1",
+					GIT_CONFIG_GLOBAL: "/dev/null",
+					LC_ALL: "C",
+					...auth,
+				},
+			},
+		);
+		return stdout;
+	} catch (e) {
+		const err = e as Error & { code?: unknown; stderr?: string };
+		const safe = new Error(redactSecrets(err.message ?? String(e)));
+		Object.assign(safe, { code: err.code, stderr: redactSecrets(String(err.stderr ?? "")) });
+		throw safe;
+	}
 }
 
 export type Checkout = {
@@ -46,27 +72,41 @@ const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]/g, "_");
 export class Workspace {
 	readonly #mirrors: string;
 	readonly #worktrees: string;
+	readonly #locks = new Map<string, Promise<unknown>>();
 	constructor(mirrors: string, worktrees: string) {
-		this.#mirrors = mirrors;
-		this.#worktrees = worktrees;
-		mkdirSync(mirrors, { recursive: true });
-		mkdirSync(worktrees, { recursive: true });
+		// absolute: `worktree add` resolves relative paths against the mirror (git's cwd), fs calls against ours
+		this.#mirrors = resolve(mirrors);
+		this.#worktrees = resolve(worktrees);
+		mkdirSync(this.#mirrors, { recursive: true });
+		mkdirSync(this.#worktrees, { recursive: true });
 	}
 
 	mirrorPath(fullName: string): string {
 		return join(this.#mirrors, `${safe(fullName)}.git`);
 	}
 
-	/** Create or refresh the bare mirror; fetch the PR head and base refs. Idempotent. */
+	/** Create or refresh the bare mirror; fetch the PR head and base refs. Idempotent; serialized per mirror. */
 	async fetch(fullName: string, cloneUrl: string, token: string | undefined, refs: readonly string[]): Promise<string> {
 		const mirror = this.mirrorPath(fullName);
-		if (!existsSync(join(mirror, "HEAD"))) {
-			mkdirSync(mirror, { recursive: true });
-			await git(mirror, ["init", "--bare", "-q"]);
-			await git(mirror, ["config", "remote.origin.url", cloneUrl]);
-			await git(mirror, ["config", "gc.auto", "0"]);
-		}
-		await git(mirror, ["fetch", "-q", "--no-tags", "--prune", "origin", ...refs], { token });
+		const prev = this.#locks.get(mirror) ?? Promise.resolve();
+		const next = prev.catch(() => undefined).then(() => this.#fetch(mirror, cloneUrl, token, refs));
+		const tail = next.catch(() => undefined);
+		this.#locks.set(mirror, tail);
+		void tail.then(() => {
+			if (this.#locks.get(mirror) === tail) this.#locks.delete(mirror);
+		});
+		return next;
+	}
+
+	async #fetch(mirror: string, cloneUrl: string, token: string | undefined, refs: readonly string[]): Promise<string> {
+		mkdirSync(mirror, { recursive: true });
+		// all (re)applied every time (init is idempotent): repairs a mirror interrupted mid-setup, follows renames
+		await git(mirror, ["init", "--bare", "-q"]);
+		await git(mirror, ["config", "remote.origin.url", cloneUrl]);
+		await git(mirror, ["config", "gc.auto", "0"]);
+		await retireConflictingRefs(mirror, refs);
+		// fetch the current URL directly (not the stored remote) with the header scoped to it
+		await git(mirror, ["fetch", "-q", "--no-tags", "--prune", cloneUrl, ...refs], { token, url: cloneUrl });
 		return mirror;
 	}
 
@@ -74,7 +114,13 @@ export class Workspace {
 	async checkout(fullName: string, name: string, headSha: string, baseSha: string): Promise<Checkout> {
 		const mirror = this.mirrorPath(fullName);
 		const worktree = join(this.#worktrees, safe(`${fullName}-${name}`));
-		if (!existsSync(join(worktree, ".git"))) {
+		// reuse only a complete checkout of exactly `headSha`; a tree left half-built by a crash is rebuilt
+		const reusable =
+			existsSync(join(worktree, ".git")) &&
+			(await git(worktree, ["rev-parse", "HEAD"]).catch(() => "")).trim() === headSha &&
+			(await git(worktree, ["status", "--porcelain", "--untracked-files=no"]).catch(() => "x")) === "";
+		if (!reusable) {
+			await this.remove({ mirror, worktree });
 			await git(mirror, ["worktree", "prune"]);
 			await git(mirror, ["worktree", "add", "-q", "--detach", "--force", worktree, headSha]);
 		}
@@ -86,6 +132,8 @@ export class Workspace {
 	async remove(checkout: Pick<Checkout, "mirror" | "worktree">): Promise<void> {
 		await git(checkout.mirror, ["worktree", "remove", "--force", checkout.worktree]).catch(() => undefined);
 		await fs.rm(checkout.worktree, { recursive: true, force: true });
+		// per-checkout scratch (scanner reports, exported base files) lives beside it; see review/pipeline scratchFor
+		await fs.rm(`${checkout.worktree}.scratch`, { recursive: true, force: true });
 	}
 
 	/** Remove worktrees older than `maxAgeMs` (nightly prune). */
@@ -105,6 +153,20 @@ export class Workspace {
 	}
 }
 
+/**
+ * `--prune` only covers the refspecs being fetched, so a branch replaced by one under the same prefix
+ * (`refs/bb/base/foo` → `refs/bb/base/foo/bar`, or the reverse) would collide forever. Delete local refs that
+ * conflict with a destination before fetching.
+ */
+async function retireConflictingRefs(mirror: string, refs: readonly string[]): Promise<void> {
+	const dsts = refs.map((r) => r.split(":")[1]).filter((d): d is string => !!d);
+	if (dsts.length === 0) return;
+	const have = (await git(mirror, ["for-each-ref", "--format=%(refname)", "refs/bb/"])).split("\n").filter(Boolean);
+	for (const ref of have)
+		if (dsts.some((d) => ref.startsWith(`${d}/`) || d.startsWith(`${ref}/`)))
+			await git(mirror, ["update-ref", "-d", ref]);
+}
+
 /** Unified diff for the PR (merge-base..head), rename detection on, plain patches. */
 export function prDiff(
 	mirror: string,
@@ -119,28 +181,31 @@ export function prDiff(
 		"--no-color",
 		"-M",
 		"--unified=3",
+		"--src-prefix=a/",
+		"--dst-prefix=b/",
 		`${mergeBase}..${head}`,
-		...(paths.length ? ["--", ...paths] : []),
+		...(paths.length ? ["--", ...paths.map(literal)] : []),
 	]);
 }
 
-/** Read a file at a commit; undefined when absent. Used to load base-branch config. */
+/** Exact-path pathspec: PR filenames may contain glob characters or a leading `:`. */
+const literal = (p: string) => `:(literal)${p}`;
+
+/**
+ * Read a file at a commit; undefined only when the path is verifiably absent (or not a file). Other git failures
+ * (bad object, size, I/O) throw, so base config can't silently fall back to defaults.
+ */
 export async function showFile(mirror: string, sha: string, path: string): Promise<string | undefined> {
-	try {
-		return await git(mirror, ["show", `${sha}:${path}`]);
-	} catch {
-		return undefined;
-	}
+	const entry = await git(mirror, ["ls-tree", "-z", sha, "--", literal(path)]);
+	const meta = entry.split("\0").find(Boolean)?.split("\t")[0]?.split(" ");
+	if (meta?.[1] !== "blob" || !meta[2]) return undefined;
+	return git(mirror, ["cat-file", "blob", meta[2]]);
 }
 
-/** List paths under a directory at a commit. */
+/** List file paths under a directory at a commit (NUL-delimited, so odd names survive). Git failures throw. */
 export async function listTree(mirror: string, sha: string, dir: string): Promise<string[]> {
-	try {
-		const out = await git(mirror, ["ls-tree", "-r", "--name-only", sha, "--", dir]);
-		return out.split("\n").filter(Boolean);
-	} catch {
-		return [];
-	}
+	const out = await git(mirror, ["ls-tree", "-r", "-z", "--name-only", sha, "--", literal(dir)]);
+	return out.split("\0").filter(Boolean);
 }
 
 export async function isAncestor(mirror: string, ancestor: string, descendant: string): Promise<boolean> {
