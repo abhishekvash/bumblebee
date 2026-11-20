@@ -25,6 +25,7 @@ import { renderCheck, renderComment, renderSummary } from "../../review/render.t
 import { ROOT, services } from "../../runtime.ts";
 import type { ScanResult } from "../../scanners/types.ts";
 import {
+	LeadDoc,
 	LedgerDoc,
 	type LedgerEntry,
 	OutboxDoc,
@@ -353,6 +354,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					context,
 				),
 			]);
+			if (ai.status === "done" && p.base.config.lead) await runLead(runtime, p, task.input, ai, ledger, st?.title ?? "", st?.body ?? "", context);
 			const design = await runDesign(runtime, p, task.input, context);
 			if (services().dryRun && ai.prompts) services().dryRun!.sink("prompts", ai.prompts);
 			const { prompts: _p, ...aiStored } = ai;
@@ -588,6 +590,34 @@ async function finishSuperseded(runtime: RT, input: ReviewInput, context: Contex
 	await runtime.commit(async (tx: Tx) => {
 		await releaseSlot(tx, input.pr, runtime.taskId as number, services().settings);
 		return { status: "terminal", outcome: { status: "aborted", reason: "superseded" } };
+	}, context);
+}
+
+/** Lead pass (opt-in per repo): cross-file findings appended to the AI outcome; failures are notes, not errors. */
+async function runLead(runtime: RT, p: Prepared, input: ReviewInput, ai: AiOutcome, ledger: Readonly<Record<string, LedgerEntry>>, title: string, body: string, context: Context): Promise<void> {
+	const { leadTurn } = await import("../../agents/lead.ts");
+	const { isAncestor } = await import("../../git/workspace.ts");
+	const s = services();
+	const pick = await s.admission.pick("deep");
+	if ("unavailable" in pick) return;
+	const metaDoc = await runtime.snapshot(LeadDoc, input.pr, context);
+	const meta = metaDoc?.json ? JSON.parse(metaDoc.json) : undefined;
+	const headAncestor = meta ? await isAncestor(p.mirror, meta.headSha, p.headSha) : true;
+	const stat = await (await import("../../git/workspace.ts")).git(p.mirror, ["diff", "--stat", "--no-color", `${p.deltaFrom}..${p.headSha}`]);
+	const r = await leadTurn(
+		runtime,
+		{ meta, model: pick.model, worktree: p.worktree, allowedPaths: new Set(p.changedPaths), headAncestor, headSha: p.headSha, baseSha: p.baseSha, epoch: input.epoch, ledger, batchFindings: ai.findings.map((f) => ({ path: f.path, startLine: f.startLine, endLine: f.endLine, severity: f.severity as "medium", category: f.category ?? "", title: f.title, body: f.body })), diffSummary: stat, title, body },
+		context,
+	).catch((e: Error) => ({ error: e.message }));
+	if ("error" in r) {
+		ai.detail = `${ai.detail ? `${ai.detail}; ` : ""}lead pass failed: ${r.error.slice(0, 160)}`;
+		return;
+	}
+	for (const f of r.findings) ai.findings.push({ origin: { kind: "ai", reviewer: "lead" }, rule: f.category || "cross-file", path: f.path, startLine: f.startLine, endLine: f.endLine, severity: f.severity as never, category: f.category, title: f.title, body: f.body, blocking: false });
+	ai.tokens += r.tokens;
+	ai.usd += r.usd;
+	await runtime.commit(async (tx: Tx) => {
+		(await tx.doc(LeadDoc, input.pr, null)).json = JSON.stringify(r.meta);
 	}, context);
 }
 

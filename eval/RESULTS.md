@@ -32,3 +32,15 @@ Recall by repo (full set): rep-monorepo 4/22, backend 2/10, ai-agent 0/8.
 4. A **second reviewer model** (claude-code) on misses only: an ensemble.
 
 Re-run: `node eval/run.ts eval/cases/subset20.json --out eval/results/<name>.json`.
+
+## M6: lead conversation A/B (same 20-case subset, codex deep)
+
+| run | recall | findings/case | onBuggyShare | $/case | p50 latency |
+|---|---|---|---|---|---|
+| batch reviewers only | 0.30 | 1.10 | 0.32 | $0.073 | 31 s |
+| + lead cross-file pass | **0.35** | 1.55 | 0.26 | $0.124 | 62 s |
+
+Gained 1 hit (`profound-backend-7b2e7f46`) and lost none, for about +70% cost and 2× latency, adding 13 cross-file findings over 20 cases.
+**Decision: keep it, opt-in per repo (`lead: true` in `.bumblebee/config.yml`), off by default.** It earns its cost on repos with lots of
+cross-file coupling (backends), and isn't worth it by default. The lead is a projection of the ledger (rebuilt on force-push, base change,
+provider switch, token budget, or going cold), so turning it on or off loses no state.

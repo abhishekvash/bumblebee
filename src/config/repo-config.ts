@@ -23,6 +23,8 @@ const RepoConfigSchema = z
 			.default({}),
 		background: z.string().optional(),
 		ai: z.boolean().default(true),
+		/** Lead conversation (cross-file pass). Off by default: eval/RESULTS.md, +1/20 recall for +70% cost. */
+		lead: z.boolean().default(false),
 	})
 	.passthrough();
 export type RepoConfig = z.infer<typeof RepoConfigSchema>;

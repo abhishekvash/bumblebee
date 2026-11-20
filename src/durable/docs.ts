@@ -197,3 +197,14 @@ export const CatalogDoc = defineDoc<Catalog>({
 	initial: () => ({ prs: {}, repos: {} }),
 	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 50,
 });
+
+/** Lead conversation metadata per PR (a projection; safe to drop). */
+export type LeadState = { json: string };
+export const LeadDoc = defineDocFamily<LeadState, null>({
+	kind: "bb.lead",
+	version: 1,
+	scope: "session",
+	family: true,
+	initial: () => ({ json: "" }),
+	checkpointWhen: () => true,
+});
