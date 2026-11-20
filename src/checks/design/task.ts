@@ -6,7 +6,9 @@
  *   design_search   → OpenAI-embedding index of the DEFAULT branch (src/index/embed.ts) + rg on literals
  *   design_screen   → jev.py screen --hits (Jev pick-best + pair-screen, composite tiers)
  *
- * Triage uses jev.py triage-diff. Without TYPESAFE_API_KEY the tier is "full" and screening is skipped (jev.py's own
+ * Triage and screen use the TS port (jev.ts, M7b; calibration in spikes/m7/calibrate.ts); BB_JEV_IMPL=py falls back to
+ * jev.py. Extract still uses jev.py.
+ * Triage: Without TYPESAFE_API_KEY the tier is "full" and screening is skipped (jev.py's own
  * no-key fallback); without an index the sweep is "degraded" (rg-only) and says so.
  */
 import { execFile } from "node:child_process";
@@ -24,6 +26,7 @@ import { buildSnapshot, loadSnapshot, search } from "../../index/embed.ts";
 import type { Finding } from "../../review/finding.ts";
 import type { Prepared } from "../../review/pipeline.ts";
 import { ROOT, services } from "../../runtime.ts";
+import { Jev } from "./jev.ts";
 
 const run = promisify(execFile);
 const DIR = join(ROOT, "src/checks/design");
@@ -186,6 +189,16 @@ export const DesignTools = defineExtension({
 	name: "bb.design",
 	tools: [readFileTool, grepTool, listFilesTool, extractTool, searchTool, screenTool, submitTool],
 });
+
+async function screenWithPort(
+	root: string,
+	newCode: string,
+	hits: { file: string; start: number; end: number; text: string; p?: number }[],
+) {
+	const m = /^(.*):(\d+)-(\d+)$/.exec(newCode);
+	const code = m ? await readRange(root, m[1]!, Number(m[2]), Number(m[3])) : newCode;
+	return new Jev(services().models).screen(code, hits);
+}
 
 async function readRange(root: string, path: string, start: number, end: number): Promise<string> {
 	const t = await fs.readFile(join(root, path), "utf8").catch(() => "");
