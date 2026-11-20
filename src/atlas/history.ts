@@ -20,6 +20,8 @@ export type RuleStats = {
 	rule: string;
 	total: number;
 	suppressed: number;
+	/** Waived findings stood (they just do not block): counted apart from false-positive suppressions. */
+	waived: number;
 	fixed: number;
 	dismissalRate: number;
 };
@@ -57,9 +59,18 @@ export function deriveHistory(ledgers: readonly Readonly<Record<string, LedgerEn
 			p.categories[cat] = (p.categories[cat] ?? 0) + 1;
 			paths.set(e.path, p);
 			const k = `${e.origin}|${e.rule}`;
-			const r = rules.get(k) ?? { origin: e.origin, rule: e.rule, total: 0, suppressed: 0, fixed: 0, dismissalRate: 0 };
+			const r = rules.get(k) ?? {
+				origin: e.origin,
+				rule: e.rule,
+				total: 0,
+				suppressed: 0,
+				waived: 0,
+				fixed: 0,
+				dismissalRate: 0,
+			};
 			r.total++;
-			if (e.status === "suppressed" || e.status === "waived") r.suppressed++;
+			if (e.status === "suppressed") r.suppressed++;
+			else if (e.status === "waived") r.waived++;
 			if (e.status === "fixed") r.fixed++;
 			rules.set(k, r);
 		}
@@ -73,7 +84,7 @@ export function deriveHistory(ledgers: readonly Readonly<Record<string, LedgerEn
 		findings,
 		paths: [...paths.values()].sort((a, b) => b.total - a.total),
 		rules: ruleList.sort((a, b) => b.total - a.total),
-		noisyRules: ruleList.filter((r) => r.total >= 5 && r.dismissalRate >= 0.5),
+		noisyRules: ruleList.filter((r) => r.total >= 5 && r.suppressed * 2 >= r.total),
 	};
 }
 
