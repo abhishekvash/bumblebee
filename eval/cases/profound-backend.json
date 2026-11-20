@@ -1,0 +1,204 @@
+[
+  {
+    "id": "profound-backend-b624cf82",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-backend",
+    "introSha": "b624cf82efad9beaf22803a78b5c369f9dd980c0",
+    "fixSha": "c8c93577403387a91ed61669bb958a0669b5ba96",
+    "fixSubject": "fix newrelic",
+    "buggy": [
+      {
+        "path": "cmd/server/main.go",
+        "lines": [
+          58
+        ]
+      }
+    ],
+    "introFiles": 2,
+    "introLines": 46
+  },
+  {
+    "id": "profound-backend-7b2e7f46",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-backend",
+    "introSha": "7b2e7f46a601d6720db05884e834f1240a83c8b2",
+    "fixSha": "a51604bd6a39678825dff0fb4fa62d819bbe8328",
+    "fixSubject": "fixed country code",
+    "buggy": [
+      {
+        "path": "pkg/validator/validator.go",
+        "lines": [
+          37
+        ]
+      }
+    ],
+    "introFiles": 12,
+    "introLines": 367
+  },
+  {
+    "id": "profound-backend-cbae81b8",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-backend",
+    "introSha": "cbae81b8c2babfda74da70a968063abac4e45145",
+    "fixSha": "cbb345a4aab2c8b74d2c31eafe299346319da735",
+    "fixSubject": "fix",
+    "buggy": [
+      {
+        "path": "website/handlers/elevenlabs_handler.go",
+        "lines": [
+          78,
+          79
+        ]
+      },
+      {
+        "path": "website/handlers/user_profiling_handler.go",
+        "lines": [
+          108
+        ]
+      }
+    ],
+    "introFiles": 2,
+    "introLines": 3
+  },
+  {
+    "id": "profound-backend-2a7f8b59",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-backend",
+    "introSha": "2a7f8b598075f9fcb2173660a32c3f6098626091",
+    "fixSha": "a543fc58dcab36345c8ebee32ed52df849057c1b",
+    "fixSubject": "fixed edges not showing in profile",
+    "buggy": [
+      {
+        "path": "internal/repository/profile_edges_repository.go",
+        "lines": [
+          42,
+          65
+        ]
+      },
+      {
+        "path": "internal/service/profile_aspect_service.go",
+        "lines": [
+          303
+        ]
+      },
+      {
+        "path": "internal/service/profile_edges_service.go",
+        "lines": [
+          47
+        ]
+      }
+    ],
+    "introFiles": 6,
+    "introLines": 302
+  },
+  {
+    "id": "profound-backend-7801ad0d",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-backend",
+    "introSha": "7801ad0d98b331f00abeefab189e60fe9608cd06",
+    "fixSha": "9f5ee0b359be1f88df92a56d8bbce930724cff36",
+    "fixSubject": "fix",
+    "buggy": [
+      {
+        "path": "models/profile_aspect.go",
+        "lines": [
+          276
+        ]
+      }
+    ],
+    "introFiles": 7,
+    "introLines": 220
+  },
+  {
+    "id": "profound-backend-edd1fd1e",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-backend",
+    "introSha": "edd1fd1ea7d2c70209d76873d1dc2ffee4cc334c",
+    "fixSha": "7919053768610ed6d51cc4210ef3f82052658034",
+    "fixSubject": "fix",
+    "buggy": [
+      {
+        "path": "website/handlers/elevenlabs_handler.go",
+        "lines": [
+          288
+        ]
+      }
+    ],
+    "introFiles": 2,
+    "introLines": 134
+  },
+  {
+    "id": "profound-backend-56804b31",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-backend",
+    "introSha": "56804b310ff856c6b0b2c1b89458a5b8ba25a403",
+    "fixSha": "266e6fb060becdc4e2768f54940eaec80b5646c8",
+    "fixSubject": "fixed bug",
+    "buggy": [
+      {
+        "path": "crm/handlers/prompt_library_handler.go",
+        "lines": [
+          116,
+          207,
+          233
+        ]
+      }
+    ],
+    "introFiles": 1,
+    "introLines": 17
+  },
+  {
+    "id": "profound-backend-31fd6cde",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-backend",
+    "introSha": "31fd6cdecf40f7467a76fa73ff697e3a0d9c7176",
+    "fixSha": "907890c885ccfd2b40573741ef94e43cdb05bbfa",
+    "fixSubject": "fixed PATCH CORS",
+    "buggy": [
+      {
+        "path": "crm/handlers/prompt_library_handler.go",
+        "lines": [
+          47,
+          48,
+          49,
+          50,
+          63,
+          64,
+          82,
+          83,
+          84,
+          85
+        ]
+      }
+    ],
+    "introFiles": 15,
+    "introLines": 1748
+  },
+  {
+    "id": "profound-backend-c83bbd8b",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-backend",
+    "introSha": "c83bbd8bf2c95ecfe892b127fc9f51c4b32acecc",
+    "fixSha": "23e8aea3c352bf6ca69332f7dab65de6edb91cb9",
+    "fixSubject": "fix",
+    "buggy": [
+      {
+        "path": "website/handlers/auth_handlers.go",
+        "lines": [
+          490
+        ]
+      }
+    ],
+    "introFiles": 4,
+    "introLines": 106
+  },
+  {
+    "id": "profound-backend-5309deba",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-backend",
+    "introSha": "5309deba89263c95e7a9f40927ddf4b6b02eea8b",
+    "fixSha": "5ac8e169dab0a3ec8fff2fc224599fae7a59e83c",
+    "fixSubject": "fix",
+    "buggy": [
+      {
+        "path": "internal/service/admin_service.go",
+        "lines": [
+          61,
+          62
+        ]
+      }
+    ],
+    "introFiles": 17,
+    "introLines": 1748
+  }
+]

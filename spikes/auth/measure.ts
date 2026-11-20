@@ -4,11 +4,11 @@
  *
  *   node spikes/auth/measure.ts <codex|claude> <repoDir> <commit>
  *
- * Codex creds come from a FileCredentialStore copy of ~/.pi/agent/auth.json (never written back).
+ * Codex creds: ~/.pi/agent/auth.json used in place via FileCredentialStore (locked writes).
  * claude-code uses the local `claude` login through a spawn-counting wrapper.
  */
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -109,11 +109,7 @@ const reportFindings = defineTool({
 
 async function main(): Promise<void> {
 	const models = createModels({
-		credentials: (() => {
-			const tmp = "/tmp/bb-measure-auth.json";
-			copyFileSync(join(homedir(), ".pi/agent/auth.json"), tmp);
-			return new FileCredentialStore(tmp);
-		})(),
+		credentials: new FileCredentialStore(join(homedir(), ".pi/agent/auth.json")),
 	});
 	let modelRef: { provider: string; modelId: string };
 	if (which === "codex") {

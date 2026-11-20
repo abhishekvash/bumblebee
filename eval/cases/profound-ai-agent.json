@@ -1,0 +1,170 @@
+[
+  {
+    "id": "profound-ai-agent-ee7e1cab",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-ai-agent",
+    "introSha": "ee7e1cabe88398674e74157e24ccab43468ab80c",
+    "fixSha": "bdcb63ae1f8d4cb8d1e8f43a44c47c56a4ec8e49",
+    "fixSubject": "Update Landing Page (#141)",
+    "buggy": [
+      {
+        "path": "app/components/landing-page.tsx",
+        "lines": [
+          183,
+          205,
+          206,
+          207,
+          221,
+          222,
+          225,
+          247,
+          248,
+          249,
+          250,
+          253,
+          254
+        ]
+      }
+    ],
+    "introFiles": 1,
+    "introLines": 48
+  },
+  {
+    "id": "profound-ai-agent-dfcc7cdd",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-ai-agent",
+    "introSha": "dfcc7cdd6fa13f997ec9bb9104403551ae834eea",
+    "fixSha": "28d1e6139db725bc038dcfdf7abba1f46a403b2f",
+    "fixSubject": "v1-fix logout",
+    "buggy": [
+      {
+        "path": "app/logout/page.tsx",
+        "lines": [
+          4,
+          8,
+          14,
+          15,
+          17
+        ]
+      }
+    ],
+    "introFiles": 2,
+    "introLines": 37
+  },
+  {
+    "id": "profound-ai-agent-408c873c",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-ai-agent",
+    "introSha": "408c873cf6feabae3fb5e6e2c49303c736363552",
+    "fixSha": "36da6ce9471ddc38a05cac5445ff5cc78bc27f63",
+    "fixSubject": "v1-Schedule Call fix",
+    "buggy": [
+      {
+        "path": "app/agent/continue-onboarding/page.tsx",
+        "lines": [
+          32
+        ]
+      },
+      {
+        "path": "app/agent/ready/page.tsx",
+        "lines": [
+          47
+        ]
+      }
+    ],
+    "introFiles": 10,
+    "introLines": 716
+  },
+  {
+    "id": "profound-ai-agent-d0a1604a",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-ai-agent",
+    "introSha": "d0a1604a074ba25019a91f96b3c2a6e2e74c2fee",
+    "fixSha": "359d6ed598d360920c3e67843d7ac3536c4ba2f6",
+    "fixSubject": "fix: Button not showing on scroll bug",
+    "buggy": [
+      {
+        "path": "app/agent/roles/page.tsx",
+        "lines": [
+          223,
+          224,
+          225,
+          226,
+          241,
+          253
+        ]
+      }
+    ],
+    "introFiles": 18,
+    "introLines": 1456
+  },
+  {
+    "id": "profound-ai-agent-cf716559",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-ai-agent",
+    "introSha": "cf71655986fdead5c96e329237af3ea400167a1d",
+    "fixSha": "d72c5a3896602f4945a20a9c8b697fabae2dfbc7",
+    "fixSubject": "fix: Fix scrolling and blur bug in agent/roles page",
+    "buggy": [
+      {
+        "path": "app/agent/roles/page.tsx",
+        "lines": [
+          158
+        ]
+      }
+    ],
+    "introFiles": 1,
+    "introLines": 2
+  },
+  {
+    "id": "profound-ai-agent-7fefdabd",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-ai-agent",
+    "introSha": "7fefdabd4fcce6566edb31eb236c78de3f2db286",
+    "fixSha": "dc8cdd429f322b17065acc45bebfbdc68acb4708",
+    "fixSubject": "fix: Clamp translateY value in AgentPageClient for improved scroll behavior",
+    "buggy": [
+      {
+        "path": "app/agent/AgentPageClient.tsx",
+        "lines": [
+          173,
+          342,
+          346,
+          350,
+          351
+        ]
+      }
+    ],
+    "introFiles": 2,
+    "introLines": 120
+  },
+  {
+    "id": "profound-ai-agent-87e4d182",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-ai-agent",
+    "introSha": "87e4d1829e3bd5374787f3382fd18e1c2b774281",
+    "fixSha": "cf71655986fdead5c96e329237af3ea400167a1d",
+    "fixSubject": "Fix uncover autoscroll translate distance",
+    "buggy": [
+      {
+        "path": "app/agent/roles/page.tsx",
+        "lines": [
+          158
+        ]
+      }
+    ],
+    "introFiles": 2,
+    "introLines": 13
+  },
+  {
+    "id": "profound-ai-agent-55fc7f9b",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-ai-agent",
+    "introSha": "55fc7f9bfef4b7d7d3d3c89dc4d43a90b1c42e3b",
+    "fixSha": "87e4d1829e3bd5374787f3382fd18e1c2b774281",
+    "fixSubject": "Fix uncover autoscroll translate distance",
+    "buggy": [
+      {
+        "path": "app/agent/roles/page.tsx",
+        "lines": [
+          75,
+          76
+        ]
+      }
+    ],
+    "introFiles": 11,
+    "introLines": 481
+  }
+]

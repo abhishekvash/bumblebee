@@ -1,0 +1,628 @@
+[
+  {
+    "id": "profound-rep-monorepo-6e8a56f7",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "6e8a56f7be86638a4957760f9473d70f813cb7f5",
+    "fixSha": "51c968c01588bb798127bd998a05a119286cfe6c",
+    "fixSubject": "hiring: ask company URL first, dedup against companies collection",
+    "buggy": [
+      {
+        "path": "backend/src/workflows/hiring.py",
+        "lines": [
+          500,
+          503,
+          531
+        ]
+      }
+    ],
+    "introFiles": 6,
+    "introLines": 170
+  },
+  {
+    "id": "profound-rep-monorepo-fa7d523d",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "fa7d523d7a1d998ace704c1f857427dd022a4d9c",
+    "fixSha": "7988a7a5b1d4964015f839d978d2b1f921fc42a3",
+    "fixSubject": "Fix: Import for activity",
+    "buggy": [
+      {
+        "path": "backend/src/services/desk_cards/desk_card_builder/desk_card_builder_repeated_user_refer.py",
+        "lines": [
+          7,
+          218
+        ]
+      }
+    ],
+    "introFiles": 3,
+    "introLines": 253
+  },
+  {
+    "id": "profound-rep-monorepo-6f54964d",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "6f54964da795629c8c1b817caa2234c900ad9041",
+    "fixSha": "98c7a24841a48d086f75261aae45b5a5f12dc6f6",
+    "fixSubject": "Revert company-logo batching to fix missing logos",
+    "buggy": [
+      {
+        "path": "backend/src/services/desk_cards/handler.py",
+        "lines": [
+          31,
+          40,
+          41,
+          42,
+          43,
+          44,
+          53,
+          104,
+          115,
+          175,
+          181,
+          182,
+          183,
+          184,
+          185,
+          186,
+          187,
+          188,
+          189,
+          190,
+          191,
+          192,
+          193,
+          194,
+          196
+        ]
+      },
+      {
+        "path": "backend/src/services/desk_cards/service.py",
+        "lines": [
+          25,
+          45,
+          46,
+          47,
+          50,
+          53,
+          54,
+          55,
+          61,
+          62,
+          63,
+          64,
+          65,
+          66,
+          67,
+          68,
+          69,
+          70,
+          71,
+          72,
+          73,
+          74,
+          75,
+          76,
+          77,
+          78,
+          79,
+          80,
+          81,
+          82,
+          83,
+          84,
+          85,
+          86,
+          87,
+          88,
+          89
+        ]
+      }
+    ],
+    "introFiles": 2,
+    "introLines": 90
+  },
+  {
+    "id": "profound-rep-monorepo-3543779d",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "3543779d1aedc97b89ec4da828efb93e576b10ad",
+    "fixSha": "2ee78843b6f30e956623a50c060dd11ef498a243",
+    "fixSubject": "Fix N+1: fetch system_settings once per desk load",
+    "buggy": [
+      {
+        "path": "backend/src/services/desk_cards/handler.py",
+        "lines": [
+          34
+        ]
+      },
+      {
+        "path": "backend/src/services/desk_cards/service.py",
+        "lines": [
+          25,
+          50
+        ]
+      }
+    ],
+    "introFiles": 7,
+    "introLines": 139
+  },
+  {
+    "id": "profound-rep-monorepo-dc76b822",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "dc76b82287fb122ddebeb6b0349d45ceb73a0f96",
+    "fixSha": "d0c877a4f4c93a646a95f518b2025ed199a87ff1",
+    "fixSubject": "Fix local Redis URL resolution",
+    "buggy": [
+      {
+        "path": "backend/src/db/redis.py",
+        "lines": [
+          8,
+          9,
+          37,
+          40,
+          49
+        ]
+      },
+      {
+        "path": "backend/src/main.py",
+        "lines": [
+          30,
+          32,
+          133,
+          310
+        ]
+      },
+      {
+        "path": "backend/src/workers/base.py",
+        "lines": [
+          13,
+          14,
+          59,
+          66
+        ]
+      },
+      {
+        "path": "backend/src/workers/celery_app.py",
+        "lines": [
+          23,
+          28,
+          29,
+          43,
+          44,
+          45,
+          46
+        ]
+      }
+    ],
+    "introFiles": 7,
+    "introLines": 189
+  },
+  {
+    "id": "profound-rep-monorepo-cf711b8c",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "cf711b8ce8d72895e4132655918cecd14c3d9ed1",
+    "fixSha": "87e43eb460eae5bd46d5a590138b6a4a045df9c2",
+    "fixSubject": "Fix Redis cluster full coverage config",
+    "buggy": [
+      {
+        "path": "backend/src/db/redis.py",
+        "lines": [
+          47
+        ]
+      },
+      {
+        "path": "backend/src/workers/base.py",
+        "lines": [
+          64
+        ]
+      },
+      {
+        "path": "backend/src/workers/celery_app.py",
+        "lines": [
+          28,
+          34,
+          37
+        ]
+      }
+    ],
+    "introFiles": 4,
+    "introLines": 78
+  },
+  {
+    "id": "profound-rep-monorepo-29cfc37a",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "29cfc37a12ef62649b67e3785f370240952a923c",
+    "fixSha": "dc5ea85c40e334fb03f507c1e0b5586e61e77319",
+    "fixSubject": "Fix ElastiCache Redis cluster constructor",
+    "buggy": [
+      {
+        "path": "backend/src/db/elasticache_redis.py",
+        "lines": [
+          34
+        ]
+      }
+    ],
+    "introFiles": 5,
+    "introLines": 235
+  },
+  {
+    "id": "profound-rep-monorepo-72de7f70",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "72de7f70e1e8cdfba46dff0fa7cf7a01e8bda416",
+    "fixSha": "2ed2643c07cfd9bd3fd0dcb0eb693d5cac8b5674",
+    "fixSubject": "[TMB] Call Brief UI Perfection (#721)",
+    "buggy": [
+      {
+        "path": "web-app/src/features/call/components/CallPresentationBody.tsx",
+        "lines": [
+          2,
+          47,
+          48,
+          49,
+          50,
+          51,
+          52,
+          53,
+          54,
+          55,
+          56,
+          57,
+          58,
+          59,
+          60,
+          61,
+          62,
+          63,
+          64,
+          65,
+          66,
+          67,
+          68,
+          69,
+          70,
+          71
+        ]
+      }
+    ],
+    "introFiles": 6,
+    "introLines": 335
+  },
+  {
+    "id": "profound-rep-monorepo-18514b62",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "18514b62941c3bfcc8a3599e3433b2142ce37fa1",
+    "fixSha": "d366653d03aa617568bf56b5b5a7bca605763d6b",
+    "fixSubject": "fix(profile-building): self-heal profile_persist when staging is missing",
+    "buggy": [
+      {
+        "path": "backend/src/workers/profile_persist.py",
+        "lines": [
+          88,
+          90,
+          94,
+          97,
+          98,
+          99,
+          100,
+          102,
+          103,
+          104,
+          105
+        ]
+      }
+    ],
+    "introFiles": 7,
+    "introLines": 1013
+  },
+  {
+    "id": "profound-rep-monorepo-8899b1e0",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "8899b1e08869792f76431961f56d98ad68a70d13",
+    "fixSha": "acb926095bb4284717b35c202bf552db05a82479",
+    "fixSubject": "fix(call): stop call guard bouncing outbound navigations (#711)",
+    "buggy": [
+      {
+        "path": "web-app/src/routes/_authed/_app/call/$callBriefId.tsx",
+        "lines": [
+          91,
+          92,
+          93,
+          94,
+          101,
+          127,
+          131,
+          134
+        ]
+      }
+    ],
+    "introFiles": 12,
+    "introLines": 962
+  },
+  {
+    "id": "profound-rep-monorepo-e2ab6978",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "e2ab69780658bca7acbc1cd521291cc2a53c0e9f",
+    "fixSha": "6160b405bd173e2886d457be42dce11fb68491a0",
+    "fixSubject": "Fix call evaluator transcript datetime sort",
+    "buggy": [
+      {
+        "path": "backend/src/services/call_completion_evaluator.py",
+        "lines": [
+          122
+        ]
+      }
+    ],
+    "introFiles": 7,
+    "introLines": 783
+  },
+  {
+    "id": "profound-rep-monorepo-c02f0dd5",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "c02f0dd5796c2b2519b7fe01827a878c0ea62494",
+    "fixSha": "9b53b0bc1389b0291059a2735eac2f4d4bb67b87",
+    "fixSubject": "fix(call): invalidate status after release instead of seeding cache",
+    "buggy": [
+      {
+        "path": "web-app/src/routes/_authed/_app/call/$callBriefId/active.tsx",
+        "lines": [
+          8,
+          43,
+          44,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51,
+          52,
+          53,
+          56,
+          57,
+          58,
+          59,
+          60
+        ]
+      }
+    ],
+    "introFiles": 8,
+    "introLines": 111
+  },
+  {
+    "id": "profound-rep-monorepo-0fa7d80d",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "0fa7d80da01e6d235133b20182af5b698a7a6a1c",
+    "fixSha": "d3220f8f0076465b4ac5fd8690acff3f873d87ec",
+    "fixSubject": "[TMB] Fix Horizontal Scroll on Schedule Drawer (#708)",
+    "buggy": [
+      {
+        "path": "web-app/src/components/widgets/ScheduleCallDrawer.tsx",
+        "lines": [
+          297
+        ]
+      }
+    ],
+    "introFiles": 3,
+    "introLines": 830
+  },
+  {
+    "id": "profound-rep-monorepo-a4153d28",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "a4153d28e897b43f294e06025b24c9374182184f",
+    "fixSha": "ffc0faca5ce55fda9f99bbe23a44b499e23f9693",
+    "fixSubject": "fix bad return value",
+    "buggy": [
+      {
+        "path": "backend/src/services/auth.py",
+        "lines": [
+          636
+        ]
+      }
+    ],
+    "introFiles": 3,
+    "introLines": 234
+  },
+  {
+    "id": "profound-rep-monorepo-f5022419",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "f5022419b13d256f7a8517959d2ea71a798ba157",
+    "fixSha": "bbbf52076fba31da99ceaeb10fcaa8b034b192fe",
+    "fixSubject": "fix(call): invalidate call status query on call end",
+    "buggy": [
+      {
+        "path": "web-app/src/routes/_authed/_app/call/$callBriefId/active.tsx",
+        "lines": [
+          33
+        ]
+      }
+    ],
+    "introFiles": 11,
+    "introLines": 641
+  },
+  {
+    "id": "profound-rep-monorepo-665c0670",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "665c0670f911f5905b2fcb0f5e85bc86cc46d56e",
+    "fixSha": "96c0697942dd2e92c96d5271457d8807f0a3fb5d",
+    "fixSubject": "fix(desk): artifact label is the company name, not the area label",
+    "buggy": [
+      {
+        "path": "backend/src/services/desk_states.py",
+        "lines": [
+          67,
+          70,
+          183,
+          195,
+          336,
+          337
+        ]
+      }
+    ],
+    "introFiles": 20,
+    "introLines": 1634
+  },
+  {
+    "id": "profound-rep-monorepo-a3df6711",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "a3df67117383ac53bf5992bd5d6d7713db537c76",
+    "fixSha": "eadfa31877b1e6aeed84bc58c485c83ea99f713f",
+    "fixSubject": "fix(sourcing): 4 silent-failure bugs found in pipeline audit (#698)",
+    "buggy": [
+      {
+        "path": "backend/src/workers/candidate_matching_stages.py",
+        "lines": [
+          394,
+          497,
+          515
+        ]
+      }
+    ],
+    "introFiles": 3,
+    "introLines": 822
+  },
+  {
+    "id": "profound-rep-monorepo-08c4bd0c",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "08c4bd0ce4807b31e7a0a3a125e20bc6be0e21a7",
+    "fixSha": "51a3f8a774c0fe108b2b169e5d014b844a7cdae1",
+    "fixSubject": "fix(sourcing): widen recall for niche roles (the '63 sourced' case) (#693)",
+    "buggy": [
+      {
+        "path": "backend/src/services/sourcing/sourcer_apify.py",
+        "lines": [
+          228,
+          335,
+          336,
+          337,
+          338
+        ]
+      }
+    ],
+    "introFiles": 3,
+    "introLines": 175
+  },
+  {
+    "id": "profound-rep-monorepo-f412358c",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "f412358c242966a54aadc15e383a10869ee707a9",
+    "fixSha": "eb04f1c7b38568c4a0df7602b17fd5b7f60351aa",
+    "fixSubject": "fix(brand): presence report crashed on naive post dates (0 reach for everyone) (#660)",
+    "buggy": [
+      {
+        "path": "backend/src/services/brand/brand_scoring.py",
+        "lines": [
+          57,
+          66,
+          67,
+          68,
+          69,
+          70,
+          82,
+          83,
+          84,
+          86,
+          87,
+          88,
+          89
+        ]
+      }
+    ],
+    "introFiles": 10,
+    "introLines": 784
+  },
+  {
+    "id": "profound-rep-monorepo-47b11471",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "47b11471aef8e6cb60a3f188d082c0b8a9c20b52",
+    "fixSha": "8372611d188d66a3d12dc24be50c1ed9bb4d598b",
+    "fixSubject": "fix(logging): log_struct never crashes on reserved LogRecord keys (#645)",
+    "buggy": [
+      {
+        "path": "backend/src/core/logging.py",
+        "lines": [
+          46,
+          47
+        ]
+      }
+    ],
+    "introFiles": 14,
+    "introLines": 459
+  },
+  {
+    "id": "profound-rep-monorepo-5f26253e",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "5f26253e3a53983d90856da36af328fd479b2a9a",
+    "fixSha": "e14f44b224a8bc34e4dc6f1c59b2f80117257e55",
+    "fixSubject": "fix: validate key links against persisted platform (#644)",
+    "buggy": [
+      {
+        "path": "web-app/src/components/profile/key-link-icons.ts",
+        "lines": [
+          35,
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          55,
+          56,
+          57,
+          58,
+          59,
+          60,
+          61,
+          62,
+          63,
+          64,
+          65,
+          66,
+          67,
+          68,
+          69,
+          70,
+          71,
+          72,
+          73,
+          74,
+          75,
+          82,
+          83,
+          84
+        ]
+      }
+    ],
+    "introFiles": 8,
+    "introLines": 310
+  },
+  {
+    "id": "profound-rep-monorepo-1b58e14c",
+    "repo": "/Users/abhishekvash/Projects/Work/profound-rep-monorepo",
+    "introSha": "1b58e14c370e5f3bee3ff25d7fc53156b3d86b08",
+    "fixSha": "7d98352db3771cb4aee74f1d02eca43507fec037",
+    "fixSubject": "fix(chat): stop fabricating a Rep reply on refresh at role_fit_mismatch",
+    "buggy": [
+      {
+        "path": "backend/src/api/chat.py",
+        "lines": [
+          383,
+          384,
+          385,
+          395,
+          396,
+          399,
+          400,
+          401,
+          402
+        ]
+      }
+    ],
+    "introFiles": 12,
+    "introLines": 497
+  }
+]

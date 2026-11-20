@@ -60,7 +60,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 			mirrors: `${d}/mirrors`,
 			worktrees: `${d}/worktrees`,
 			auth: `${d}/auth`,
-			credentials: `${d}/auth/pi-auth.json`,
+			// BB_CREDENTIALS points dev tools at an existing pi auth file (used in place, never copied)
+			credentials: env.BB_CREDENTIALS ?? `${d}/auth/pi-auth.json`,
 			index: `${d}/index`,
 			atlas: `${d}/atlas`,
 			adminSocket: `${d}/run/admin.sock`,

@@ -3,11 +3,11 @@
  *
  * Runs the full durable pipeline in-process (MemoryStorage) against a real PR, reading GitHub with a token
  * (GH_TOKEN or `gh auth token`) and CAPTURING every write instead of posting it. Prints findings, the rendered
- * review comments, the sticky summary, and the Check Run. Credentials: BB_DATA_DIR/auth/pi-auth.json
- * (or ~/.pi/agent/auth.json as a read-only copy for local runs).
+ * review comments, the sticky summary, and the Check Run. Credentials: BB_CREDENTIALS, else
+ * ~/.pi/agent/auth.json used IN PLACE (never copied; OAuth refreshes are written back with a file lock).
  */
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -24,6 +24,11 @@ import { createBumblebeeModels } from "./models/index.ts";
 import { setServices } from "./runtime.ts";
 import { openHarness, ROOT, scannerSettings } from "./server.ts";
 
+/** Dev tools use the operator's existing pi login in place. */
+export function devCredentials(): string {
+	return process.env.BB_CREDENTIALS ?? join(homedir(), ".pi/agent/auth.json");
+}
+
 export type DryRunCapture = { event: string; data: unknown }[];
 
 export async function dryRun(
@@ -33,10 +38,7 @@ export async function dryRun(
 	const { owner, repo, number } = parsePrKey(prArg);
 	const dataDir = process.env.BB_DATA_DIR ?? mkdtempSync(join(tmpdir(), "bb-dry-"));
 	process.env.BB_DATA_DIR = dataDir;
-	const config = loadConfig({ ...process.env, BB_DATA_DIR: dataDir });
-	mkdirSync(config.paths.auth, { recursive: true, mode: 0o700 });
-	if (!existsSync(config.paths.credentials) && existsSync(join(homedir(), ".pi/agent/auth.json")))
-		copyFileSync(join(homedir(), ".pi/agent/auth.json"), config.paths.credentials);
+	const config = loadConfig({ ...process.env, BB_DATA_DIR: dataDir, BB_CREDENTIALS: devCredentials() });
 	const token = process.env.GH_TOKEN ?? execFileSync("gh", ["auth", "token"], { encoding: "utf8" }).trim();
 	const gh = tokenPort(token);
 	const models = await createBumblebeeModels(config);
