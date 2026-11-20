@@ -1,5 +1,4 @@
 import type { Context } from "@earendil-works/chord/context";
-import type { JsonValue } from "@earendil-works/chord/json";
 import type { Tx } from "@earendil-works/pi-durable";
 
 /**
@@ -17,9 +16,4 @@ export async function commitValue<T>(runtime: any, change: (tx: Tx) => Promise<T
 	}, context);
 	if (!set) throw new Error("commit did not run");
 	return value as T;
-}
-
-/** Deep-copy to plain JSON (drops undefined, functions, Sets) before storing in a document. */
-export function toJson<T>(value: T): JsonValue {
-	return JSON.parse(JSON.stringify(value)) as JsonValue;
 }
