@@ -17,6 +17,7 @@ import { createRegistry, defineExtension, defineTask, Harness, MemoryStorage, ty
 import { reviewerInput, reviewerInstructions } from "../src/agents/prompts.ts";
 import { runSubagent } from "../src/agents/subagent.ts";
 import { ReviewerTools } from "../src/agents/tools.ts";
+import { leadTurn } from "../src/agents/lead.ts";
 import { loadConfig } from "../src/config/env.ts";
 import { Workspace } from "../src/git/workspace.ts";
 import { log } from "../src/log.ts";
@@ -36,6 +37,7 @@ const caseFiles = args.filter((a, i) => a.endsWith(".json") && args[i - 1] !== "
 const cases: Case[] = (caseFiles.length ? caseFiles : ["eval/cases/profound-rep-monorepo.json", "eval/cases/profound-backend.json", "eval/cases/profound-ai-agent.json"]).flatMap((f) => JSON.parse(readFileSync(f, "utf8")) as Case[]);
 const limit = Number(opt("--limit", String(cases.length)));
 const tier = (opt("--tier", "deep") as "deep" | "fast") ?? "deep";
+const useLead = args.includes("--lead");
 const out = opt("--out", `eval/results/run-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "")}.json`)!;
 if (opt("--providers")) process.env.BB_DISABLE_PROVIDERS = ["openai-codex", "claude-code", "openai", "anthropic"].filter((p) => !opt("--providers")!.split(",").includes(p)).join(",");
 
@@ -55,6 +57,7 @@ type CaseResult = {
 	usd: number;
 	seconds: number;
 	models: string[];
+	leadFindings?: number;
 	error?: string;
 	sample?: { path: string; startLine: number; title: string; onBuggy: boolean }[];
 };
@@ -84,6 +87,7 @@ async function reviewCase(c: Case): Promise<CaseResult> {
 		let usd = 0;
 		const usedModels = new Set<string>();
 		let firstErr: string | undefined;
+		let leadFindings = 0;
 		const T = defineTask<null, { phase: "go" }, null>({
 			name: `eval.${c.id}`,
 			version: 1,
@@ -104,6 +108,21 @@ async function reviewCase(c: Case): Promise<CaseResult> {
 							findings.push(...r.findings);
 						}),
 					);
+					if (useLead) {
+						const pick = await (await import("../src/runtime.ts")).services().admission.pick(tier);
+						if (!("unavailable" in pick)) {
+							const stat = execFileSync("git", ["-C", mirror, "diff", "--stat", "--no-color", `${c.introSha}^..${c.introSha}`], { encoding: "utf8" });
+							const allFiles = new Set(batches.flatMap((b) => b.files));
+							const lr = await leadTurn(rt, { meta: undefined, model: pick.model, worktree: co.worktree, allowedPaths: allFiles, headAncestor: true, headSha: c.introSha, baseSha: `${c.introSha}^`, epoch: 1, ledger: {}, batchFindings: findings as never, diffSummary: stat, title: subject.split("\n")[0]!, body: subject }, cx);
+							if ("error" in lr) firstErr ??= lr.error;
+							else {
+								findings.push(...lr.findings);
+								tokens += lr.tokens;
+								usd += lr.usd;
+								leadFindings += lr.findings.length;
+							}
+						}
+					}
 					await rt.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), cx);
 				},
 			},
@@ -128,6 +147,7 @@ async function reviewCase(c: Case): Promise<CaseResult> {
 			usd,
 			seconds: Math.round((Date.now() - t0) / 1000),
 			models: [...usedModels],
+			leadFindings,
 			...(firstErr && findings.length === 0 && batches.length > 0 ? { error: firstErr } : {}),
 			...(batches.length === 0 ? { error: "OCR selected no reviewable files" } : {}),
 			sample: findings.slice(0, 8).map((f) => ({ path: f.path, startLine: f.startLine, title: f.title, onBuggy: overlaps(c, f) })),

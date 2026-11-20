@@ -168,16 +168,14 @@ threadComments.set(202, [
 ]);
 
 async function reply(delivery: string, root: number, author: string, body: string): Promise<void> {
-	threadComments
-		.get(root)!
-		.push({
-			id: Number(delivery.replace(/\D/g, "")) || 500,
-			body,
-			user: author,
-			inReplyTo: root,
-			path: "src/cart.ts",
-			line: null,
-		});
+	threadComments.get(root)!.push({
+		id: Number(delivery.replace(/\D/g, "")) || 500,
+		body,
+		user: author,
+		inReplyTo: root,
+		path: "src/cart.ts",
+		line: null,
+	});
 	await route(
 		h,
 		delivery,

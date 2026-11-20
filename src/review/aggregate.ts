@@ -111,6 +111,7 @@ export function aggregate(input: AggregateInput): Aggregated {
 	const summaryOnly: Placed[] = [];
 	const groupIndex = new Map<string, CommentGroup>();
 	for (const p of fresh) {
+		if (p.finding.origin.kind === "design") continue; // design findings live in the Design section only
 		if (!p.anchor) {
 			summaryOnly.push(p);
 			continue;

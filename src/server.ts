@@ -12,6 +12,7 @@ import { Hono } from "hono";
 import { serveLogin } from "./admin/login.ts";
 import { serveAdmin } from "./admin/socket.ts";
 import { ReviewerTools } from "./agents/tools.ts";
+import { DesignTools } from "./checks/design/task.ts";
 import { type Config, requireGitHub } from "./config/env.ts";
 import { CatalogDoc, INBOX_TTL_MS, PrStateDoc, parsePrKey, prKey } from "./durable/docs.ts";
 import { applyAborts, type RouteSettings, repair, route } from "./durable/router.ts";
@@ -56,6 +57,7 @@ export async function openHarness(
 	// tool extensions are selected per conversation by name and resolved against this registry
 	registry.install(ReviewerTools);
 	registry.install(ReplyTools);
+	registry.install(DesignTools);
 	return Harness.open(
 		storage,
 		{
