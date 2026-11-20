@@ -82,6 +82,13 @@ COPY tsconfig.json ./
 COPY vendor ./vendor
 RUN npx tsc -p vendor/pi-claude-code/tsconfig.json && cp vendor/pi-claude-code/src/inert-mcp.mjs vendor/pi-claude-code/dist/
 
+# ─── prod deps: runtime ships only production dependencies (no TypeScript/Biome/types/pino-pretty) ───
+FROM node:${NODE_VERSION}-bookworm-slim AS prod-deps
+RUN corepack enable
+WORKDIR /app
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile --prod
+
 # ─── runtime ─────────────────────────────────────────────────────────────
 FROM node:${NODE_VERSION}-bookworm-slim
 # git for mirrors/worktrees, ripgrep for literal search, tini for signal handling
@@ -94,10 +101,13 @@ RUN npm install -g "@alibaba-group/open-code-review@${OCR_VERSION}" "@anthropic-
 # python3 runs the vendored jev.py (design-check extract; BB_JEV_IMPL=py fallback)
 RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
 COPY --from=scanners /out/ /usr/local/bin/
-# Separate uids: `bumblebee` runs the server; `bbtool` runs scanners and agent tool I/O and cannot read /data/auth.
+# `bumblebee` runs the server. `bbtool` is reserved for running scanners and agent tool I/O away from /data/auth;
+# nothing switches to it yet, so today those run as `bumblebee` (PLAN.md §tools; not yet enforced).
 RUN useradd -m -u 10001 bumblebee && useradd -m -u 10002 bbtool
+# A fresh named volume copies this ownership, so the non-root server can create its directories.
+RUN mkdir -p /data && chown bumblebee:bumblebee /data
 WORKDIR /app
-COPY --from=deps /app/node_modules ./node_modules
+COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=deps /app/vendor ./vendor
 COPY package.json tsconfig.json ./
 COPY src ./src
