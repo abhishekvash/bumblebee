@@ -116,10 +116,12 @@ export class OctokitPort implements GitHubPort {
 	/** Raw client for rare calls outside the port (learnings PR). */
 	readonly octokit: Octo;
 	readonly #token: () => Promise<string>;
-	constructor(octo: Octo, token: () => Promise<string>) {
+	readonly #appId: number | undefined;
+	constructor(octo: Octo, token: () => Promise<string>, appId?: number) {
 		this.#octo = octo;
 		this.octokit = octo;
 		this.#token = token;
+		this.#appId = appId;
 	}
 
 	token(): Promise<string> {
@@ -139,13 +141,8 @@ export class OctokitPort implements GitHubPort {
 	async permission(owner: string, repo: string, user: string) {
 		try {
 			const { data } = await this.#octo.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username: user });
-			return ((data as { role_name?: string }).role_name ?? data.permission) as
-				| "admin"
-				| "maintain"
-				| "write"
-				| "triage"
-				| "read"
-				| "none";
+			// `permission` is always the base level; `role_name` can be a custom role name (e.g. "security-writer")
+			return data.permission as "admin" | "maintain" | "write" | "triage" | "read" | "none";
 		} catch (e) {
 			if ((e as { status?: number }).status === 404) return "none";
 			throw e;
@@ -246,10 +243,11 @@ export class OctokitPort implements GitHubPort {
 	}
 
 	async reviewThreads(owner: string, repo: string, number: number): Promise<Thread[]> {
+		type Comment = { fullDatabaseId: string | null; body: string; author: { login: string } | null };
 		type Node = {
 			id: string;
 			isResolved: boolean;
-			comments: { nodes: { databaseId: number; body: string; author: { login: string } | null }[] };
+			comments: { totalCount: number; nodes: Comment[] };
 		};
 		const res = await this.#octo.graphql.paginate<{
 			repository: { pullRequest: { reviewThreads: { nodes: Node[] } } };
@@ -257,17 +255,30 @@ export class OctokitPort implements GitHubPort {
 			`query($owner:String!,$repo:String!,$pr:Int!,$cursor:String){
 			  repository(owner:$owner,name:$repo){ pullRequest(number:$pr){
 			    reviewThreads(first:50, after:$cursor){
-			      nodes{ id isResolved comments(first:20){ nodes{ databaseId body author{ login } } } }
+			      nodes{ id isResolved comments(first:100){ totalCount nodes{ fullDatabaseId body author{ login } } } }
 			      pageInfo{ hasNextPage endCursor } } } } }`,
 			{ owner, repo, pr: number },
 		);
-		return res.repository.pullRequest.reviewThreads.nodes.map((t) => ({
-			id: t.id,
-			isResolved: t.isResolved,
-			firstCommentId: t.comments.nodes[0]?.databaseId ?? 0,
-			firstBody: t.comments.nodes[0]?.body ?? "",
-			replies: t.comments.nodes.slice(1).map((c) => ({ author: c.author?.login ?? "", body: c.body })),
-		}));
+		const threads: Thread[] = [];
+		for (const t of res.repository.pullRequest.reviewThreads.nodes) {
+			const first = t.comments.nodes[0];
+			if (!first?.fullDatabaseId) continue; // unmatchable: never guess an id
+			let replies = t.comments.nodes.slice(1).map((c) => ({ author: c.author?.login ?? "", body: c.body }));
+			if (t.comments.totalCount > t.comments.nodes.length) {
+				// long thread: the REST list has every reply (in_reply_to = the root)
+				const all = await this.listReviewComments(owner, repo, number);
+				const root = Number(first.fullDatabaseId);
+				replies = all.filter((c) => c.inReplyTo === root).map((c) => ({ author: c.user, body: c.body }));
+			}
+			threads.push({
+				id: t.id,
+				isResolved: t.isResolved,
+				firstCommentId: Number(first.fullDatabaseId),
+				firstBody: first.body,
+				replies,
+			});
+		}
+		return threads;
 	}
 
 	async resolveThread(threadId: string): Promise<boolean> {
@@ -322,14 +333,17 @@ export class OctokitPort implements GitHubPort {
 	}
 
 	async findCheckRun(owner: string, repo: string, headSha: string, externalId: string, name: string) {
-		const { data } = await this.#octo.rest.checks.listForRef({
+		// all pages, every run (not just the latest), and only our App's runs
+		const runs = await this.#octo.paginate(this.#octo.rest.checks.listForRef, {
 			owner,
 			repo,
 			ref: headSha,
 			check_name: name,
+			filter: "all",
 			per_page: 100,
 		});
-		const run = data.check_runs.find((c) => c.external_id === externalId);
+		const appId = this.#appId;
+		const run = runs.find((c) => c.external_id === externalId && (appId === undefined || c.app?.id === appId));
 		return run ? { id: Number(run.id), status: run.status } : undefined;
 	}
 }
