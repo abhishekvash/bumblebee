@@ -1,22 +1,31 @@
 /**
  * The review funnel (default pipeline):
- *   stage 1, in parallel: scanners (scan phase), native OCR review on Astra, focused checks, design review (Astra);
- *   stage 2: one Opus pass (agents/denoise.ts) that verifies, dedupes, re-rates and rewrites stage-1 findings.
- * Security-scanner and blocking findings bypass stage 2. The older pipeline (Opus main + Sol batches) is still
- * available per repo with `pipeline: legacy`.
+ *   stage 1, in parallel: scanners (scan phase), native OCR review (Sol), focused checks, design review, and the
+ *            Opus hunter (independent, blind to OCR);
+ *   stage 2: the Opus verifier checks OCR, check and linter claims against the code (facts, quotes, reach × impact).
+ * Placement: confirmed at or above minSeverity → inline; confirmed below it or unverified → the summary's review list;
+ * refuted with checked quotes → filtered, listed with the quote. Security and blocking findings bypass stage 2.
+ * `pipeline: legacy` keeps the older Opus main + Sol batches review.
  */
 import type { Context } from "@earendil-works/chord/context";
-import { type DenoiseOutcome, denoise } from "../agents/denoise.ts";
+import { type HuntOutcome, hunt } from "../agents/hunt.ts";
+import { type VerifyOutcome, verifyClaims } from "../agents/verify.ts";
+import { prDiff } from "../git/workspace.ts";
 import { ROLES } from "../models/index.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import type { ChecksOutcome } from "./checks.ts";
-import { type Finding, originKey, SEVERITY_RANK, type Severity } from "./finding.ts";
+import { type Finding, fingerprint, originKey, SEVERITY_RANK, type Severity } from "./finding.ts";
 import { type OcrReviewOutcome, ocrReview } from "./ocr-review.ts";
-import { type AiOutcome, type Prepared, scratchFor } from "./pipeline.ts";
-import type { DenoiseRow } from "./render.ts";
+import type { AiOutcome, Prepared } from "./pipeline.ts";
+import { scratchFor } from "./pipeline.ts";
+import type { FunnelRow, FunnelSummary } from "./render.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: runtime generics
 type RT = any;
+
+export type FunnelWork = { verify: VerifyOutcome | null; hunt: HuntOutcome | null };
+
+const diffFor = (p: Prepared) => (paths: readonly string[]) => prDiff(p.mirror, p.deltaFrom, p.headSha, paths);
 
 /** Native OCR review of the delta. Memoized per task, so a rerun after a crash doesn't pay for it twice. */
 export async function ocrStage(runtime: RT, p: Prepared, context: Context): Promise<OcrReviewOutcome> {
@@ -35,40 +44,56 @@ export async function ocrStage(runtime: RT, p: Prepared, context: Context): Prom
 		scratch: scratchFor(p.worktree, "ocr"),
 		...(p.base.config.background ? { background: p.base.config.background } : {}),
 	});
-	if (r.status !== "failed") await runtime.memo(key, r, context);
+	if (r.status !== "failed" && !r.quota) await runtime.memo(key, r, context);
 	return r;
 }
 
-export async function denoiseStage(
-	runtime: RT,
-	p: Prepared,
-	pr: { title: string; body: string },
-	scans: readonly ScanResult[],
-	ocr: OcrReviewOutcome | null,
-	checks: ChecksOutcome | null,
-	design: { findings: Finding[] } | null,
-	context: Context,
-): Promise<DenoiseOutcome> {
-	const fresh = (f: Finding) => f.meta?.preexisting !== true;
-	const security = scans.filter((s) => s.security).flatMap((s) => s.findings.filter(fresh));
-	const advisory = scans.filter((s) => !s.security).flatMap((s) => s.findings.filter(fresh));
-	const checkFindings = checks?.findings ?? [];
-	return denoise(
+export function huntStage(runtime: RT, p: Prepared, pr: { title: string; body: string }, context: Context) {
+	return hunt(
 		runtime,
 		{
-			key: `denoise-${p.deltaFrom.slice(0, 8)}-${p.headSha.slice(0, 8)}`,
-			candidates: [
-				...(ocr?.findings ?? []),
-				...advisory,
-				...checkFindings.filter((f) => !f.blocking),
-				...(design?.findings ?? []),
-			],
-			protected: [...security, ...checkFindings.filter((f) => f.blocking)],
+			key: `hunt-${p.deltaFrom.slice(0, 8)}-${p.headSha.slice(0, 8)}`,
+			changedPaths: p.deltaPaths,
 			diff: p.diff,
+			diffFor: diffFor(p),
 			title: pr.title,
 			body: pr.body,
 			worktree: p.worktree,
-			changedPaths: p.changedPaths,
+			...(p.base.reviewMd ? { reviewMd: p.base.reviewMd } : {}),
+		},
+		context,
+	);
+}
+
+/** What the verifier checks: OCR claims, non-blocking check findings, advisory linter findings at medium or above. */
+export function claimsFor(
+	scans: readonly ScanResult[],
+	ocr: OcrReviewOutcome | null,
+	checks: ChecksOutcome | null,
+): Finding[] {
+	const advisory = scans
+		.filter((s) => !s.security)
+		.flatMap((s) => s.findings)
+		.filter((f) => f.meta?.preexisting !== true && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.medium);
+	return [...(ocr?.findings ?? []), ...(checks?.findings ?? []).filter((f) => !f.blocking), ...advisory];
+}
+
+export function verifyStage(
+	runtime: RT,
+	p: Prepared,
+	pr: { title: string; body: string },
+	claims: readonly Finding[],
+	context: Context,
+) {
+	return verifyClaims(
+		runtime,
+		{
+			key: `verify-${p.deltaFrom.slice(0, 8)}-${p.headSha.slice(0, 8)}`,
+			candidates: claims,
+			diffFor: diffFor(p),
+			title: pr.title,
+			body: pr.body,
+			worktree: p.worktree,
 			...(p.base.reviewMd ? { reviewMd: p.base.reviewMd } : {}),
 			...(p.base.learningsMd ? { learningsMd: p.base.learningsMd } : {}),
 		},
@@ -76,9 +101,59 @@ export async function denoiseStage(
 	);
 }
 
+const overlaps = (a: Finding, b: Finding) =>
+	a.path === b.path && a.startLine <= b.endLine + 3 && b.startLine <= a.endLine + 3;
+
+const HUNT_CAP = 8;
+
+/**
+ * Apply verifier checks to stage-1 findings (rewrites keep the original fingerprint via meta.fpTitle) and add the
+ * hunter's findings that OCR didn't already report (an overlap marks the OCR finding as found by both).
+ */
+export function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null | undefined): Finding[] {
+	if (!fw) return [...findings];
+	const out = findings.map((f): Finding => {
+		const c = fw.verify?.checks[fingerprint(f)];
+		if (!c) return f;
+		const meta = {
+			...f.meta,
+			fpTitle: typeof f.meta?.fpTitle === "string" ? f.meta.fpTitle : f.title,
+			verify: c.status,
+			...(c.reach ? { reach: c.reach } : {}),
+			...(c.impact ? { impact: c.impact } : {}),
+			...(c.refutation ? { refutation: c.refutation } : {}),
+			...(c.duplicateOf ? { duplicateOf: c.duplicateOf } : {}),
+			...(c.evidence[0] ? { quote: `${c.evidence[0].path}:${c.evidence[0].startLine} ${c.evidence[0].quote}` } : {}),
+		};
+		if (c.status !== "confirmed") return { ...f, ...(c.severity ? { severity: c.severity } : {}), meta };
+		const { suggestion: _old, ...rest } = f;
+		const suggestion = c.suggestion !== undefined ? c.suggestion : f.suggestion;
+		return {
+			...rest,
+			severity: c.severity ?? f.severity,
+			title: c.title ?? f.title,
+			body: c.body ?? f.body,
+			...(suggestion ? { suggestion } : {}),
+			meta,
+		};
+	});
+	const added: Finding[] = [];
+	for (const h of fw.hunt?.findings ?? []) {
+		const twin = out.findIndex((o) => o.origin.kind === "ai" && o.origin.reviewer === "ocr" && overlaps(o, h));
+		if (twin >= 0) {
+			const o = out[twin]!;
+			out[twin] = { ...o, meta: { ...o.meta, alsoFoundBy: "opus" } };
+			continue;
+		}
+		added.push(h);
+	}
+	added.sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);
+	return [...out, ...added.slice(0, HUNT_CAP)];
+}
+
 /** The AI section of the work product for a funnel run. */
-export function funnelOutcome(ocr: OcrReviewOutcome | null, den: DenoiseOutcome | null): AiOutcome {
-	if (!ocr)
+export function funnelOutcome(ocr: OcrReviewOutcome | null, fw: FunnelWork): AiOutcome {
+	if (!ocr && !fw.hunt)
 		return {
 			status: "disabled",
 			findings: [],
@@ -89,39 +164,61 @@ export function funnelOutcome(ocr: OcrReviewOutcome | null, den: DenoiseOutcome 
 			fallbackUsed: false,
 			ranOrigins: [],
 		};
-	const detail = [ocr.detail, den?.status === "failed" ? `Opus pass failed, findings unfiltered: ${den.detail}` : ""]
+	const v = fw.verify;
+	const h = fw.hunt;
+	const detail = [
+		ocr?.detail,
+		v && v.status !== "done" && v.status !== "skipped" ? `Opus verifier ${v.status}: ${v.detail ?? ""}` : "",
+		h && h.status !== "done" && h.status !== "skipped" ? `Opus hunter ${h.status}: ${h.detail ?? ""}` : "",
+	]
 		.filter(Boolean)
 		.join("; ");
+	const ok = (s?: string) => s === "done" || s === "partial";
 	return {
-		status: ocr.status === "failed" ? "failed" : "done",
+		status: ocr?.status === "failed" && !ok(h?.status) ? "failed" : "done",
 		...(detail ? { detail } : {}),
-		findings: ocr.findings,
-		reviewers: 1 + (den?.status === "done" ? 1 : 0),
-		tokens: ocr.tokens + (den?.tokens ?? 0),
-		usd: den?.usd ?? 0,
-		models: [`ocr/${ROLES.ocr.chain[0]!.modelId}`, ...(den?.model ? [den.model] : [])],
+		findings: ocr?.findings ?? [],
+		reviewers: (ok(ocr?.status) ? 1 : 0) + (ok(h?.status) ? 1 : 0) + (ok(v?.status) ? 1 : 0),
+		tokens: (ocr?.tokens ?? 0) + (v?.tokens ?? 0) + (h?.tokens ?? 0),
+		usd: (v?.usd ?? 0) + (h?.usd ?? 0),
+		models: [`ocr/${ROLES.ocr.chain[0]!.modelId}`, ...new Set([v?.model, h?.model].filter((x): x is string => !!x))],
 		fallbackUsed: false,
-		ranOrigins: [...(ocr.status !== "failed" ? ["ai:ocr"] : []), ...(den?.status === "done" ? ["ai:denoise"] : [])],
+		ranOrigins: [...(ok(ocr?.status) ? ["ai:ocr"] : []), ...(ok(h?.status) ? ["ai:hunt"] : [])],
 	};
 }
 
-/** Summary rows: what the Opus pass filtered out (with its reason), and what it kept below the inline threshold. */
-export function denoiseSummary(findings: readonly Finding[], d: DenoiseOutcome, minSeverity: Severity) {
-	const row = (f: Finding): DenoiseRow => ({
+/** Summary data: counts, the review list (unverified, or confirmed below minSeverity), and refuted claims with quotes. */
+export function funnelSummary(findings: readonly Finding[], fw: FunnelWork, minSeverity: Severity): FunnelSummary {
+	const row = (f: Finding, note: string): FunnelRow => ({
 		title: f.title,
 		path: f.path,
 		line: f.startLine,
 		source: originKey(f.origin),
-		reason: typeof f.meta?.denoiseReason === "string" ? f.meta.denoiseReason : "",
+		note,
 	});
+	const v = (f: Finding) => f.meta?.verify;
+	const review = findings
+		.filter(
+			(f) =>
+				!f.blocking &&
+				(v(f) === "unverified" || (v(f) === "confirmed" && SEVERITY_RANK[f.severity] < SEVERITY_RANK[minSeverity])),
+		)
+		.map((f) => row(f, v(f) === "unverified" ? "unverified" : `confirmed, ${f.severity}`));
+	const refuted = findings
+		.filter((f) => v(f) === "refuted")
+		.map((f) => row(f, `${String(f.meta?.refutation ?? "refuted")}: ${String(f.meta?.quote ?? "").slice(0, 160)}`));
+	const checks = Object.values(fw.verify?.checks ?? {});
 	return {
-		status: d.status,
-		...(d.detail ? { detail: d.detail } : {}),
-		candidates: d.candidates,
-		kept: d.kept,
-		dropped: findings.filter((f) => f.meta?.denoise === "dropped").map(row),
-		low: findings
-			.filter((f) => f.meta?.denoise === "kept" && SEVERITY_RANK[f.severity] < SEVERITY_RANK[minSeverity])
-			.map(row),
+		...(fw.verify
+			? { verifyStatus: fw.verify.status, ...(fw.verify.detail ? { verifyDetail: fw.verify.detail } : {}) }
+			: {}),
+		claims: fw.verify?.candidates ?? 0,
+		confirmed: checks.filter((c) => c.status === "confirmed").length,
+		unverified: checks.filter((c) => c.status === "unverified").length,
+		refutedCount: checks.filter((c) => c.status === "refuted").length,
+		hunted: fw.hunt?.findings.length ?? 0,
+		huntOverlap: findings.filter((f) => f.meta?.alsoFoundBy === "opus").length,
+		review,
+		refuted,
 	};
 }

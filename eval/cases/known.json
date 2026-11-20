@@ -1,321 +1,323 @@
 [
-  {
-    "id": "catlog-pr2-29586b8",
-    "repo": "/Users/abhishekvash/Projects/Personal/cat.log",
-    "from": "f3b95f403d8a88074790d3e8bd7076442cfee0ed",
-    "to": "29586b86ad8459843fae9d504365819b006d57c7",
-    "known": [
-      {
-        "path": "src/lib/meownopoly/engine.ts",
-        "line": 681,
-        "label": "🟡 **Medium** `meownopoly/engine.ts:681` When a trade or bankruptcy completes a group containing a mortgaged street, this message says boxes can go up even thou",
-        "source": "macroscopeapp",
-        "confirmed": false
-      }
-    ]
-  },
-  {
-    "id": "catlog-pr3-a7119e6",
-    "repo": "/Users/abhishekvash/Projects/Personal/cat.log",
-    "from": "144c19dd3f4bef75763905bc2e6085db8cae41a5",
-    "to": "a7119e68a604b31020a71e2ff2ed19afd84c6406",
-    "known": [
-      {
-        "path": "package.json",
-        "line": 21,
-        "label": "** Major** · **Functional Correctness** · **Quick win** **Stop Fallow when coverage fails.** If `pnpm coverage` fails, `;` still runs Fallow. The `fallow` scrip",
-        "source": "coderabbitai",
-        "confirmed": false
-      },
-      {
-        "path": "src/lib/meownopoly/engine.ts",
-        "line": 185,
-        "label": "** Minor** · **Functional Correctness** · **Quick win** **Resigning while in debt sends assets to the bank, so the creditor loses them.** `removePlayer` always ",
-        "source": "coderabbitai",
-        "confirmed": false
-      }
-    ]
-  },
-  {
-    "id": "catlog-pr4-e6c1426",
-    "repo": "/Users/abhishekvash/Projects/Personal/cat.log",
-    "from": "6b3b95051ed63ae08f05c562f349cd9becddb5f5",
-    "to": "e6c14264a238301eccc33c729684d04df7878bb2",
-    "known": [
-      {
-        "path": "src/lib/mewdo/local.ts",
-        "line": 134,
-        "label": "🟢 **Low** `mewdo/local.ts:134` A saved game with `state.log: [null]` passes validation and is returned by `loadLocal`; `Activity` then dereferences `line.id` a",
-        "source": "macroscopeapp",
-        "confirmed": true
-      }
-    ]
-  },
-  {
-    "id": "catlog-pr4-721dd69",
-    "repo": "/Users/abhishekvash/Projects/Personal/cat.log",
-    "from": "6b3b95051ed63ae08f05c562f349cd9becddb5f5",
-    "to": "721dd694dca137fdcde105f13b51715e6843dea4",
-    "known": [
-      {
-        "path": "wrangler.jsonc",
-        "line": 12,
-        "label": "🟡 **Medium** `wrangler.jsonc:12` Every Branch Preview returns HTTP 400 when clients connect to either game room, so online play cannot start in Previews. Becau",
-        "source": "macroscopeapp",
-        "confirmed": true
-      },
-      {
-        "path": "wrangler.jsonc",
-        "line": 12,
-        "label": "** Major** · **Stability & Availability** · **Quick win** Supported by static analysis Script executed: ```bash printf '%s\\n' '--- Wrangler configuration ---' n",
-        "source": "coderabbitai",
-        "confirmed": true
-      }
-    ]
-  },
-  {
-    "id": "catlog-pr4-1255c9c",
-    "repo": "/Users/abhishekvash/Projects/Personal/cat.log",
-    "from": "6b3b95051ed63ae08f05c562f349cd9becddb5f5",
-    "to": "1255c9c84bcdd48b7eb64f0b67add3dd1ad5ad30",
-    "known": [
-      {
-        "path": "src/components/mewdo/use-motion.ts",
-        "line": 143,
-        "label": "🟡 **Medium** `mewdo/use-motion.ts:143` After a capture lands, `busy` becomes false while the 620 ms boop animation is still running, so `MewdoTable` enables th",
-        "source": "macroscopeapp",
-        "confirmed": false
-      }
-    ]
-  },
-  {
-    "id": "bmt-pr38-5cab613",
-    "repo": "/Users/abhishekvash/Projects/Personal/bare-minimum-theory",
-    "from": "3dd70f05926286ccc9681d4483bffe9ad668d652",
-    "to": "5cab613f6e722efd848633768145f464cd40d5b4",
-    "known": [
-      {
-        "path": "src/lib/components/SaveProgressionModal.svelte",
-        "line": 222,
-        "label": "** Minor** · **Functional Correctness** · **Quick win** Supported by static analysis Script executed: ```bash set -o pipefail printf '%s\\n' '--- changed file --",
-        "source": "coderabbitai",
-        "confirmed": false
-      },
-      {
-        "path": "src/lib/components/settings/MIDISettingsSection.svelte",
-        "line": 58,
-        "label": "** Major** · **Functional Correctness** · **Quick win** Supported by static analysis Script executed: ```bash sed -n '45,100p' src/lib/utils/midi-connection.ts ",
-        "source": "coderabbitai",
-        "confirmed": false
-      },
-      {
-        "path": "src/lib/utils/audition-controller.ts",
-        "line": 467,
-        "label": "** Minor** · **Stability & Availability** · **Quick win** Supported by static analysis Script executed: ```bash rg -n 'disposeAudio\\(|cancelAudition\\(|function ",
-        "source": "coderabbitai",
-        "confirmed": false
-      },
-      {
-        "path": "src/lib/utils/keyboard-shortcuts.ts",
-        "line": 269,
-        "label": "** Minor** · **Functional Correctness** · **Quick win** Supported by static analysis Script executed: ```bash rg -n 'function selectSlot|selectSlot\\s*=|unavaila",
-        "source": "coderabbitai",
-        "confirmed": false
-      },
-      {
-        "path": "src/lib/utils/midi-output.ts",
-        "line": 205,
-        "label": "** Minor** · **Functional Correctness** · **Quick win** Supported by static analysis Script executed: ```bash sed -n '190,215p' src/lib/utils/midi-output.ts sed",
-        "source": "coderabbitai",
-        "confirmed": false
-      },
-      {
-        "path": "src/routes/+page.svelte",
-        "line": 291,
-        "label": "** Minor** · **Data Integrity & Integration** · **Quick win** Supported by static analysis Script executed: ```bash sed -n '1,180p' src/lib/utils/progression-pe",
-        "source": "coderabbitai",
-        "confirmed": false
-      },
-      {
-        "path": "src/lib/components/SaveProgressionModal.svelte",
-        "line": 114,
-        "label": "** Minor** · **Functional Correctness** · **Poor tradeoff** Supported by static analysis Script executed: ```bash sed -n '1,280p' src/lib/components/SaveProgres",
-        "source": "coderabbitai",
-        "confirmed": false
-      },
-      {
-        "path": "src/lib/stores/progression.svelte.ts",
-        "line": 485,
-        "label": "** Minor** · **Functional Correctness** · **Quick win** Supported by static analysis Script executed: ```bash sed -n '940,1000p' src/tests/stores/progression.sv",
-        "source": "coderabbitai",
-        "confirmed": false
-      },
-      {
-        "path": "src/lib/stores/progression.svelte.ts",
-        "line": 838,
-        "label": "** Major** · **Functional Correctness** · **Heavy lift** Supported by static analysis Script executed: ```bash rg -n 'getLoopTiming|exportToMIDI|loadProgression",
-        "source": "coderabbitai",
-        "confirmed": false
-      }
-    ]
-  },
-  {
-    "id": "bmt-pr39-1ef012e",
-    "repo": "/Users/abhishekvash/Projects/Personal/bare-minimum-theory",
-    "from": "6fe147281d1c2975f58ebfc13a1c4ab16f775fb2",
-    "to": "1ef012e6143c2359c3930374133d8f80296be16e",
-    "known": [
-      {
-        "path": "src/lib/utils/audio-playback.ts",
-        "line": 146,
-        "label": "🟠 **High** `utils/audio-playback.ts:146` On a cold start, chord repeats scheduled at 60 BPM are four seconds apart while `Tone.Time('1m')` resolves to two seco",
-        "source": "macroscopeapp",
-        "confirmed": false
-      }
-    ]
-  },
-  {
-    "id": "bmt-ocr-upgrade",
-    "repo": "/Users/abhishekvash/Projects/Personal/bare-minimum-theory",
-    "from": "6fe147281d1c2975f58ebfc13a1c4ab16f775fb2",
-    "to": "b7f2d718d0baadc46838ee067fc545892f3dc113",
-    "known": [
-      {
-        "path": "src/lib/stores/settings-autosave.svelte.ts",
-        "line": 29,
-        "label": "Autosave is now the only persistence path, but `initializeApplication()` does not call this until after awaiting IndexedDB initialization and the progression re",
-        "source": "ocr-native",
-        "confirmed": true
-      },
-      {
-        "path": "src/lib/stores/transport.svelte.ts",
-        "line": 145,
-        "label": "Removing the transport mirror also removes enforcement that playback stays stopped while a clock-receiving DAW is stopped. The page's Space shortcut still calls",
-        "source": "ocr-native",
-        "confirmed": true
-      },
-      {
-        "path": "src/lib/utils/audio-playback.ts",
-        "line": 139,
-        "label": "The cold-start path can lose the user gesture before `Tone.start()`. The UI remains interactive while the best-effort preload runs, and preloading only begins a",
-        "source": "ocr-native",
-        "confirmed": true
-      },
-      {
-        "path": "src/hooks.client.ts",
-        "line": 14,
-        "label": "This optional polyfill now runs on the hydration-critical path. If either dynamic import fails (for example, a stale chunk after deployment or a transient netwo",
-        "source": "ocr-native",
-        "confirmed": true
-      },
-      {
-        "path": "src/lib/app-init.ts",
-        "line": 64,
-        "label": "Initialization has no cancellation/ownership check after its IndexedDB awaits. If the page unmounts while those operations are pending, its cleanup calls `stopS",
-        "source": "ocr-native",
-        "confirmed": true
-      },
-      {
-        "path": "src/routes/+page.svelte",
-        "line": 282,
-        "label": "Audio preloading is blocked by all of `initializeApplication()`, including IndexedDB and any pending MIDI permission request. The controls are already interacti",
-        "source": "ocr-native",
-        "confirmed": true
-      }
-    ]
-  },
-  {
-    "id": "bmt-ocr-fixocr",
-    "repo": "/Users/abhishekvash/Projects/Personal/bare-minimum-theory",
-    "from": "3dd70f05926286ccc9681d4483bffe9ad668d652",
-    "to": "5cab613f6e722efd848633768145f464cd40d5b4",
-    "known": [
-      {
-        "path": "src/lib/components/LibraryRail.svelte",
-        "line": 274,
-        "label": "The selected classes still conflict with the unconditional `text-muted-foreground`, `hover:text-foreground`, and `hover:bg-accent/60` on this button. Tailwind u",
-        "source": "ocr-native",
-        "confirmed": false
-      },
-      {
-        "path": "src/lib/components/SaveProgressionModal.svelte",
-        "line": 114,
-        "label": "A pending save can erase a newer draft. Only the Save button is disabled, so the user can edit the fields or cancel and reopen the dialog while `onSave` is pend",
-        "source": "ocr-native",
-        "confirmed": false
-      },
-      {
-        "path": "src/lib/components/settings/MIDISettingsSection.svelte",
-        "line": 55,
-        "label": "Serialize or invalidate pending enable requests. The button remains enabled and displays “Enable” while this await is pending, so repeated clicks can start mult",
-        "source": "ocr-native",
-        "confirmed": false
-      }
-    ]
-  },
-  {
-    "id": "moada-9dd8c39-security",
-    "repo": "/Users/abhishekvash/Projects/Personal/moada-admin",
-    "from": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-    "to": "9dd8c39928702b87184e2d0f949680e04dd004e7",
-    "paths": [
-      "packages/policy/store.ts",
-      "packages/google/catalogue.ts",
-      "packages/google/runner.ts",
-      "packages/relay/upstream/src/relay_ws.rs",
-      "packages/relay/upstream/src/metrics.rs",
-      "apps/admin/src/ui/dashboard.tsx"
-    ],
-    "known": [
-      {
-        "path": "packages/policy/store.ts",
-        "line": 50,
-        "label": "R1 clock rollback revives expiry during dispatch (now() expires all open actions; unconditional dispatch update)",
-        "source": "security-review",
-        "confirmed": true
-      },
-      {
-        "path": "packages/policy/store.ts",
-        "line": 200,
-        "label": "R1 dispatch transition not conditional on state after now()",
-        "source": "security-review",
-        "confirmed": true
-      },
-      {
-        "path": "packages/google/catalogue.ts",
-        "line": 31,
-        "label": "R2 leading whitespace bypasses @-file indirection check",
-        "source": "security-review",
-        "confirmed": true
-      },
-      {
-        "path": "packages/google/runner.ts",
-        "line": 23,
-        "label": "R3 provider retries can repeat a mutation after an uncertain outcome",
-        "source": "security-review",
-        "confirmed": true
-      },
-      {
-        "path": "packages/relay/upstream/src/relay_ws.rs",
-        "line": 409,
-        "label": "R4 raw untrusted parser error logged",
-        "source": "security-review",
-        "confirmed": true
-      },
-      {
-        "path": "packages/relay/upstream/src/metrics.rs",
-        "line": 146,
-        "label": "R4 untrusted op string as unbounded metrics key",
-        "source": "security-review",
-        "confirmed": true
-      },
-      {
-        "path": "apps/admin/src/ui/dashboard.tsx",
-        "line": 27,
-        "label": "R5 approvals screen exposes no attachment metadata/review",
-        "source": "security-review",
-        "confirmed": true
-      }
-    ]
-  }
+ {
+  "id": "catlog-pr2-29586b8",
+  "repo": "/Users/abhishekvash/Projects/Personal/cat.log",
+  "from": "f3b95f403d8a88074790d3e8bd7076442cfee0ed",
+  "to": "29586b86ad8459843fae9d504365819b006d57c7",
+  "known": [
+   {
+    "path": "src/lib/meownopoly/engine.ts",
+    "line": 681,
+    "label": "\ud83d\udfe1 **Medium** `meownopoly/engine.ts:681` When a trade or bankruptcy completes a group containing a mortgaged street, this message says boxes can go up even thou",
+    "source": "macroscopeapp",
+    "confirmed": false
+   }
+  ]
+ },
+ {
+  "id": "catlog-pr3-a7119e6",
+  "repo": "/Users/abhishekvash/Projects/Personal/cat.log",
+  "from": "144c19dd3f4bef75763905bc2e6085db8cae41a5",
+  "to": "a7119e68a604b31020a71e2ff2ed19afd84c6406",
+  "known": [
+   {
+    "path": "package.json",
+    "line": 21,
+    "label": "** Major** \u00b7 **Functional Correctness** \u00b7 **Quick win** **Stop Fallow when coverage fails.** If `pnpm coverage` fails, `;` still runs Fallow. The `fallow` scrip",
+    "source": "coderabbitai",
+    "confirmed": false
+   },
+   {
+    "path": "src/lib/meownopoly/engine.ts",
+    "line": 185,
+    "label": "** Minor** \u00b7 **Functional Correctness** \u00b7 **Quick win** **Resigning while in debt sends assets to the bank, so the creditor loses them.** `removePlayer` always ",
+    "source": "coderabbitai",
+    "confirmed": false
+   }
+  ]
+ },
+ {
+  "id": "catlog-pr4-e6c1426",
+  "repo": "/Users/abhishekvash/Projects/Personal/cat.log",
+  "from": "6b3b95051ed63ae08f05c562f349cd9becddb5f5",
+  "to": "e6c14264a238301eccc33c729684d04df7878bb2",
+  "known": [
+   {
+    "path": "src/lib/mewdo/local.ts",
+    "line": 134,
+    "label": "\ud83d\udfe2 **Low** `mewdo/local.ts:134` A saved game with `state.log: [null]` passes validation and is returned by `loadLocal`; `Activity` then dereferences `line.id` a",
+    "source": "macroscopeapp",
+    "confirmed": true
+   }
+  ]
+ },
+ {
+  "id": "catlog-pr4-721dd69",
+  "repo": "/Users/abhishekvash/Projects/Personal/cat.log",
+  "from": "6b3b95051ed63ae08f05c562f349cd9becddb5f5",
+  "to": "721dd694dca137fdcde105f13b51715e6843dea4",
+  "known": [
+   {
+    "path": "wrangler.jsonc",
+    "line": 12,
+    "label": "\ud83d\udfe1 **Medium** `wrangler.jsonc:12` Every Branch Preview returns HTTP 400 when clients connect to either game room, so online play cannot start in Previews. Becau",
+    "source": "macroscopeapp",
+    "confirmed": true
+   },
+   {
+    "path": "wrangler.jsonc",
+    "line": 12,
+    "label": "** Major** \u00b7 **Stability & Availability** \u00b7 **Quick win** Supported by static analysis Script executed: ```bash printf '%s\\n' '--- Wrangler configuration ---' n",
+    "source": "coderabbitai",
+    "confirmed": true
+   }
+  ]
+ },
+ {
+  "id": "catlog-pr4-1255c9c",
+  "repo": "/Users/abhishekvash/Projects/Personal/cat.log",
+  "from": "6b3b95051ed63ae08f05c562f349cd9becddb5f5",
+  "to": "1255c9c84bcdd48b7eb64f0b67add3dd1ad5ad30",
+  "known": [
+   {
+    "path": "src/components/mewdo/use-motion.ts",
+    "line": 143,
+    "label": "\ud83d\udfe1 **Medium** `mewdo/use-motion.ts:143` After a capture lands, `busy` becomes false while the 620 ms boop animation is still running, so `MewdoTable` enables th",
+    "source": "macroscopeapp",
+    "confirmed": false
+   }
+  ]
+ },
+ {
+  "id": "bmt-pr38-5cab613",
+  "repo": "/Users/abhishekvash/Projects/Personal/bare-minimum-theory",
+  "from": "3dd70f05926286ccc9681d4483bffe9ad668d652",
+  "to": "5cab613f6e722efd848633768145f464cd40d5b4",
+  "known": [
+   {
+    "path": "src/lib/components/SaveProgressionModal.svelte",
+    "line": 222,
+    "label": "** Minor** \u00b7 **Functional Correctness** \u00b7 **Quick win** Supported by static analysis Script executed: ```bash set -o pipefail printf '%s\\n' '--- changed file --",
+    "source": "coderabbitai",
+    "confirmed": false
+   },
+   {
+    "path": "src/lib/components/settings/MIDISettingsSection.svelte",
+    "line": 58,
+    "label": "** Major** \u00b7 **Functional Correctness** \u00b7 **Quick win** Supported by static analysis Script executed: ```bash sed -n '45,100p' src/lib/utils/midi-connection.ts ",
+    "source": "coderabbitai",
+    "confirmed": false
+   },
+   {
+    "path": "src/lib/utils/audition-controller.ts",
+    "line": 467,
+    "label": "** Minor** \u00b7 **Stability & Availability** \u00b7 **Quick win** Supported by static analysis Script executed: ```bash rg -n 'disposeAudio\\(|cancelAudition\\(|function ",
+    "source": "coderabbitai",
+    "confirmed": false
+   },
+   {
+    "path": "src/lib/utils/keyboard-shortcuts.ts",
+    "line": 269,
+    "label": "** Minor** \u00b7 **Functional Correctness** \u00b7 **Quick win** Supported by static analysis Script executed: ```bash rg -n 'function selectSlot|selectSlot\\s*=|unavaila",
+    "source": "coderabbitai",
+    "confirmed": false
+   },
+   {
+    "path": "src/lib/utils/midi-output.ts",
+    "line": 205,
+    "label": "** Minor** \u00b7 **Functional Correctness** \u00b7 **Quick win** Supported by static analysis Script executed: ```bash sed -n '190,215p' src/lib/utils/midi-output.ts sed",
+    "source": "coderabbitai",
+    "confirmed": false
+   },
+   {
+    "path": "src/routes/+page.svelte",
+    "line": 291,
+    "label": "** Minor** \u00b7 **Data Integrity & Integration** \u00b7 **Quick win** Supported by static analysis Script executed: ```bash sed -n '1,180p' src/lib/utils/progression-pe",
+    "source": "coderabbitai",
+    "confirmed": false
+   },
+   {
+    "path": "src/lib/components/SaveProgressionModal.svelte",
+    "line": 114,
+    "label": "** Minor** \u00b7 **Functional Correctness** \u00b7 **Poor tradeoff** Supported by static analysis Script executed: ```bash sed -n '1,280p' src/lib/components/SaveProgres",
+    "source": "coderabbitai",
+    "confirmed": false
+   },
+   {
+    "path": "src/lib/stores/progression.svelte.ts",
+    "line": 485,
+    "label": "** Minor** \u00b7 **Functional Correctness** \u00b7 **Quick win** Supported by static analysis Script executed: ```bash sed -n '940,1000p' src/tests/stores/progression.sv",
+    "source": "coderabbitai",
+    "confirmed": false
+   },
+   {
+    "path": "src/lib/stores/progression.svelte.ts",
+    "line": 838,
+    "label": "** Major** \u00b7 **Functional Correctness** \u00b7 **Heavy lift** Supported by static analysis Script executed: ```bash rg -n 'getLoopTiming|exportToMIDI|loadProgression",
+    "source": "coderabbitai",
+    "confirmed": false
+   }
+  ],
+  "title": "Fix bugs found by OpenCodeReview full-repo scan",
+  "body": "## Summary\n\nFixes the real bugs found by a full-repo [OpenCodeReview](https://github.com/alibaba/open-code-review) scan of `main`. OCR raised 111 findings; each was independently verified against the code. 45 were real (38 confirmed, 7 partially correct); the rest were unreachable in this app, wrong, or style. This PR fixes 44 of them, plus a few related gaps found while fixing. One commit per area.\n\n| Commit | Area | Fixed |\n|---|---|---|\n| `fix(midi)` | MIDI playback and export | 6/6 |\n| `fix(midi-settings)` | MIDI settings and setup UX | 7/8 |\n| `fix(progression)` | Progression state, saving, Tone rebuilds | 11/11 |\n| `fix(input)` | Pointer, touch, keyboard | 7/7 |\n| `fix(a11y)` | Contrast, labels, focus, hover-only controls | 10/10 + follow-ups |\n| `chore` | Dependency override, docs, canonical URL | 3/3 |\n\nSkipped: #40 (iOS MIDI instructions). There is no iOS branch in the code, and iOS is already excluded by `isMIDISupported`.\n\n### Highlights\n- **MIDI export:** rests no longer vanish from `.mid` files. midi-writer-js emits nothing for an empty pitch array, so later chords shifted earlier and trailing rests were dropped.\n- **MIDI clock:** `initMIDIClock` no longer replaces the output module's `onstatechange`, which had broken hot-plug detection. Both modules now use `addEventListener`.\n- **MIDI timing:**\n  - DAW tempo changes now reach the MIDI loop.\n  - Switching output mid-loop no longer leaves notes stuck on the old device.\n  - Drift correction no longer overlaps loop cycles.\n  - A stale tick history after a DAW pause no longer pins tempo at 40 BPM.\n- **Clock sync** is decoupled from MIDI output: enabling it requests MIDI access, and it's restored on reload even when output is off.\n- **Saved progressions:**\n  - Editing a loaded progression no longer mutates the in-memory library entry.\n  - IndexedDB writes resolve only when the transaction commits.\n  - The save form isn't cleared before the save succeeds, and a typed but un-added tag is kept.\n- **Slots:** 4 slots is now the minimum in the store as well as in the UI. This removes the no-op `+` buttons and the stuck queued marker.\n- **Accessibility:**\n  - Dark-theme primary and accent contrast goes from about 2:1 to about 8:1 (dark text on the bright teal).\n  - Inspector selects are labelled, and focus is restored after destructive actions.\n  - Hover-only controls are now reachable by keyboard and touch.\n  - Nested interactive elements are removed.\n  - Transitions actually use 250ms, and `prefers-reduced-motion` is respected.\n- **Input:**\n  - Quality-sweep presses no longer get stuck when released outside the grid.\n  - `touch-action: none` on draggables no longer blocks page scrolling.\n  - Held Space, Enter and Escape no longer repeat.\n  - Modifier+arrow keys are no longer hijacked.\n- **Dependencies:** the `brace-expansion` override now admits the patched 5.x (\u22655.0.12) that `minimatch@10` needs. `bun.lock` was regenerated, with one stale entry removed by hand; a clean `bun install --frozen-lockfile` passes.\n\n### User-visible changes\n- Dark text on solid teal buttons and highlights. Default buttons use the warm foreground colour.\n- Slots can't be removed below 4. Saved progressions shorter than 4 still load and play at their saved length.\n- DAW tempo changes take effect at the start of the next MIDI loop cycle.\n- Switching MIDI output mid-loop sends All Notes Off to the old port and continues on the new one.\n- Ctrl/Cmd/Alt+arrow on builder buttons now goes to the browser.\n- If clock sync was saved as on, MIDI access is requested at startup even with output off.\n\n## Test plan\n- [x] Every logic fix has a regression test that fails without the fix\n- [x] `bun run test`: 62 files, 929 tests passing\n- [x] `bun run check`: 0 errors, 0 warnings\n- [x] `bun run lint`\n- [x] `bun run build`\n- [ ] **Touch device:**\n  - Vertical scroll starting on chord, quality or palette buttons\n  - Hold-to-drag still works\n  - Slot, palette and block controls are visible\n- [ ] **DAW:**\n  - Exported file keeps trailing rests\n  - Tempo follows the clock, including across pause and resume\n  - Switching output stops old notes (some synths ignore CC123)\n- [ ] **Browser:**\n  - Palette card still drags, especially in Firefox\n  - Save-dialog tag suggestions work with the keyboard and Escape\n  - Adding a slot during playback is heard immediately\n  - Clock sync with output off prompts for MIDI access\n\n## Review follow-ups\n- `fix: address OCR review of this branch`: LibraryRail contrast classes, clock-sync toggle race, and save-dialog lock.\n- `fix: address CodeRabbit review`:\n  - Short saves are no longer padded on load.\n  - Tag suggestions ignore non-primary clicks and accept screen-reader clicks.\n  - Strum notes are dropped after an output switch, and stalled attacks are skipped.\n  - Focus is kept after removing an empty slot, and the 1-slot queued marker is fixed.\n  - Eight tests were strengthened, so each now fails when its fix is broken.\n\n## Known leftovers (not in this PR)\n- `text-destructive` on the dark popover is about 4.1:1, just under AA for small text. Fixing it means changing the token.\n- `security:osv` still reports the same 4 pre-existing findings, which need major upgrades (SvelteKit 3, minimatch 11).\n\n\ud83e\udd16 Generated with [Claude Code](https://claude.com/claude-code)\n\n\n<!-- Macroscope's pull request summary starts here -->\n<!-- Macroscope will only edit the content between these invisible markers, and the markers themselves will not be visible in the GitHub rendered markdown. -->\n<!-- If you delete either of the start / end markers from your PR's description, Macroscope will append its summary at the bottom of the description. -->\n> [!NOTE]\n> ### Fix bugs found by full-repo scan across MIDI, progression, and UI modules\n> A broad bug-fix sweep found by an automated full-repo review. Key fixes:\n>\n> - MIDI loop timing: [midi-output.ts](https://github.com/abhishekvash/bare-minimum-theory/pull/38/files#diff-9d1f9b315ab4d3b5863c1b07105c0cc13bdcd3e14fa4ccaf22d7fe8b5d6ccafd) now tracks loop BPM, schedules late cycles relative to their expected start, and skips chords whose release time has passed; tempo updates reach the MIDI loop via the new `setMIDILoopTempo` from [audio-playback.ts](https://github.com/abhishekvash/bare-minimum-theory/pull/38/files#diff-90fd5ce9e4331004afac89c0408ff02e98f34b67033aef1a6598c9057da8f50f)\n> - MIDI state handling: `onstatechange` assignments replaced with `addEventListener` in [midi-clock.ts](https://github.com/abhishekvash/bare-minimum-theory/pull/38/files#diff-98acfd8ada4f54d92cb262f1d3fde2320acd608bff020e26f1e72ccb2d3af94c) and [midi-output.ts](https://github.com/abhishekvash/bare-minimum-theory/pull/38/files#diff-9d1f9b315ab4d3b5863c1b07105c0cc13bdcd3e14fa4ccaf22d7fe8b5d6ccafd), so both modules can share one `MIDIAccess` without clobbering each other's handlers\n> - Slot removal now enforces a `MIN_PROGRESSION_SLOTS` floor via the new `canRemoveSlot` in [progression.svelte.ts](https://github.com/abhishekvash/bare-minimum-theory/pull/38/files#diff-0a983f781d5ea72c337c911ab5f3616f53bc19611f88fab189d94dcc3e1d9d1b); [ChordProgression.svelte](https://github.com/abhishekvash/bare-minimum-theory/pull/38/files#diff-1003f58c85323e843855a63eb44a53bc854b74fa9f080874fb0eb98c172b0358) no longer pads the display or materializes padded slots on drop\n> - [SaveProgressionModal.svelte](https://github.com/abhishekvash/bare-minimum-theory/pull/38/files#diff-cdc6282cfc1a0d2da9ce1375bc7ab2a1175a938e45b958c3fb608dd425d85ea6) makes saving async with duplicate-submit prevention, failure retention, and accessible tag suggestion navigation\n> - Other fixes: MIDI export writes rests as elapsed time instead of empty-pitch notes, IndexedDB saves reject on transaction abort, delayed strum notes skip after an output switch, and `localStorage` write failures log a warning instead of throwing\n> - Behavioral Change: check `removeSlot` and the removed padded-slot drop behavior in `ChordProgression` \u2014 progressions shorter than `MIN_PROGRESSION_SLOTS` can no longer shrink below the minimum or accept drops at padded positions; dark-theme button foreground tokens changed to the `foreground` color\n>\n> <!-- Macroscope's review summary starts here -->\n>\n> <sup><a href=\"https://app.macroscope.com\">Macroscope</a> summarized ab5c603.</sup>\n> <!-- Macroscope's review summary ends here -->\n>\n<!-- Macroscope's pull request summary ends here -->\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai -->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n  * Saved progressions now preserve their original length, with at least four slots retained when removing slots.\n  * MIDI exports now preserve leading, interior, and trailing rests.\n  * Palette chords can be placed by clicking the card, with keyboard-accessible controls.\n  * Tag suggestions in the save dialog support keyboard navigation and selection.\n\n* **Bug Fixes**\n  * Clock sync now requests MIDI access and restores available devices when enabled.\n  * MIDI playback handles tempo changes, loop timing, and output switches more reliably.\n  * Saving progressions preserves form entries after a failed save, allowing another attempt.\n  * Reduced-motion preferences now limit animations, transitions, and smooth scrolling.\n\n* **Accessibility**\n  * Improved keyboard focus, screen-reader labels, and control visibility across chord and progression tools.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->"
+ },
+ {
+  "id": "bmt-pr39-1ef012e",
+  "repo": "/Users/abhishekvash/Projects/Personal/bare-minimum-theory",
+  "from": "6fe147281d1c2975f58ebfc13a1c4ab16f775fb2",
+  "to": "1ef012e6143c2359c3930374133d8f80296be16e",
+  "known": [
+   {
+    "path": "src/lib/utils/audio-playback.ts",
+    "line": 146,
+    "label": "\ud83d\udfe0 **High** `utils/audio-playback.ts:146` On a cold start, chord repeats scheduled at 60 BPM are four seconds apart while `Tone.Time('1m')` resolves to two seco",
+    "source": "macroscopeapp",
+    "confirmed": false
+   }
+  ]
+ },
+ {
+  "id": "bmt-ocr-upgrade",
+  "repo": "/Users/abhishekvash/Projects/Personal/bare-minimum-theory",
+  "from": "6fe147281d1c2975f58ebfc13a1c4ab16f775fb2",
+  "to": "b7f2d718d0baadc46838ee067fc545892f3dc113",
+  "known": [
+   {
+    "path": "src/lib/stores/settings-autosave.svelte.ts",
+    "line": 29,
+    "label": "Autosave is now the only persistence path, but `initializeApplication()` does not call this until after awaiting IndexedDB initialization and the progression re",
+    "source": "ocr-native",
+    "confirmed": true
+   },
+   {
+    "path": "src/lib/stores/transport.svelte.ts",
+    "line": 145,
+    "label": "Removing the transport mirror also removes enforcement that playback stays stopped while a clock-receiving DAW is stopped. The page's Space shortcut still calls",
+    "source": "ocr-native",
+    "confirmed": true
+   },
+   {
+    "path": "src/lib/utils/audio-playback.ts",
+    "line": 139,
+    "label": "The cold-start path can lose the user gesture before `Tone.start()`. The UI remains interactive while the best-effort preload runs, and preloading only begins a",
+    "source": "ocr-native",
+    "confirmed": true
+   },
+   {
+    "path": "src/hooks.client.ts",
+    "line": 14,
+    "label": "This optional polyfill now runs on the hydration-critical path. If either dynamic import fails (for example, a stale chunk after deployment or a transient netwo",
+    "source": "ocr-native",
+    "confirmed": true
+   },
+   {
+    "path": "src/lib/app-init.ts",
+    "line": 64,
+    "label": "Initialization has no cancellation/ownership check after its IndexedDB awaits. If the page unmounts while those operations are pending, its cleanup calls `stopS",
+    "source": "ocr-native",
+    "confirmed": true
+   },
+   {
+    "path": "src/routes/+page.svelte",
+    "line": 282,
+    "label": "Audio preloading is blocked by all of `initializeApplication()`, including IndexedDB and any pending MIDI permission request. The controls are already interacti",
+    "source": "ocr-native",
+    "confirmed": true
+   }
+  ]
+ },
+ {
+  "id": "bmt-ocr-fixocr",
+  "repo": "/Users/abhishekvash/Projects/Personal/bare-minimum-theory",
+  "from": "3dd70f05926286ccc9681d4483bffe9ad668d652",
+  "to": "5cab613f6e722efd848633768145f464cd40d5b4",
+  "known": [
+   {
+    "path": "src/lib/components/LibraryRail.svelte",
+    "line": 274,
+    "label": "The selected classes still conflict with the unconditional `text-muted-foreground`, `hover:text-foreground`, and `hover:bg-accent/60` on this button. Tailwind u",
+    "source": "ocr-native",
+    "confirmed": false
+   },
+   {
+    "path": "src/lib/components/SaveProgressionModal.svelte",
+    "line": 114,
+    "label": "A pending save can erase a newer draft. Only the Save button is disabled, so the user can edit the fields or cancel and reopen the dialog while `onSave` is pend",
+    "source": "ocr-native",
+    "confirmed": false
+   },
+   {
+    "path": "src/lib/components/settings/MIDISettingsSection.svelte",
+    "line": 55,
+    "label": "Serialize or invalidate pending enable requests. The button remains enabled and displays \u201cEnable\u201d while this await is pending, so repeated clicks can start mult",
+    "source": "ocr-native",
+    "confirmed": false
+   }
+  ]
+ },
+ {
+  "id": "moada-9dd8c39-security",
+  "repo": "/Users/abhishekvash/Projects/Personal/moada-admin",
+  "from": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+  "to": "9dd8c39928702b87184e2d0f949680e04dd004e7",
+  "paths": [
+   "packages/policy/store.ts",
+   "packages/google/catalogue.ts",
+   "packages/google/runner.ts",
+   "packages/relay/upstream/src/relay_ws.rs",
+   "packages/relay/upstream/src/metrics.rs",
+   "apps/admin/src/ui/dashboard.tsx"
+  ],
+  "known": [
+   {
+    "path": "packages/policy/store.ts",
+    "line": 50,
+    "label": "R1 clock rollback revives expiry during dispatch (now() expires all open actions; unconditional dispatch update)",
+    "source": "security-review",
+    "confirmed": true
+   },
+   {
+    "path": "packages/policy/store.ts",
+    "line": 200,
+    "label": "R1 dispatch transition not conditional on state after now()",
+    "source": "security-review",
+    "confirmed": true
+   },
+   {
+    "path": "packages/google/catalogue.ts",
+    "line": 31,
+    "label": "R2 leading whitespace bypasses @-file indirection check",
+    "source": "security-review",
+    "confirmed": true
+   },
+   {
+    "path": "packages/google/runner.ts",
+    "line": 23,
+    "label": "R3 provider retries can repeat a mutation after an uncertain outcome",
+    "source": "security-review",
+    "confirmed": true
+   },
+   {
+    "path": "packages/relay/upstream/src/relay_ws.rs",
+    "line": 409,
+    "label": "R4 raw untrusted parser error logged",
+    "source": "security-review",
+    "confirmed": true
+   },
+   {
+    "path": "packages/relay/upstream/src/metrics.rs",
+    "line": 146,
+    "label": "R4 untrusted op string as unbounded metrics key",
+    "source": "security-review",
+    "confirmed": true
+   },
+   {
+    "path": "apps/admin/src/ui/dashboard.tsx",
+    "line": 27,
+    "label": "R5 approvals screen exposes no attachment metadata/review",
+    "source": "security-review",
+    "confirmed": true
+   }
+  ]
+ }
 ]

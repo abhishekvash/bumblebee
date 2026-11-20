@@ -17,7 +17,7 @@ export type OcrReviewOutcome = {
 	seconds: number;
 };
 
-type OcrComment = {
+export type OcrComment = {
 	path: string;
 	start_line: number;
 	end_line?: number;
@@ -89,7 +89,24 @@ export async function ocrReview(a: {
 		const why = r.spawnError ?? tail(r.stderr || r.stdout);
 		return { status: "failed", detail: `ocr review failed (exit ${r.code}): ${why}`, findings: [], tokens: 0, seconds };
 	}
-	const findings: Finding[] = (d.comments ?? []).map((c) => {
+	const findings = ocrFindings(d.comments ?? []);
+	const quota = /usage limit|rate limit|quota/i.test(r.stdout + r.stderr) && d.status !== "complete";
+	const status = d.status === "complete" ? "done" : findings.length ? "partial" : "failed";
+	return {
+		status,
+		...(status !== "done"
+			? { detail: `ocr status ${d.status ?? "unknown"}${quota ? " (model usage limit reached)" : ""}` }
+			: {}),
+		...(quota ? { quota: true } : {}),
+		findings,
+		tokens: d.summary?.total_tokens ?? 0,
+		seconds,
+	};
+}
+
+/** OCR comments (CLI JSON output or session log `review_item_done` entries) as findings. */
+export function ocrFindings(comments: readonly OcrComment[]): Finding[] {
+	return comments.map((c) => {
 		const first = c.content.split(/(?<=[.!?])\s/)[0] ?? c.content;
 		const anchor = (c.existing_code ?? "")
 			.split("\n")
@@ -111,16 +128,4 @@ export async function ocrReview(a: {
 			meta: { ocrSeverity: c.severity ?? null },
 		};
 	});
-	const quota = /usage limit|rate limit|quota/i.test(r.stdout + r.stderr) && d.status !== "complete";
-	const status = d.status === "complete" ? "done" : findings.length ? "partial" : "failed";
-	return {
-		status,
-		...(status !== "done"
-			? { detail: `ocr status ${d.status ?? "unknown"}${quota ? " (model usage limit reached)" : ""}` }
-			: {}),
-		...(quota ? { quota: true } : {}),
-		findings,
-		tokens: d.summary?.total_tokens ?? 0,
-		seconds,
-	};
 }

@@ -1,0 +1,411 @@
+{
+  "results": [
+    {
+      "id": "bmt-pr38-5cab613",
+      "known": 9,
+      "confirmedKnown": 0,
+      "seconds": 1638,
+      "stage1Seconds": 1568,
+      "ocr": {
+        "status": "done",
+        "findings": 50,
+        "seconds": 1568,
+        "tokens": 8203740
+      },
+      "scans": [
+        "betterleaks:ok:0",
+        "osv:ok:0",
+        "opengrep:ok:0",
+        "fallow:ok:3"
+      ],
+      "denoise": {
+        "status": "done",
+        "candidates": 53,
+        "kept": 5,
+        "dropped": 48,
+        "unjudged": 0,
+        "added": 0,
+        "tokens": 279956,
+        "usd": 0.972,
+        "calls": 9
+      },
+      "codemode": {
+        "turns": 3,
+        "scripts": 1,
+        "directReadCalls": 0,
+        "readCallSitesPerScript": [
+          2
+        ]
+      },
+      "before": {
+        "findings": 53,
+        "matched": 7,
+        "confirmed": 0
+      },
+      "after": {
+        "findings": 5,
+        "matched": 2,
+        "confirmed": 0
+      },
+      "afterMediumPlus": {
+        "findings": 2,
+        "matched": 2,
+        "confirmed": 0
+      },
+      "wronglyDropped": [
+        {
+          "known": "src/lib/components/SaveProgressionModal.svelte:222 ** Minor** · **Functional Correctness** · **Quick win** Supported by static analysis Script executed: ```bash set -o pipefail printf '%s\\n' ",
+          "droppedAs": "This option only activates on `mousedown`, so assistive technology that invokes it with a synthesized `click` cannot select it.",
+          "reason": "Not a regression."
+        },
+        {
+          "known": "src/lib/components/settings/MIDISettingsSection.svelte:58 ** Major** · **Functional Correctness** · **Quick win** Supported by static analysis Script executed: ```bash sed -n '45,100p' src/lib/utils",
+          "droppedAs": "The Enable button remains active while permission is pending, so repeat clicks can start multiple requests.",
+          "reason": "Low-impact race."
+        },
+        {
+          "known": "src/lib/utils/audition-controller.ts:467 ** Minor** · **Stability & Availability** · **Quick win** Supported by static analysis Script executed: ```bash rg -n 'disposeAudio\\(|cancel",
+          "droppedAs": "Audio startup can stay pending rather than reject when the browser blocks `AudioContext.resume()`.",
+          "reason": "Speculative."
+        },
+        {
+          "known": "src/lib/utils/keyboard-shortcuts.ts:269 ** Minor** · **Functional Correctness** · **Quick win** Supported by static analysis Script executed: ```bash rg -n 'function selectSlot|sel",
+          "droppedAs": "`onSelectSlot` uses its boolean return to reject nonexistent slots.",
+          "reason": "No visible effect."
+        },
+        {
+          "known": "src/lib/utils/midi-output.ts:205 ** Minor** · **Functional Correctness** · **Quick win** Supported by static analysis Script executed: ```bash sed -n '190,215p' src/lib/util",
+          "droppedAs": "Silencing the old port does not cancel its chord callbacks.",
+          "reason": "Narrow edge case."
+        }
+      ],
+      "kept": [
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "at": "src/routes/+page.svelte:291",
+          "title": "Tag refresh failure after a committed save invites a duplicate retry",
+          "body": "`handleSaveProgression` awaits `getAllTags()` in the same `try` as `saveProgression()`. If the write commits but the tag read rejects, the handler returns `false`. The modal then keeps the form and the toast says to try again, and a retry creates a second record with a new ID. Return success once the write commits, and handle the tag refresh separately, either in its own try/catch or by merging `saved.tags` into the current list."
+        },
+        {
+          "sev": "medium",
+          "src": "ocr",
+          "at": "src/lib/stores/progression.svelte.ts:837",
+          "title": "Loading a short saved progression silently pads it to four bars",
+          "body": "Earlier versions let `removeSlot` shrink the canvas to one slot, so some saved entries are shorter than four slots. `loadProgressionToCanvas` now pads them with nulls to `MIN_PROGRESSION_SLOTS`, which adds bars of silence to the loop. `removeSlot` refuses to go below four, so the user cannot get back to the original length. Library export still writes the unpadded length, so canvas and export disagree. Either keep the padding display-only or make it an explicit migration."
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "at": "src/lib/components/SaveProgressionModal.svelte:261",
+          "title": "Pending save can clear or close a reopened dialog",
+          "body": "While a save is pending, only the Save button is disabled. Cancel and Escape still dismiss the dialog. If the user reopens it and starts a new draft, the first save's completion sets `saveModalOpen = false` and calls `resetForm()`, which discards the new input. Either block dismissal while `saving` is true, or tie the close and reset to the dialog session that submitted the save."
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "at": "src/lib/components/LibraryRail.svelte:274",
+          "title": "Selected rail button keeps conflicting muted text colour",
+          "body": "The base class still includes `text-muted-foreground` and `hover:text-foreground`, and the selected state adds `text-accent-foreground` alongside them. Which colour wins depends on Tailwind's stylesheet order, so the selected item can render muted text on the bright accent fill. Apply the inactive colour utilities only in the unselected branch."
+        },
+        {
+          "sev": "low",
+          "src": "ocr",
+          "at": "src/lib/components/SaveProgressionModal.svelte:61",
+          "title": "Tag autocomplete hijacks arrows and Enter during IME composition",
+          "body": "`handleKeydown` calls preventDefault on ArrowUp/ArrowDown whenever suggestions exist and handles Enter, without checking `e.isComposing`. CJK users therefore can't move through the IME candidate list, and Enter can add a tag before the composition commits. Return early when `e.isComposing` is true."
+        }
+      ],
+      "dropped": [
+        {
+          "src": "ocr",
+          "at": "src/lib/app-init.ts:87",
+          "title": "This uses the startup snapshot after awaiting MIDI permission.",
+          "reason": "Narrow startup race; speculative."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/app-init.ts:73",
+          "title": "If a clock-only restore cannot get MIDI permission at startup (for example, because the browser requires a user gesture), Settings still …",
+          "reason": "Edge case: the browser needs a user gesture. Before this PR, clock-only sync was not restored at all."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/ui/button/button.svelte:12",
+          "title": "The default button can fall below 4.5:1 on hover.",
+          "reason": "Speculative contrast calculation on a hover state."
+        },
+        {
+          "src": "ocr",
+          "at": "src/app.css:240",
+          "title": "This only overrides CSS scrolling.",
+          "reason": "About Driver.js config that this PR doesn't touch."
+        },
+        {
+          "src": "ocr",
+          "at": "src/app.css:244",
+          "title": "The sweep still moves for a full second in reduced-motion mode, even when there is no preview to time.",
+          "reason": "Design nit."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/app-init.ts:86",
+          "title": "A granted clock-only restore still fails if the saved virtual MIDI port isn't present yet (for example, the DAW starts after the page).",
+          "reason": "Existing behaviour; not caused by this change."
+        },
+        {
+          "src": "ocr",
+          "at": "src/routes/+page.svelte:285",
+          "title": "This async success isn't tied to the dialog instance that submitted it.",
+          "reason": "Duplicate of #21."
+        },
+        {
+          "src": "ocr",
+          "at": "src/app.css:239",
+          "title": "The transport’s progress bar still sweeps across each playing chord with Reduce Motion enabled.",
+          "reason": "Enhancement request, not a regression."
+        },
+        {
+          "src": "ocr",
+          "at": "src/app.css:67",
+          "title": "The canvas’s “Add slot” button transitions from bright teal on a dark fill to this dark foreground on a bright teal fill.",
+          "reason": "Cosmetic transition."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/keyboard-shortcuts.ts:281",
+          "title": "Muting callbacks still resolves repeats against the *current* UI, not the first keydown.",
+          "reason": "The overlay guard was already there."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/ProgressionSlot.svelte:130",
+          "title": "`hover: none` only tests the primary input.",
+          "reason": "Not a regression; hybrid-device edge case."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/ProgressionSlot.svelte:52",
+          "title": "Keyboard focus is lost when removal takes the canvas from five slots to four.",
+          "reason": "Minor focus edge case."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/keyboard-shortcuts.ts:267",
+          "title": "`onSelectSlot` uses its boolean return to reject nonexistent slots.",
+          "reason": "No visible effect."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/keyboard-shortcuts.ts:289",
+          "title": "This guard only protects builder and slot shortcuts.",
+          "reason": "Existing modifier handling; not introduced here."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/stores/progression.svelte.ts:570",
+          "title": "Directly choosing Root after an audition clamps the chord to Root still won’t clear the saved inversion.",
+          "reason": "Narrow edge case."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/PaletteChord.svelte:129",
+          "title": "Native drag events can report a null `relatedTarget` on transitions between a card and its children.",
+          "reason": "Falls back to the earlier behaviour."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/PaletteChord.svelte:170",
+          "title": "The native button can place a chord on Space keyup outside a dialog if the page shortcut does not consume keydown (for example, the page …",
+          "reason": "Speculative."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/quality-sweep.ts:203",
+          "title": "The fallback only uses a later `pointermove`.",
+          "reason": "Speculative gesture edge case."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/SaveProgressionModal.svelte:219",
+          "title": "This option only activates on `mousedown`, so assistive technology that invokes it with a synthesized `click` cannot select it.",
+          "reason": "Not a regression."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/SaveProgressionModal.svelte:106",
+          "title": "The page callback can return `false` after the progression has already committed: it adds the saved record, then awaits `getAllTags()` in…",
+          "reason": "Duplicate of #2."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/indexeddb.ts:65",
+          "title": "An explicit abort after request success leaves both error fields null, so the existing rollback test exercises a rejection whose message …",
+          "reason": "Cosmetic message wording."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/SaveProgressionModal.svelte:179",
+          "title": "`availableTags` can refresh asynchronously after a library deletion.",
+          "reason": "Narrow race."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/SaveProgressionModal.svelte:107",
+          "title": "The new `onSave` contract explicitly allows throwing, but this branch swallows the error without any user feedback.",
+          "reason": "The page handler toasts already."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/SavedProgressionItem.svelte:155",
+          "title": "Both actions remove the native keyboard focus outline.",
+          "reason": "Speculative contrast."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/ChordInspector.svelte:180",
+          "title": "After Delete chord, this focuses the empty slot’s wrapper rather than its available `data-empty-placement` button.",
+          "reason": "Narrow focus edge case."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/PaletteChord.svelte:184",
+          "title": "`(hover: none)` describes the primary pointer, not whether the device has a touchscreen.",
+          "reason": "Same as #13; not a regression."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/audition-controller.ts:465",
+          "title": "Audio startup can stay pending rather than reject when the browser blocks `AudioContext.resume()`.",
+          "reason": "Speculative."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/SaveProgressionModal.svelte:178",
+          "title": "The listbox is unmounted when there are no matches or the popup is closed, but `aria-controls` still points to its ID.",
+          "reason": "Minor ARIA nit."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/SaveProgressionModal.svelte:61",
+          "title": "This scans the full tag library on every keydown, even for keys the combobox doesn't handle, and the input update then filters it again f…",
+          "reason": "Negligible performance nit."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/audio-playback.ts:470",
+          "title": "The follow-up protects against a missed rebuild, but it doesn’t protect the repeats already prepared for the upcoming lap.",
+          "reason": "Speculative race."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/PaletteChord.svelte:130",
+          "title": "Moving directly from card A to card B can still erase the highlight even with a non-null `relatedTarget`.",
+          "reason": "Existed before this change."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/audition-controller.ts:465",
+          "title": "An empty or rest-only sequence now tries to initialize audio even though it will never play a note.",
+          "reason": "Low-impact edge case."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/midi-output.ts:205",
+          "title": "Silencing the old port does not cancel its chord callbacks.",
+          "reason": "Narrow edge case."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/settings/MIDISettingsSection.svelte:58",
+          "title": "The Enable button remains active while permission is pending, so repeat clicks can start multiple requests.",
+          "reason": "Low-impact race."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/midi-output.ts:143",
+          "title": "A rejected retry leaves the existing `midiAccess` in place but without its hot-plug listener.",
+          "reason": "Narrow."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/midi-output.ts:408",
+          "title": "`totalLoopMs` still describes the previous cycle.",
+          "reason": "Narrow timing edge case."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/midi-clock.ts:59",
+          "title": "If the selected input reconnects before the timeout and resumes sending ticks without Start/Continue, `lastTickTime` and the rolling samp…",
+          "reason": "Narrow."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/MIDISetupModal.svelte:80",
+          "title": "`playChord` returns no send result, so a thrown send still records `success` after the global handler disconnects the output.",
+          "reason": "Narrow; errors surface through the toast."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/settings/MIDISettingsSection.svelte:64",
+          "title": "If the saved clock source is absent when sync is enabled, `startClockSync` cannot attach a listener.",
+          "reason": "Existing behaviour."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/midi-clock.ts:182",
+          "title": "Start/Continue clears the samples but leaves the previous run’s timeout armed.",
+          "reason": "Narrow timing window."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/MIDISetupModal.svelte:86",
+          "title": "This only resets feedback when `handleClose` runs.",
+          "reason": "Cosmetic."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/midi-output.ts:205",
+          "title": "Switching ports now sends All Notes Off on all 16 channels, even when this app has no notes sounding.",
+          "reason": "Speculative shared-port case."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/midi-clock.ts:246",
+          "title": "Clearing the samples only when this timer runs leaves a race after a tab or main-thread stall.",
+          "reason": "Narrow edge case."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/utils/midi-output.ts:132",
+          "title": "With both listeners now active, opening a clock input fires a `statechange` that runs `reconcileSelectedOutput`.",
+          "reason": "Speculative."
+        },
+        {
+          "src": "ocr",
+          "at": "src/lib/components/settings/MIDISettingsSection.svelte:55",
+          "title": "A saved `enabled: true` is restored before the startup permission request resolves.",
+          "reason": "Edge case."
+        },
+        {
+          "src": "fallow",
+          "at": "src/lib/stores/progression.svelte.ts:914",
+          "title": "complexity: `stageCandidate`",
+          "reason": "Complexity advisory only."
+        },
+        {
+          "src": "fallow",
+          "at": "src/lib/stores/progression.svelte.ts:674",
+          "title": "complexity: `randomizeChord`",
+          "reason": "Complexity advisory only."
+        },
+        {
+          "src": "fallow",
+          "at": "src/lib/utils/keyboard-shortcuts.ts:145",
+          "title": "complexity: `handleQualityNavigation`",
+          "reason": "Complexity advisory only."
+        }
+      ]
+    }
+  ]
+}

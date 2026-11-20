@@ -3,7 +3,8 @@
  * providers, backed by the file credential store.
  *
  * Roles (user decisions, 2026-11-20):
- *   Opus 5.5 (medium):  denoiser (final funnel stage), main review, lead (cross-file), replies.
+ *   Opus 5.5:           verifier (medium) and hunter (high) in the funnel; main review, lead, replies (medium).
+ *   Sol 6.2 (high):     native OCR review (funnel stage 1); override with BB_OCR_MODEL / BB_OCR_EFFORT.
  *   Astra 6.2 (medium): native OCR review (funnel stage 1) and design review.
  *   Sol 6.1 (high):     focused checks (custom agents), legacy OCR batch reviewers.
  * No cross-model fallback: when a role's model is rate-limited the work waits and retries (admission controller).
@@ -18,7 +19,7 @@ import type { Config } from "../config/env.ts";
 import { FileCredentialStore } from "./credential-store.ts";
 
 export type ModelRef = { readonly provider: string; readonly modelId: string };
-export type Role = "main" | "design" | "lead" | "reply" | "batch" | "check" | "denoise" | "ocr";
+export type Role = "main" | "design" | "lead" | "reply" | "batch" | "check" | "verify" | "hunt" | "ocr";
 export type RoleSpec = {
 	readonly chain: readonly ModelRef[];
 	readonly thinking: ModelThinkingLevel;
@@ -42,10 +43,11 @@ const SOL: readonly ModelRef[] = [
 export const ROLES: Record<Role, RoleSpec> = {
 	main: { chain: OPUS, thinking: "medium", label: "Opus · main review" },
 	design: { chain: ASTRA, thinking: "medium", label: "Astra · design review" },
-	denoise: { chain: OPUS, thinking: "medium", label: "Opus · denoiser" },
+	verify: { chain: OPUS, thinking: "medium", label: "Opus · verifier" },
+	hunt: { chain: OPUS, thinking: "high", label: "Opus · hunter" },
 	ocr: {
-		chain: process.env.BB_OCR_MODEL ? [{ provider: "openai-codex", modelId: process.env.BB_OCR_MODEL }] : ASTRA,
-		thinking: (process.env.BB_OCR_EFFORT as ModelThinkingLevel | undefined) ?? "medium",
+		chain: [{ provider: "openai-codex", modelId: process.env.BB_OCR_MODEL ?? "gpt-6.2-sol" }],
+		thinking: (process.env.BB_OCR_EFFORT as ModelThinkingLevel | undefined) ?? "high",
 		label: "native OCR review",
 	},
 	lead: { chain: OPUS, thinking: "medium", label: "Opus · lead" },

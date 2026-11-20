@@ -12,8 +12,9 @@ import { Hono } from "hono";
 import { serveLogin } from "./admin/login.ts";
 import { serveAdmin } from "./admin/socket.ts";
 import { REVIEWER_CODEMODE } from "./agents/codemode.ts";
-import { DenoiseTools } from "./agents/denoise.ts";
+import { HuntTools } from "./agents/hunt.ts";
 import { ReviewerTools } from "./agents/tools.ts";
+import { VerifyTools } from "./agents/verify.ts";
 import { DesignTools } from "./checks/design/task.ts";
 import { type Config, requireGitHub } from "./config/env.ts";
 import { CatalogDoc, INBOX_TTL_MS, PrStateDoc, parsePrKey, prKey } from "./durable/docs.ts";
@@ -61,7 +62,8 @@ export async function openHarness(
 	registry.install(REVIEWER_CODEMODE);
 	registry.install(ReplyTools);
 	registry.install(DesignTools);
-	registry.install(DenoiseTools);
+	registry.install(VerifyTools);
+	registry.install(HuntTools);
 	return Harness.open(
 		storage,
 		{

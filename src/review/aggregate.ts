@@ -100,8 +100,9 @@ export function aggregate(input: AggregateInput): Aggregated {
 			hiddenSet.add(p.fp);
 			continue;
 		}
-		// dropped by the Opus pass: hidden (shown in the summary's filtered list), but still "seen", so not fixed
-		if (p.finding.meta?.denoise === "dropped" && !p.finding.blocking) {
+		// refuted by the Opus verifier, or unverified: summary lists only (still "seen", so not marked fixed)
+		const verdict = p.finding.meta?.verify;
+		if ((verdict === "refuted" || verdict === "unverified") && !p.finding.blocking) {
 			hiddenSet.add(p.fp);
 			continue;
 		}
@@ -142,7 +143,7 @@ export function aggregate(input: AggregateInput): Aggregated {
 	const groupIndex = new Map<string, CommentGroup>();
 	for (const p of fresh) {
 		// design findings live in the Design section, unless the Opus pass kept them at or above minSeverity
-		if (p.finding.origin.kind === "design" && p.finding.meta?.denoise !== "kept") continue;
+		if (p.finding.origin.kind === "design" && p.finding.meta?.verify !== "confirmed") continue;
 		if (!p.anchor) {
 			summaryOnly.push(p);
 			continue;

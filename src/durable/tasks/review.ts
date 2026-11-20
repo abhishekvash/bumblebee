@@ -7,13 +7,21 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDocFamily, defineTask, type Tx } from "@earendil-works/pi-durable";
-import { applyDenoise, type DenoiseOutcome } from "../../agents/denoise.ts";
 import { RetryLater } from "../../agents/subagent.ts";
 import { AnchorMap, toReviewComment } from "../../github/diff.ts";
 import { Publisher } from "../../github/outbox.ts";
 import { type Aggregated, aggregate } from "../../review/aggregate.ts";
 import { fingerprint, isDeterministic, originKey } from "../../review/finding.ts";
-import { denoiseStage, denoiseSummary, funnelOutcome, ocrStage } from "../../review/funnel.ts";
+import {
+	applyFunnel,
+	claimsFor,
+	type FunnelWork,
+	funnelOutcome,
+	funnelSummary,
+	huntStage,
+	ocrStage,
+	verifyStage,
+} from "../../review/funnel.ts";
 import { computeGate, type GateResult } from "../../review/gate.ts";
 import {
 	type AiOutcome,
@@ -76,7 +84,7 @@ type Work = {
 		detail?: string;
 		findings: AiOutcome["findings"];
 	} | null;
-	denoise: DenoiseOutcome | null;
+	funnel: FunnelWork | null;
 	conclusion: string | null;
 	posted: number;
 };
@@ -87,7 +95,7 @@ const EMPTY_WORK: Work = {
 	ai: null,
 	checks: null,
 	design: null,
-	denoise: null,
+	funnel: null,
 	conclusion: null,
 	posted: 0,
 };
@@ -356,31 +364,25 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				aiEnabled: task.input.aiEnabled && p.base.config.ai,
 			};
 			if (p.base.config.pipeline === "funnel") {
-				// stage 1 in parallel: native OCR (Astra), focused checks, design review (Astra); scanners ran in `scan`
+				// stage 1 in parallel: native OCR (Sol), focused checks, design review, the blind Opus hunter;
+				// scanners already ran in `scan`
 				const aiOn = task.input.aiEnabled && p.base.config.ai;
-				const [ocr, checks, design] = await Promise.all([
+				const pr = { title: st?.title ?? "", body: st?.body ?? "" };
+				const [ocr, checks, design, hunted] = await Promise.all([
 					aiOn ? ocrStage(runtime, p, context) : Promise.resolve(null),
 					runChecks(runtime, checksInput, context),
 					runDesign(runtime, p, task.input, context),
+					aiOn ? huntStage(runtime, p, pr, context) : Promise.resolve(null),
 				]);
-				// stage 2: one Opus pass over everything non-blocking
-				const den = aiOn
-					? await denoiseStage(
-							runtime,
-							p,
-							{ title: st?.title ?? "", body: st?.body ?? "" },
-							(w.scans ?? []) as ScanResult[],
-							ocr,
-							checks,
-							design,
-							context,
-						)
-					: null;
+				// stage 2: the Opus verifier checks OCR, check and linter claims against the code
+				const claims = claimsFor((w.scans ?? []) as ScanResult[], ocr, checks);
+				const verified = aiOn ? await verifyStage(runtime, p, pr, claims, context) : null;
+				const fw: FunnelWork = { verify: verified, hunt: hunted };
 				await saveWork(runtime, context, "publish", (x) => {
-					x.ai = funnelOutcome(ocr, den);
+					x.ai = { ...funnelOutcome(ocr, fw), findings: [...(ocr?.findings ?? [])] };
 					x.checks = checks;
 					x.design = design;
-					x.denoise = den;
+					x.funnel = fw;
 				});
 				return;
 			}
@@ -422,14 +424,14 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 
 			// 2. presentation
 			const anchors = AnchorMap.fromDiff(p.diff);
-			const allFindings = applyDenoise(
+			const allFindings = applyFunnel(
 				[
 					...scans.flatMap((x) => x.findings),
 					...(w.ai?.findings ?? []),
 					...(w.checks?.findings ?? []),
 					...(w.design?.findings ?? []),
 				],
-				w.denoise,
+				w.funnel,
 			);
 			const agg: Aggregated = aggregate({
 				findings: allFindings,
@@ -518,7 +520,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			];
 			const tokens = (w.ai?.tokens ?? 0) + (w.checks?.tokens ?? 0);
 			const usd = (w.ai?.usd ?? 0) + (w.checks?.usd ?? 0);
-			const den = w.denoise ? denoiseSummary(allFindings, w.denoise, p.base.config.minSeverity) : null;
+			const fsum = w.funnel ? funnelSummary(allFindings, w.funnel, p.base.config.minSeverity) : null;
 			const { summary, overflow } = renderSummary({
 				runId,
 				headSha: input.headSha,
@@ -545,7 +547,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 						}
 					: {}),
 				...(w.checks ? { checks: { ran: w.checks.ran, failed: w.checks.failed } } : {}),
-				...(den ? { denoise: den } : {}),
+				...(fsum ? { funnel: fsum } : {}),
 				...(tokens > 0
 					? { cost: { tokens, usd, models: w.ai?.models ?? [], fallbackUsed: !!w.ai?.fallbackUsed } }
 					: {}),

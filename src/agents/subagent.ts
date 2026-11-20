@@ -12,7 +12,7 @@ import { commitValue } from "../durable/util.ts";
 import type { ModelRef, Role } from "../models/index.ts";
 import { services } from "../runtime.ts";
 import { CODEMODE_HINT, CODEMODE_MODEL_TOOLS, codemodeEnabled, REVIEWER_CODEMODE } from "./codemode.ts";
-import { bindReviewer, type ReportedFinding, ReviewerTools, unbindReviewer } from "./tools.ts";
+import { bindReviewer, type ReadSpan, type ReportedFinding, ReviewerTools, unbindReviewer } from "./tools.ts";
 
 export type SubagentSpec = {
 	/** Unique within the task (e.g. "group-3", "check-no-raw-sql"); used for the requestId and memo keys. */
@@ -38,6 +38,7 @@ export type SubagentResult =
 			notes: unknown[];
 			/** Nested read_file/grep/list_files calls. */
 			calls: number;
+			reads: ReadSpan[];
 			conversationId: number;
 	  }
 	| { status: "unavailable" | "failed"; detail: string };
@@ -124,6 +125,7 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 					reported: binding.reported,
 					notes: binding.notes,
 					calls: binding.calls,
+					reads: binding.reads,
 					conversationId,
 				};
 			}
@@ -141,6 +143,7 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 					reported: true,
 					notes: binding.notes,
 					calls: binding.calls,
+					reads: binding.reads,
 					conversationId,
 				};
 			if (kind === "rate_limit" || kind === "billing" || kind === "auth" || reason === "model_error") continue;

@@ -34,7 +34,10 @@ type Binding = {
 	notes: unknown[];
 	/** read_file/grep/list_files calls, direct or from code mode scripts. */
 	calls: number;
+	/** Line ranges read with read_file (for checking evidence quotes). */
+	reads: ReadSpan[];
 };
+export type ReadSpan = { path: string; start: number; end: number };
 const bindings = new Map<number, Binding>();
 
 /** Bind a conversation to its worktree before submitting to it. */
@@ -46,6 +49,7 @@ export function bindReviewer(conversationId: number, root: string, allowedPaths?
 		...(allowedPaths ? { allowedPaths } : {}),
 		notes: [],
 		calls: 0,
+		reads: [],
 	};
 	bindings.set(conversationId, b);
 	return b;
@@ -93,6 +97,7 @@ export const readFileTool = defineTool({
 		const lines = (await fs.readFile(p, "utf8")).split("\n");
 		const s = Math.max(1, args.startLine ?? 1);
 		const e = Math.min(lines.length, args.endLine ?? s + 599, s + 599);
+		b.reads.push({ path: relative(b.root, p), start: s, end: e });
 		return text(
 			lines
 				.slice(s - 1, e)
