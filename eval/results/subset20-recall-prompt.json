@@ -1,0 +1,358 @@
+{
+  "summary": {
+    "at": "2026-11-20T00:41:10.241Z",
+    "tier": "deep",
+    "cases": 20,
+    "scored": 20,
+    "errors": 0,
+    "recall": 0.15,
+    "findingsPerCase": 0.6,
+    "onBuggyShare": 0.333,
+    "tokensPerCase": 113114,
+    "usdPerCase": 0.0898,
+    "secondsP50": 30,
+    "models": [
+      "openai-codex/gpt-6.1-sol"
+    ]
+  },
+  "results": [
+    {
+      "id": "profound-rep-monorepo-29cfc37a",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 121989,
+      "usd": 0.1372932,
+      "seconds": 21,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-6f54964d",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 55275,
+      "usd": 0.0481196,
+      "seconds": 34,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-8899b1e0",
+      "hit": false,
+      "findings": 2,
+      "onBuggy": 0,
+      "tokens": 156828,
+      "usd": 0.1583664,
+      "seconds": 41,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "web-app/src/routes/_authed/_app/call/$callBriefId/ended.tsx",
+          "startLine": 35,
+          "title": "Remove the unused contact-link constant",
+          "onBuggy": false
+        },
+        {
+          "path": "web-app/src/routes/_authed/_app/call/$callBriefId/ended.tsx",
+          "startLine": 14,
+          "title": "Use a call-processing support message",
+          "onBuggy": false
+        }
+      ]
+    },
+    {
+      "id": "profound-backend-b624cf82",
+      "hit": true,
+      "findings": 1,
+      "onBuggy": 1,
+      "tokens": 24686,
+      "usd": 0.027640799999999997,
+      "seconds": 15,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "cmd/server/main.go",
+          "startLine": 57,
+          "title": "Connect the New Relic application to request and logging instrumentation",
+          "onBuggy": true
+        }
+      ]
+    },
+    {
+      "id": "profound-backend-cbae81b8",
+      "hit": true,
+      "findings": 2,
+      "onBuggy": 2,
+      "tokens": 27435,
+      "usd": 0.0322044,
+      "seconds": 15,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "website/handlers/elevenlabs_handler.go",
+          "startLine": 78,
+          "title": "Restore signature verification on the public webhook",
+          "onBuggy": true
+        },
+        {
+          "path": "website/handlers/user_profiling_handler.go",
+          "startLine": 108,
+          "title": "Do not overwrite the resolved ElevenLabs agent",
+          "onBuggy": true
+        }
+      ]
+    },
+    {
+      "id": "profound-rep-monorepo-a3df6711",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 246874,
+      "usd": 0.12077039999999999,
+      "seconds": 67,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-backend-7801ad0d",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 34803,
+      "usd": 0.0338636,
+      "seconds": 18,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-ai-agent-ee7e1cab",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 39865,
+      "usd": 0.047798799999999995,
+      "seconds": 13,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-0fa7d80d",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 55771,
+      "usd": 0.07535159999999999,
+      "seconds": 30,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-ai-agent-87e4d182",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 20358,
+      "usd": 0.04366,
+      "seconds": 16,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-3543779d",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 45022,
+      "usd": 0.0515112,
+      "seconds": 21,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-6e8a56f7",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 166473,
+      "usd": 0.0714628,
+      "seconds": 61,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-backend-5309deba",
+      "hit": false,
+      "findings": 4,
+      "onBuggy": 0,
+      "tokens": 475921,
+      "usd": 0.2587796,
+      "seconds": 61,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "models/user.go",
+          "startLine": 80,
+          "title": "Prevent public signup from assigning super-user privileges",
+          "onBuggy": false
+        },
+        {
+          "path": "website/handlers/profile_aspect_handler.go",
+          "startLine": 73,
+          "title": "Register the new category-based PATCH endpoint",
+          "onBuggy": false
+        },
+        {
+          "path": "scripts/migrate_privacy_to_aspect_value.go",
+          "startLine": 89,
+          "title": "Convert documents with empty privacy maps too",
+          "onBuggy": false
+        },
+        {
+          "path": "scripts/migrate_profile_aspects.go",
+          "startLine": 222,
+          "title": "Make writes to the temporary collection safe to retry",
+          "onBuggy": false
+        }
+      ]
+    },
+    {
+      "id": "profound-rep-monorepo-1b58e14c",
+      "hit": false,
+      "findings": 1,
+      "onBuggy": 0,
+      "tokens": 233789,
+      "usd": 0.17638279999999998,
+      "seconds": 58,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "web-app/src/routes/_authed/_app/chat.tsx",
+          "startLine": 198,
+          "title": "Make answered widgets keyboard-inert as well",
+          "onBuggy": false
+        }
+      ]
+    },
+    {
+      "id": "profound-rep-monorepo-dc76b822",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 86642,
+      "usd": 0.09507280000000001,
+      "seconds": 29,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-backend-7b2e7f46",
+      "hit": true,
+      "findings": 2,
+      "onBuggy": 1,
+      "tokens": 194737,
+      "usd": 0.1794692,
+      "seconds": 46,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "pkg/validator/validator.go",
+          "startLine": 37,
+          "title": "Accept single-digit country calling codes",
+          "onBuggy": true
+        },
+        {
+          "path": "internal/repository/user_repository.go",
+          "startLine": 79,
+          "title": "Handle existing users without country_code before requiring it",
+          "onBuggy": false
+        }
+      ]
+    },
+    {
+      "id": "profound-rep-monorepo-f5022419",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 74492,
+      "usd": 0.0804816,
+      "seconds": 55,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-ai-agent-cf716559",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 12944,
+      "usd": 0.0240576,
+      "seconds": 10,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-5f26253e",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 42402,
+      "usd": 0.0532136,
+      "seconds": 21,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-18514b62",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 145977,
+      "usd": 0.08099719999999999,
+      "seconds": 46,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    }
+  ]
+}

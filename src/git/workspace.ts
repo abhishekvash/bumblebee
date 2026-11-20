@@ -78,7 +78,8 @@ export class Workspace {
 			await git(mirror, ["worktree", "prune"]);
 			await git(mirror, ["worktree", "add", "-q", "--detach", "--force", worktree, headSha]);
 		}
-		const mergeBase = (await git(mirror, ["merge-base", baseSha, headSha])).trim();
+		// replies only need the head; skip merge-base when no base is given
+		const mergeBase = baseSha ? (await git(mirror, ["merge-base", baseSha, headSha])).trim() : "";
 		return { mirror, worktree, headSha, baseSha, mergeBase };
 	}
 
