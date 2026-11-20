@@ -26,11 +26,16 @@ export function classifyFailure(message: string): FailureKind {
 
 /** A "retry after N seconds" hint in a provider error, as an absolute time (bounded to a day). */
 function retryAfterHint(message: string, now: number): number | undefined {
-	const m = /retry[-_ ]after["':\s]*(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds)?/i.exec(message);
+	// "Retry-After: 30", or OpenAI's prose: "Please try again in 649ms" / "in 1.33s" / "in 2m10s"
+	const m =
+		/retry[-_ ]after["':\s]*(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds)?/i.exec(message) ??
+		/try again in\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds|m|min|minutes)?\b/i.exec(message);
 	if (!m) return undefined;
 	const n = Number(m[1]);
-	const ms = m[2]?.toLowerCase() === "ms" ? n : n * 1000;
-	return Number.isFinite(ms) && ms > 0 && ms <= 24 * 3600_000 ? now + ms : undefined;
+	const unit = (m[2] ?? "s").toLowerCase();
+	const ms = unit === "ms" ? n : unit.startsWith("m") ? n * 60_000 : n * 1000;
+	// a short pause (with a floor) beats the 5-minute default: per-minute token limits clear in seconds
+	return Number.isFinite(ms) && ms > 0 && ms <= 24 * 3600_000 ? now + Math.max(ms, 2_000) : undefined;
 }
 
 /** Thrown when a role's model is cooling down for longer than an in-process wait; review phases turn it into a durable sleep. */
