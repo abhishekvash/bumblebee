@@ -31,7 +31,12 @@ export class GitHubApp {
 		const auth = { appId: this.#creds.appId, privateKey: this.#creds.privateKey, installationId };
 		const octo = new Octokit({ authStrategy: createAppAuth, auth });
 		const authenticate = createAppAuth(auth);
-		port = new OctokitPort(octo, async () => (await authenticate({ type: "installation" })).token);
+		// the token handed to git only needs to read contents; API calls use the octokit's own full token
+		port = new OctokitPort(
+			octo,
+			async () => (await authenticate({ type: "installation", permissions: { contents: "read" } })).token,
+			this.appId,
+		);
 		this.#ports.set(installationId, port);
 		return port;
 	}
@@ -43,7 +48,10 @@ export class GitHubApp {
 			auth: { appId: this.#creds.appId, privateKey: this.#creds.privateKey },
 		});
 		const all = await octo.paginate(octo.rest.apps.listInstallations, { per_page: 100 });
-		return all.map((i) => ({ id: Number(i.id), account: (i.account as { login?: string } | null)?.login ?? "" }));
+		// suspended installations are still listed but can't mint tokens
+		return all
+			.filter((i) => !i.suspended_at)
+			.map((i) => ({ id: Number(i.id), account: (i.account as { login?: string } | null)?.login ?? "" }));
 	}
 
 	async installationRepos(installationId: number): Promise<{ owner: string; repo: string; defaultBranch: string }[]> {
