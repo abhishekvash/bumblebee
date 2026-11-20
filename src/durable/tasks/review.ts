@@ -3,6 +3,8 @@
  * Every phase's output is stored in a task-scoped doc, so a restart resumes at the next phase.
  * Supersede: the router aborts this task; `abort` completes its Check Run as cancelled and releases the slot.
  */
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDocFamily, defineTask, type Tx } from "@earendil-works/pi-durable";
 import { AnchorMap, toReviewComment } from "../../github/diff.ts";
@@ -20,7 +22,7 @@ import {
 	scratchFor,
 } from "../../review/pipeline.ts";
 import { renderCheck, renderComment, renderSummary } from "../../review/render.ts";
-import { services } from "../../runtime.ts";
+import { ROOT, services } from "../../runtime.ts";
 import type { ScanResult } from "../../scanners/types.ts";
 import {
 	LedgerDoc,
@@ -345,7 +347,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 						title: st?.title ?? "",
 						body: st?.body ?? "",
 						scratch: scratchFor(p.worktree, "checks"),
-						astGrepBin: services().scanners.toolsDir ? `${services().scanners.toolsDir}/ast-grep` : "ast-grep",
+						astGrepBin: astGrepBin(),
 						aiEnabled: task.input.aiEnabled && p.base.config.ai,
 					},
 					context,
@@ -372,7 +374,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			const ledger: Record<string, LedgerEntry> = { ...(ledgerDoc?.entries ?? {}) };
 
 			// 1. gate: complete scanner results, before any presentation filtering
-			const gate: GateResult = computeGate(scans, ledger);
+			const gate: GateResult = computeGate(scans, ledger, { checkFindings: w.checks?.findings ?? [] });
 
 			// 2. presentation
 			const anchors = AnchorMap.fromDiff(p.diff);
@@ -598,3 +600,10 @@ async function runDesign(runtime: RT, p: Prepared, input: ReviewInput, context: 
 }
 
 export { fingerprint };
+
+/** ast-grep: tools dir → bundled node_modules binary → PATH. */
+function astGrepBin(): string {
+	const tools = services().scanners.toolsDir;
+	const candidates = [tools ? join(tools, "ast-grep") : "", join(ROOT, "node_modules/.bin/ast-grep")].filter(Boolean);
+	return candidates.find((c) => existsSync(c)) ?? "ast-grep";
+}

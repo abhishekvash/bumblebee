@@ -4,7 +4,7 @@
  */
 import type { LedgerEntry } from "../durable/docs.ts";
 import type { ScanResult } from "../scanners/types.ts";
-import { fingerprint, isDeterministic } from "./finding.ts";
+import { type Finding, fingerprint, isDeterministic } from "./finding.ts";
 
 export type GateConclusion = "success" | "failure" | "neutral";
 export type GateResult = {
@@ -18,7 +18,7 @@ export type GateResult = {
 export function computeGate(
 	scans: readonly ScanResult[],
 	ledger: Readonly<Record<string, LedgerEntry>>,
-	opts: { paused?: boolean } = {},
+	opts: { paused?: boolean; checkFindings?: readonly Finding[] } = {},
 ): GateResult {
 	const reasons: string[] = [];
 	const incomplete = scans
@@ -31,7 +31,12 @@ export function computeGate(
 
 	const blocking: GateResult["blocking"] = [];
 	const waived: GateResult["waived"] = [];
-	for (const s of scans) {
+	// deterministic focused checks (ast-grep, llm: false, blocking: true) gate like scanners
+	const sources: { scanner: string; findings: readonly Finding[] }[] = [
+		...scans,
+		{ scanner: "checks", findings: (opts.checkFindings ?? []).filter((f) => f.origin.kind === "check") },
+	];
+	for (const s of sources) {
 		for (const f of s.findings) {
 			if (!isDeterministic(f) || !f.blocking) continue;
 			const fp = fingerprint(f);
@@ -40,7 +45,12 @@ export function computeGate(
 				waived.push({ fp, by: w.by, reason: w.reason });
 				continue;
 			}
-			blocking.push({ fp, title: f.title, path: f.path, tool: s.scanner });
+			blocking.push({
+				fp,
+				title: f.title,
+				path: f.path,
+				tool: f.origin.kind === "check" ? `check:${f.origin.check}` : s.scanner,
+			});
 		}
 	}
 	for (const b of blocking) reasons.push(`\`${b.tool}\`: ${b.title} (${b.path}) [fp \`${b.fp}\`]`);

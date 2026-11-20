@@ -27,10 +27,13 @@ import { log } from "./log.ts";
 import { Admission } from "./models/admission.ts";
 import { createBumblebeeModels, LOGIN_PROVIDERS } from "./models/index.ts";
 import { setServices } from "./runtime.ts";
+import { ADVISORY_SCANNERS } from "./scanners/advisory.ts";
 import { refreshOsvDb } from "./scanners/osv.ts";
 import { binResolver, type ScannerSettings } from "./scanners/registry.ts";
 
-export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+export { ROOT } from "./runtime.ts";
+
+import { ROOT } from "./runtime.ts";
 
 export function scannerSettings(config: Config, toolsDir?: string): ScannerSettings {
 	return {
@@ -38,6 +41,7 @@ export function scannerSettings(config: Config, toolsDir?: string): ScannerSetti
 		osvDbDir: join(config.BB_DATA_DIR, "osv-db"),
 		osvMaxDbAgeMs: 48 * 3600_000,
 		opengrepRules: [join(ROOT, "rules/opengrep/bumblebee-blocking.yml")],
+		extra: ADVISORY_SCANNERS,
 	};
 }
 

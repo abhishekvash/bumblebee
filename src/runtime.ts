@@ -2,6 +2,8 @@
  * Process-wide services that task code needs but can't carry in JSON task input: GitHub access, workspace,
  * scanner settings, model tiers. Set once at boot (server or dry-run) before the Harness resumes.
  */
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { MutableModels } from "@earendil-works/pi-ai/models";
 import type { Config } from "./config/env.ts";
 import type { Workspace } from "./git/workspace.ts";
@@ -32,3 +34,6 @@ export function services(): Services {
 	if (!current) throw new Error("services not initialized");
 	return current;
 }
+
+/** Repository root (rules/, vendor/, node_modules/). */
+export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");

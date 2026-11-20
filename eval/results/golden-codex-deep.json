@@ -1,0 +1,738 @@
+{
+  "summary": {
+    "at": "2026-11-20T00:22:40.768Z",
+    "tier": "deep",
+    "cases": 40,
+    "scored": 40,
+    "errors": 0,
+    "recall": 0.15,
+    "findingsPerCase": 0.75,
+    "onBuggyShare": 0.233,
+    "tokensPerCase": 96411,
+    "usdPerCase": 0.0783,
+    "secondsP50": 31,
+    "models": [
+      "openai-codex/gpt-6.1-sol"
+    ]
+  },
+  "results": [
+    {
+      "id": "profound-rep-monorepo-fa7d523d",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 45267,
+      "usd": 0.05933399999999999,
+      "seconds": 23,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-6f54964d",
+      "hit": true,
+      "findings": 1,
+      "onBuggy": 1,
+      "tokens": 28947,
+      "usd": 0.0339564,
+      "seconds": 15,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "backend/src/services/desk_cards/handler.py",
+          "startLine": 193,
+          "title": "Preserve logo lookup for names resolved through DB fallbacks",
+          "onBuggy": true
+        }
+      ]
+    },
+    {
+      "id": "profound-rep-monorepo-6e8a56f7",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 172538,
+      "usd": 0.10057999999999999,
+      "seconds": 53,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-3543779d",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 40387,
+      "usd": 0.031278,
+      "seconds": 18,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-dc76b822",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 53405,
+      "usd": 0.0626564,
+      "seconds": 36,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-cf711b8c",
+      "hit": false,
+      "findings": 1,
+      "onBuggy": 0,
+      "tokens": 108273,
+      "usd": 0.07002119999999999,
+      "seconds": 36,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "backend/src/workers/celery_app.py",
+          "startLine": 16,
+          "title": "Use database 0 for ElastiCache Serverless",
+          "onBuggy": false
+        }
+      ]
+    },
+    {
+      "id": "profound-rep-monorepo-72de7f70",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 25367,
+      "usd": 0.027694000000000003,
+      "seconds": 22,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-29cfc37a",
+      "hit": true,
+      "findings": 2,
+      "onBuggy": 1,
+      "tokens": 86209,
+      "usd": 0.1043636,
+      "seconds": 25,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "backend/src/db/elasticache_redis.py",
+          "startLine": 74,
+          "title": "Check Redis SET's boolean result instead of a raw protocol string",
+          "onBuggy": false
+        },
+        {
+          "path": "backend/src/db/elasticache_redis.py",
+          "startLine": 29,
+          "title": "Preserve authentication credentials from the Redis URL",
+          "onBuggy": true
+        }
+      ]
+    },
+    {
+      "id": "profound-rep-monorepo-8899b1e0",
+      "hit": true,
+      "findings": 2,
+      "onBuggy": 1,
+      "tokens": 115136,
+      "usd": 0.1049232,
+      "seconds": 31,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "web-app/src/routes/_authed/_app/call/$callBriefId/ended.tsx",
+          "startLine": 35,
+          "title": "Remove the unused contact deeplink constant",
+          "onBuggy": false
+        },
+        {
+          "path": "web-app/src/routes/_authed/_app/call/$callBriefId.tsx",
+          "startLine": 100,
+          "title": "Do not redirect post-call entry using the pre-call cached status",
+          "onBuggy": true
+        }
+      ]
+    },
+    {
+      "id": "profound-rep-monorepo-18514b62",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 172335,
+      "usd": 0.08305239999999998,
+      "seconds": 46,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-e2ab6978",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 157206,
+      "usd": 0.0718264,
+      "seconds": 51,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-c02f0dd5",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 71240,
+      "usd": 0.0493232,
+      "seconds": 39,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-0fa7d80d",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 57039,
+      "usd": 0.0438172,
+      "seconds": 20,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-a4153d28",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 153190,
+      "usd": 0.09304399999999999,
+      "seconds": 52,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-f5022419",
+      "hit": false,
+      "findings": 3,
+      "onBuggy": 0,
+      "tokens": 133387,
+      "usd": 0.132854,
+      "seconds": 49,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "web-app/src/routes/_authed/_app/call/$callBriefId/index.tsx",
+          "startLine": 18,
+          "title": "Fetch current status before choosing the recovery route",
+          "onBuggy": false
+        },
+        {
+          "path": "web-app/src/routes/_authed/_app/call/$callBriefId/ended.tsx",
+          "startLine": 19,
+          "title": "Handle the transition into processing, not just processing itself",
+          "onBuggy": false
+        },
+        {
+          "path": "web-app/src/routes/_authed/_app/call/$callBriefId/ended.tsx",
+          "startLine": 40,
+          "title": "Expose a retry path when the status request fails",
+          "onBuggy": false
+        }
+      ]
+    },
+    {
+      "id": "profound-rep-monorepo-a3df6711",
+      "hit": true,
+      "findings": 3,
+      "onBuggy": 1,
+      "tokens": 100234,
+      "usd": 0.0628456,
+      "seconds": 42,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "backend/src/workers/candidate_matching_stages.py",
+          "startLine": 514,
+          "title": "Score against the approved brief, not the original output",
+          "onBuggy": true
+        },
+        {
+          "path": "backend/src/workers/candidate_matching_stages.py",
+          "startLine": 648,
+          "title": "Honor explicitly empty candidate selections",
+          "onBuggy": false
+        },
+        {
+          "path": "backend/src/workers/candidate_matching_stages.py",
+          "startLine": 682,
+          "title": "Preserve candidate profile data when persisting wizard results",
+          "onBuggy": false
+        }
+      ]
+    },
+    {
+      "id": "profound-rep-monorepo-665c0670",
+      "hit": false,
+      "findings": 1,
+      "onBuggy": 0,
+      "tokens": 421851,
+      "usd": 0.2401596,
+      "seconds": 75,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "web-app/src/components/DeskCard.tsx",
+          "startLine": 105,
+          "title": "Compare calendar days rather than adding 24 hours",
+          "onBuggy": false
+        }
+      ]
+    },
+    {
+      "id": "profound-rep-monorepo-08c4bd0c",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 144902,
+      "usd": 0.0877752,
+      "seconds": 43,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-rep-monorepo-f412358c",
+      "hit": false,
+      "findings": 1,
+      "onBuggy": 0,
+      "tokens": 146803,
+      "usd": 0.1383836,
+      "seconds": 41,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "web-app/src/routes/_authed/_app/area/$slug.tsx",
+          "startLine": 1060,
+          "title": "Keep regeneration pending until the background task completes",
+          "onBuggy": false
+        }
+      ]
+    },
+    {
+      "id": "profound-rep-monorepo-47b11471",
+      "hit": false,
+      "findings": 2,
+      "onBuggy": 0,
+      "tokens": 83526,
+      "usd": 0.0822184,
+      "seconds": 24,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "backend/src/dependencies.py",
+          "startLine": 50,
+          "title": "Update WebSocket authentication for the new exception type",
+          "onBuggy": false
+        },
+        {
+          "path": "backend/src/main.py",
+          "startLine": 115,
+          "title": "Preserve error messages for existing frontend consumers",
+          "onBuggy": false
+        }
+      ]
+    },
+    {
+      "id": "profound-rep-monorepo-5f26253e",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 53957,
+      "usd": 0.0593428,
+      "seconds": 29,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-backend-b624cf82",
+      "hit": true,
+      "findings": 1,
+      "onBuggy": 1,
+      "tokens": 38667,
+      "usd": 0.060001200000000005,
+      "seconds": 24,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "cmd/server/main.go",
+          "startLine": 57,
+          "title": "Connect the New Relic application to request and logging instrumentation",
+          "onBuggy": true
+        }
+      ]
+    },
+    {
+      "id": "profound-rep-monorepo-1b58e14c",
+      "hit": false,
+      "findings": 2,
+      "onBuggy": 0,
+      "tokens": 165630,
+      "usd": 0.12987120000000002,
+      "seconds": 50,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "web-app/src/components/widgets/BaseWidget.tsx",
+          "startLine": 105,
+          "title": "Make historical widgets inert to keyboard interaction too",
+          "onBuggy": false
+        },
+        {
+          "path": "web-app/src/routes/_authed/_app/chat.tsx",
+          "startLine": 198,
+          "title": "Make answered widgets keyboard-inert as well",
+          "onBuggy": false
+        }
+      ]
+    },
+    {
+      "id": "profound-backend-cbae81b8",
+      "hit": true,
+      "findings": 2,
+      "onBuggy": 2,
+      "tokens": 28249,
+      "usd": 0.0295156,
+      "seconds": 16,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "website/handlers/elevenlabs_handler.go",
+          "startLine": 78,
+          "title": "Restore signature verification on the public webhook",
+          "onBuggy": true
+        },
+        {
+          "path": "website/handlers/user_profiling_handler.go",
+          "startLine": 108,
+          "title": "Preserve the configured agent selection",
+          "onBuggy": true
+        }
+      ]
+    },
+    {
+      "id": "profound-backend-7b2e7f46",
+      "hit": false,
+      "findings": 3,
+      "onBuggy": 0,
+      "tokens": 118461,
+      "usd": 0.109794,
+      "seconds": 31,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "website/router/router.go",
+          "startLine": 69,
+          "title": "Scope authentication middleware to registration routes",
+          "onBuggy": false
+        },
+        {
+          "path": "website/handlers/auth_handlers.go",
+          "startLine": 174,
+          "title": "Allow single-digit country calling codes",
+          "onBuggy": false
+        },
+        {
+          "path": "website/handlers/auth_handlers.go",
+          "startLine": 191,
+          "title": "Normalize phone numbers before adding the country code",
+          "onBuggy": false
+        }
+      ]
+    },
+    {
+      "id": "profound-backend-2a7f8b59",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 31489,
+      "usd": 0.02749,
+      "seconds": 18,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-backend-7801ad0d",
+      "hit": false,
+      "findings": 1,
+      "onBuggy": 0,
+      "tokens": 45453,
+      "usd": 0.0348052,
+      "seconds": 24,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "internal/repository/profile_edges_repository.go",
+          "startLine": 44,
+          "title": "Preserve access to existing edges when adding aspect scoping",
+          "onBuggy": false
+        }
+      ]
+    },
+    {
+      "id": "profound-backend-edd1fd1e",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 36845,
+      "usd": 0.04547079999999999,
+      "seconds": 23,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-backend-56804b31",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 27085,
+      "usd": 0.0271332,
+      "seconds": 21,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-backend-31fd6cde",
+      "hit": false,
+      "findings": 2,
+      "onBuggy": 0,
+      "tokens": 180695,
+      "usd": 0.20692919999999998,
+      "seconds": 37,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "utils/openai_service.go",
+          "startLine": 33,
+          "title": "Wire the prompt repository into webhook profile generation",
+          "onBuggy": false
+        },
+        {
+          "path": "crm/handlers/prompt_library_handler.go",
+          "startLine": 116,
+          "title": "Preserve the single-prompt response envelope",
+          "onBuggy": false
+        }
+      ]
+    },
+    {
+      "id": "profound-backend-c83bbd8b",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 53962,
+      "usd": 0.06870319999999999,
+      "seconds": 27,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-ai-agent-ee7e1cab",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 19500,
+      "usd": 0.0298416,
+      "seconds": 22,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-backend-5309deba",
+      "hit": false,
+      "findings": 1,
+      "onBuggy": 0,
+      "tokens": 251988,
+      "usd": 0.1724688,
+      "seconds": 40,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "website/handlers/profile_aspect_handler.go",
+          "startLine": 73,
+          "title": "Register the new category-based update route",
+          "onBuggy": false
+        }
+      ]
+    },
+    {
+      "id": "profound-ai-agent-dfcc7cdd",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 32489,
+      "usd": 0.0362356,
+      "seconds": 28,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-ai-agent-408c873c",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 57198,
+      "usd": 0.094884,
+      "seconds": 20,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-ai-agent-cf716559",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 12739,
+      "usd": 0.0236236,
+      "seconds": 8,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-ai-agent-d0a1604a",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 173519,
+      "usd": 0.10186199999999998,
+      "seconds": 52,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-ai-agent-7fefdabd",
+      "hit": false,
+      "findings": 0,
+      "onBuggy": 0,
+      "tokens": 62764,
+      "usd": 0.0508064,
+      "seconds": 39,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": []
+    },
+    {
+      "id": "profound-ai-agent-55fc7f9b",
+      "hit": false,
+      "findings": 1,
+      "onBuggy": 0,
+      "tokens": 114075,
+      "usd": 0.1007932,
+      "seconds": 34,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "app/components/AuthRedirect.tsx",
+          "startLine": 61,
+          "title": "Update the WhoAmI redirect guard for the new routes too",
+          "onBuggy": false
+        }
+      ]
+    },
+    {
+      "id": "profound-ai-agent-87e4d182",
+      "hit": false,
+      "findings": 1,
+      "onBuggy": 0,
+      "tokens": 34446,
+      "usd": 0.0414936,
+      "seconds": 82,
+      "models": [
+        "openai-codex/gpt-6.1-sol"
+      ],
+      "sample": [
+        {
+          "path": "app/agent/AgentPageClient.tsx",
+          "startLine": 74,
+          "title": "Keep a keyboard-accessible way to advance past roles",
+          "onBuggy": false
+        }
+      ]
+    }
+  ]
+}
