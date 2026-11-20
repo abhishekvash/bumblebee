@@ -74,12 +74,33 @@ function splitFrontmatter(text: string): { data: unknown; body: string } {
 	return { data: parseYaml(m[1]!) ?? {}, body: m[2]! };
 }
 
+/**
+ * Dev/demo only: BB_DEV_CONFIG_DIR points at a local directory whose `.bumblebee/` replaces the base branch's, so a
+ * dry run can try checks on a repo that has none yet. Never set it on a server: config must come from base.
+ */
+async function devOverlay(): Promise<((path: string) => Promise<string | undefined>) | undefined> {
+	const dir = process.env.BB_DEV_CONFIG_DIR;
+	if (!dir) return undefined;
+	const { readFile } = await import("node:fs/promises");
+	const { join } = await import("node:path");
+	return (path: string) => readFile(join(dir, path), "utf8").catch(() => undefined);
+}
+
+async function devList(prefix: string): Promise<string[]> {
+	const dir = process.env.BB_DEV_CONFIG_DIR;
+	if (!dir) return [];
+	const { readdir } = await import("node:fs/promises");
+	const { join } = await import("node:path");
+	return (await readdir(join(dir, prefix)).catch(() => [] as string[])).map((f) => `${prefix}/${f}`);
+}
+
 export async function loadBaseConfig(mirror: string, baseSha: string): Promise<BaseConfig> {
 	const errors: string[] = [];
+	const dev = await devOverlay();
+	const read = async (path: string) =>
+		dev && path.startsWith(".bumblebee/") ? dev(path) : showFile(mirror, baseSha, path);
 	let config = RepoConfigSchema.parse({});
-	const rawConfig =
-		(await showFile(mirror, baseSha, ".bumblebee/config.yml")) ??
-		(await showFile(mirror, baseSha, ".bumblebee/config.yaml"));
+	const rawConfig = (await read(".bumblebee/config.yml")) ?? (await read(".bumblebee/config.yaml"));
 	if (rawConfig !== undefined) {
 		const parsed = RepoConfigSchema.safeParse(parseYaml(rawConfig) ?? {});
 		if (parsed.success) config = parsed.data;
@@ -89,9 +110,10 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 			);
 	}
 	const checks: CheckDef[] = [];
-	for (const file of await listTree(mirror, baseSha, ".bumblebee/checks")) {
+	const checkFiles = dev ? await devList(".bumblebee/checks") : await listTree(mirror, baseSha, ".bumblebee/checks");
+	for (const file of checkFiles) {
 		if (!file.endsWith(".md")) continue;
-		const text = await showFile(mirror, baseSha, file);
+		const text = await read(file);
 		if (text === undefined) continue;
 		const { data, body } = splitFrontmatter(text);
 		const fm = CheckFrontmatter.safeParse(data);
@@ -102,7 +124,7 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 		let ruleYaml: string | undefined;
 		if (fm.data.rule) {
 			const rulePath = fm.data.rule.startsWith("./") ? `.bumblebee/checks/${fm.data.rule.slice(2)}` : fm.data.rule;
-			ruleYaml = await showFile(mirror, baseSha, rulePath);
+			ruleYaml = await read(rulePath);
 			if (ruleYaml === undefined) errors.push(`${file}: rule file ${fm.data.rule} not found on base`);
 		}
 		checks.push({ ...fm.data, file, instructions: body.trim(), ...(ruleYaml !== undefined ? { ruleYaml } : {}) });
@@ -115,8 +137,8 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 	return {
 		config,
 		configErrors: errors,
-		reviewMd: await showFile(mirror, baseSha, ".bumblebee/review.md"),
-		learningsMd: await showFile(mirror, baseSha, ".bumblebee/learnings.md"),
+		reviewMd: await read(".bumblebee/review.md"),
+		learningsMd: await read(".bumblebee/learnings.md"),
 		checks,
 		ocrRuleJson: await showFile(mirror, baseSha, ".opencodereview/rule.json"),
 		scannerFiles,

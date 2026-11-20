@@ -51,12 +51,33 @@ async function main(): Promise<void> {
 		case "review": {
 			const pr = args.find((a) => !a.startsWith("--"));
 			if (!pr || !args.includes("--dry-run"))
-				throw new Error("usage: bumblebee review <owner/repo#n> --dry-run [--show-prompt] [--no-ai] [--json]");
+				throw new Error(
+					"usage: bumblebee review <owner/repo#n> --dry-run [--at <sha>] [--out <file.md>] [--show-prompt] [--no-ai] [--json]",
+				);
 			const { dryRun } = await import("./dryrun.ts");
+			const flag = (k: string) => (args.includes(k) ? args[args.indexOf(k) + 1] : undefined);
+			const at = flag("--at");
 			const { capture, result } = await dryRun(pr, {
 				showPrompt: args.includes("--show-prompt"),
 				noAi: args.includes("--no-ai"),
+				...(at ? { at } : {}),
 			});
+			const outFile = flag("--out");
+			if (outFile) {
+				const { writeFileSync } = await import("node:fs");
+				const md: string[] = [`# Bumblebee dry run: ${pr}${at ? ` at \`${at.slice(0, 10)}\`` : ""}`, ""];
+				for (const c of capture) {
+					if (c.event === "review") {
+						const r = c.data as { comments: { path: string; line: number; body: string }[] };
+						md.push(`## Inline comments (${r.comments.length})`, "");
+						for (const cm of r.comments)
+							md.push(`### \`${cm.path}:${cm.line}\``, "", cm.body.replace(/<!--.*?-->/g, "").trim(), "", "---", "");
+					}
+				}
+				for (const c of capture) if (c.event === "summary") md.push("## Sticky summary comment", "", String(c.data));
+				writeFileSync(outFile, md.join("\n"));
+				writeFileSync(outFile.replace(/\.md$/, ".json"), JSON.stringify({ result, capture }, null, 2));
+			}
 			if (args.includes("--json")) {
 				console.log(JSON.stringify({ result, capture }, null, 2));
 				return;

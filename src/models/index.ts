@@ -42,7 +42,11 @@ const SOL: readonly ModelRef[] = [
 
 export const ROLES: Record<Role, RoleSpec> = {
 	main: { chain: OPUS, thinking: "medium", label: "Opus · main review" },
-	design: { chain: ASTRA, thinking: "medium", label: "Astra · design review" },
+	design: {
+		chain: [{ provider: "openai-codex", modelId: process.env.BB_DESIGN_MODEL ?? "gpt-6.2-sol" }],
+		thinking: (process.env.BB_DESIGN_EFFORT as ModelThinkingLevel | undefined) ?? "high",
+		label: "Sol · design review",
+	},
 	verify: { chain: OPUS, thinking: "medium", label: "Opus · verifier" },
 	hunt: { chain: OPUS, thinking: "high", label: "Opus · hunter" },
 	consolidate: { chain: OPUS, thinking: "medium", label: "Opus · consolidator" },
@@ -65,7 +69,7 @@ export function roleFor(x: string | undefined, fallback: Role): Role {
 
 export async function createBumblebeeModels(config: Config): Promise<MutableModels> {
 	const models = createModels({ credentials: new FileCredentialStore(config.paths.credentials) });
-	models.setProvider(withAstra(openaiCodexProvider()));
+	models.setProvider(withNewerCodexModels(openaiCodexProvider()));
 	models.setProvider(openaiProvider());
 	models.setProvider(anthropicProvider());
 	try {
@@ -79,19 +83,24 @@ export async function createBumblebeeModels(config: Config): Promise<MutableMode
 }
 
 /**
- * pi-ai 1.5.2's Codex catalog predates gpt-6.2-astra (the backend serves it; native OCR uses it). Add it as a copy
- * of the gpt-6-astra entry so the subscription route can address it. No-op once the catalog has it.
+ * pi-ai 1.5.2's Codex catalog predates gpt-6.2-sol and gpt-6.2-astra (the backend serves both; native OCR uses them).
+ * Add each as a copy of its predecessor's entry so the subscription route can address it. No-op once the catalog has it.
  */
-function withAstra<P extends ReturnType<typeof openaiCodexProvider>>(p: P): P {
+const NEWER: readonly [id: string, template: string][] = [
+	["gpt-6.2-sol", "gpt-6.1-sol"],
+	[ASTRA_ID, "gpt-6-astra"],
+];
+function withNewerCodexModels<P extends ReturnType<typeof openaiCodexProvider>>(p: P): P {
 	const known = p.getModels();
-	if (known.some((m) => m.id === ASTRA_ID)) return p;
-	const tmpl = known.find((m) => m.id === "gpt-6-astra");
-	if (!tmpl) return p;
-	const extra = { ...tmpl, id: ASTRA_ID, name: ASTRA_ID };
+	const extra = NEWER.filter(([id]) => !known.some((m) => m.id === id)).flatMap(([id, tmpl]) => {
+		const t = known.find((m) => m.id === tmpl);
+		return t ? [{ ...t, id, name: id }] : [];
+	});
+	if (extra.length === 0) return p;
 	return {
 		...p,
-		getModels: () => [...p.getModels(), extra],
-		getAllModels: () => [...(p.getAllModels?.() ?? p.getModels()), extra],
+		getModels: () => [...p.getModels(), ...extra],
+		getAllModels: () => [...(p.getAllModels?.() ?? p.getModels()), ...extra],
 	} as P;
 }
 
