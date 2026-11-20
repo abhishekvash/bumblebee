@@ -97,6 +97,9 @@ EXPORT_RE = re.compile(
 )
 TAILWIND_RE = re.compile(r"^[a-z0-9:\-\[\]/.%!()]+(\s+[a-z0-9:\-\[\]/.%!()]+)+$")
 PY_DEF_RE = re.compile(r"^(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w*)")
+GO_FUNC_RE = re.compile(r"^func\s+(?:\(([^)]*)\)\s*)?([A-Za-z_]\w*)")
+GO_TYPE_RE = re.compile(r"^type\s+([A-Za-z_]\w*)")
+EXTRACT_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".py", ".go")
 LITERAL_RE = re.compile(r"""(["'`])((?:(?!\1)[^\\\n]|\\.){12,}?)\1""")
 
 
@@ -193,13 +196,26 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict | None = None) -> str
     return p.stdout
 
 
+def inside(repo: Path, p: Path) -> Path | None:
+    """`p` resolved (symlinks followed), or None when it leaves `repo`. Paths here can come from the model or the PR."""
+    try:
+        r = (repo / p).resolve()
+        r.relative_to(repo.resolve())
+        return r
+    except (ValueError, OSError):
+        return None
+
+
 def read_range(repo: Path, spec: str) -> str:
     """FILE:START-END -> text."""
     m = re.match(r"^(.+?):(\d+)-(\d+)$", spec)
     if not m:
         sys.exit(f"bad range spec: {spec} (want FILE:START-END)")
     path, a, b = m.group(1), int(m.group(2)), int(m.group(3))
-    lines = (repo / path).read_text(errors="replace").splitlines()
+    f = inside(repo, Path(path))
+    if f is None or not f.is_file():
+        sys.exit(f"not a file inside the repository: {path}")
+    lines = f.read_text(errors="replace").splitlines()
     return "\n".join(lines[a - 1 : b])
 
 
@@ -246,7 +262,11 @@ def cmd_triage_diff(a) -> dict:
         ans = jev(key, state, question_set("diff-triage"), "diff-triage")
     except RuntimeError as e:
         return {"tier": "full", "reason": f"jev unavailable: {e}", "added_exports": len(added_exports), "hunks": len(hunks)}
-    s = val(ans, "structure")
+    st = ans.get("structure") or {}
+    if not isinstance(st.get("score"), (int, float)) or not 0 <= float(st["score"]) <= 2:
+        # a reply without a usable structure score must not skip review
+        return {"tier": "full", "reason": "jev returned no structure score", "added_exports": len(added_exports), "hunks": len(hunks)}
+    s = float(st["score"])
     tier = "skip" if s < tiers["light_max"] else "light" if s < tiers["full_min"] else "full"
     if val(ans, "new_abstraction") >= 0.6 and tier != "full":
         tier = "full"
@@ -300,15 +320,18 @@ def cmd_extract(a) -> dict:
     repo = Path(a.repo).resolve()
     files: list[Path] = []
     for p in a.new:
-        pp = repo / p
+        pp = inside(repo, Path(p))
+        if pp is None:
+            continue
         if pp.is_dir():
-            files += [f for f in pp.rglob("*") if f.suffix in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".py") and "node_modules" not in f.parts]
-        elif pp.exists():
+            files += [r for f in pp.rglob("*") if f.suffix in EXTRACT_SUFFIXES and "node_modules" not in f.parts and (r := inside(repo, f)) and r.is_file()]
+        elif pp.is_file():
             files.append(pp)
+    files = list(dict.fromkeys(files))
     symbols, literals = [], {}
     for f in sorted(files):
         rel = str(f.relative_to(repo))
-        if re.search(r"\.(test|spec)\.[jt]sx?$|_test\.py$|(^|/)tests?/", rel):
+        if re.search(r"\.(test|spec)\.[jt]sx?$|_test\.(py|go)$|(^|/)tests?/", rel):
             continue
         lines = f.read_text(errors="replace").splitlines()
         ends = symbol_ends(f, lines)
@@ -318,6 +341,17 @@ def cmd_extract(a) -> dict:
             if not m and f.suffix == ".py":
                 m = PY_DEF_RE.match(line)
                 kind, name = ("def", m.group(1)) if m else (None, None)
+            if not m and f.suffix == ".go":
+                m = GO_TYPE_RE.match(line)
+                if m:
+                    kind, name = "type", m.group(1)
+                else:
+                    m = GO_FUNC_RE.match(line)
+                    if m:
+                        kind, name = "func", m.group(2)
+                        recv = re.sub(r"\[.*\]|\*", "", (m.group(1) or "").split()[-1]) if (m.group(1) or "").split() else ""
+                        if recv:  # method: qualify by receiver type so ids stay unique
+                            name = f"{recv}.{name}"
             if m:
                 end = ends.get(i, i)  # full extent, so self-hit filtering covers the whole symbol
                 symbols.append({
@@ -369,20 +403,25 @@ def indexable(path: Path) -> bool:
 
 
 def iter_source_files(repo: Path, roots: list[str], excludes: list[str]):
+    """Regular source files under `roots`, minus excludes; symlinks are followed only when they stay inside `repo`."""
+    repo = repo.resolve()
+    seen: set[Path] = set()
     for r in roots:
-        base = repo / r
-        if base.is_file():
-            yield base; continue
-        for f in base.rglob("*"):
-            if not f.is_file():
+        base = inside(repo, Path(r))
+        if base is None:
+            continue
+        for f in [base] if base.is_file() else base.rglob("*"):
+            real = inside(repo, f)
+            if real is None or real in seen or not real.is_file():
                 continue
-            rel = str(f.relative_to(repo))
+            rel = str(f.relative_to(repo)) if f.is_relative_to(repo) else str(real.relative_to(repo))
             if is_source(rel) and not is_excluded(rel, excludes):
-                yield f
+                seen.add(real)
+                yield real
 
 
 def chunk_file(repo: Path, f: Path) -> list[dict]:
-    rel = str(f.relative_to(repo))
+    rel = str(f.relative_to(repo.resolve()))
     try:
         lines = f.read_text(errors="replace").splitlines()
     except Exception:
@@ -410,17 +449,22 @@ def native_search(queries: list[dict], roots: list[str], excludes: list[str], re
     chunks = [c for f in iter_source_files(repo, roots, excludes) for c in chunk_file(repo, f)]
     sents = [(q["id"], q["sentence"]) for q in queries]
     if not chunks or not sents:
-        return {q["id"]: [] for q in queries}, {"chunks": len(chunks), "calls": 0}
-    per_call = max(1, min(8, max_questions // len(sents)))
-    batches = [chunks[i : i + per_call] for i in range(0, len(chunks), per_call)]
+        return {q["id"]: [] for q in queries}, {"chunks": len(chunks), "calls": 0, "errors": []}
+    # questions per request = chunks × sentences ≤ max_questions: split along both axes
+    sent_groups = [list(enumerate(sents))[i : i + max_questions] for i in range(0, len(sents), max_questions)]
+    batches = []
+    for group in sent_groups:
+        per_call = max(1, min(8, max_questions // len(group)))
+        batches += [(chunks[i : i + per_call], group) for i in range(0, len(chunks), per_call)]
     out: dict[str, list] = {q["id"]: [] for q in queries}
     errors: list[str] = []
 
-    def one(batch):
+    def one(job):
+        batch, group = job
         state = {f"c{i}": c["text"] for i, c in enumerate(batch)}
         qs = {}
         for i in range(len(batch)):
-            for si, (_, sent) in enumerate(sents):
+            for si, (_, sent) in group:
                 qs[f"c{i}_s{si}"] = {"type": "noul", "instructions": f"The code in c{i} {sent[0].lower() + sent[1:]}"}
         try:
             ans = jev(key, state, qs, "native-search")
@@ -428,7 +472,7 @@ def native_search(queries: list[dict], roots: list[str], excludes: list[str], re
             errors.append(str(e)[:120]); return []
         hits = []
         for i, c in enumerate(batch):
-            for si, (qid, _) in enumerate(sents):
+            for si, (qid, _) in group:
                 p = val(ans, f"c{i}_s{si}")
                 if p >= threshold:
                     hits.append((qid, {**c, "p": round(p, 2), "via": "jev"}))
@@ -441,7 +485,7 @@ def native_search(queries: list[dict], roots: list[str], excludes: list[str], re
     for qid, q in ((q["id"], q) for q in queries):
         out[qid] = [h for h in out[qid] if not (q.get("file") and h["file"] == q["file"] and not (h["end"] < q.get("start", 0) or h["start"] > q.get("end", 10**9)))]
         out[qid].sort(key=lambda h: -h["p"])
-    return out, {"chunks": len(chunks), "calls": len(batches), "per_call": per_call, "errors": errors}
+    return out, {"chunks": len(chunks), "calls": len(batches), "errors": errors}
 
 
 # ---------- search (jgrep) ----------
@@ -450,9 +494,12 @@ SEARCH_ERRORS: list[str] = []
 
 
 def jgrep_search(sentence: str, roots: list[str], repo: Path, key: str, threshold: float) -> list[dict]:
+    """`roots`: the files to scan (already filtered by excludes), so excluded source never reaches Jev."""
+    if not roots:
+        return []  # jgrep would scan the whole working directory
     """Sequential, rate-limited. jgrep exits 2 on partial failure and still prints hits; retry once then keep what came back."""
     env = {**os.environ, "TYPESAFE_API_KEY": key}
-    cmd = ["jgrep", "--json", "-t", str(threshold), "--concurrency", "4", "--rate", "6", "--retries", "6", sentence, *roots]
+    cmd = ["jgrep", "--json", "-t", str(threshold), "--concurrency", "4", "--rate", "6", "--retries", "6", "--", sentence, *roots]
     for attempt in range(2):
         try:
             p = subprocess.run(cmd, cwd=repo, env=env, capture_output=True, text=True, timeout=180)
@@ -482,7 +529,7 @@ def ck_mirror(repo: Path, build: bool = False) -> Path:
     so the reviewed repo stays untouched. Paths inside the mirror match repo-relative paths.
     Without build=True, a missing index for a large repo is an error rather than a long inline build."""
     listed = run(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=repo).split("\0")
-    want = {rel for rel in listed if rel and is_source(rel) and (repo / rel).is_file() and indexable(repo / rel)}
+    want = {rel for rel in listed if rel and is_source(rel) and (f := inside(repo, Path(rel))) and f.is_file() and indexable(f)}
     mirror = CK_CACHE / sha(str(repo).encode())
     if not build and not (mirror / ".ck").exists() and len(want) > CK_INLINE_MAX:
         raise RuntimeError(
@@ -574,9 +621,9 @@ def rg_literal(lit: str, roots: list[str], repo: Path, word: bool = False) -> li
         pat, fixed = lit, True
     w = ["-w"] if word else []
     if RG:
-        cmd = [RG, "-n", "--no-heading", "--color", "never"] + w + (["-F"] if fixed else []) + ["--", pat, *roots]
+        cmd = [RG, "-n", "--with-filename", "--no-heading", "--color", "never"] + w + (["-F"] if fixed else []) + ["--", pat, *roots]
     else:
-        cmd = ["grep", "-rn", "--exclude-dir=node_modules", "-I"] + w + (["-F"] if fixed else ["-E"]) + ["--", pat, *roots]
+        cmd = ["grep", "-rnH", "--exclude-dir=node_modules", "-I"] + w + (["-F"] if fixed else ["-E"]) + ["--", pat, *roots]
     out = run(cmd, cwd=repo)
     hits = []
     for line in out.splitlines():
@@ -620,6 +667,13 @@ def run_search(a) -> dict:
         out["_meta"] = {**meta, "engine": "jev", "degraded": bool(meta["errors"])}
         if meta["errors"]:
             out["_errors"] = meta["errors"]
+            # keep partial Jev hits and add the documented lexical fallback on symbol names
+            for q in queries:
+                name = q.get("symbol") or ""
+                if len(name) < 4 or name.lower() in GENERIC_NAMES:
+                    continue
+                lex = [h for h in rg_literal(name, roots, repo, word=True) if not is_excluded(h["file"], excludes) and h["file"] != q.get("file")]
+                out[q["id"]] = sorted(out.get(q["id"], []) + lex[:RG_SYMBOL_MAX], key=lambda h: -h["p"])
         if a.literals:
             lits = json.loads(Path(a.literals).read_text())
             lit_hits = []
@@ -648,12 +702,15 @@ def run_search(a) -> dict:
         semantic = bool(key and shutil.which("jgrep"))
 
     rg_skipped, rg_truncated = [], {}
+    # jgrep reads whatever it is given: hand it only allowed, contained source files
+    repo_r = repo.resolve()
+    jgrep_files = [str(f.relative_to(repo_r)) for f in iter_source_files(repo, roots, excludes)] if semantic and engine != "ck" else []
 
     def one(q):
         hits = []
         before = len(SEARCH_ERRORS)
         if semantic:
-            found = ck_search(q["sentence"], mirror, a.topk) if engine == "ck" else jgrep_search(q["sentence"], roots, repo, key, a.threshold)
+            found = ck_search(q["sentence"], mirror, a.topk) if engine == "ck" else jgrep_search(q["sentence"], jgrep_files, repo, key, a.threshold)
             for h in found:
                 if is_excluded(h["file"], excludes) or not under_roots(h["file"], roots) or is_boilerplate(h.get("text", "")):
                     continue
@@ -849,8 +906,8 @@ def cmd_ask_files(a) -> dict:
     qs = question_set("file-triage")
 
     def one(path):
-        p = repo / path
-        if not p.exists():
+        p = inside(repo, Path(path))
+        if p is None or not p.is_file():
             return path, {"error": "missing"}
         content = p.read_text(errors="replace")[:12000]
         ans = jev(key, {"symbol": a.symbol, "signature": signature, "file": content}, qs, "file-triage")

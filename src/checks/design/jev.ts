@@ -60,10 +60,13 @@ export class Jev {
 	readonly #models: MutableModels;
 	readonly #log: JevLog;
 	readonly #enabled: boolean;
+	readonly #apiKey: string | undefined;
+	/** `apiKey`: the resolved key (services().config.TYPESAFE_API_KEY covers TYPESAFE_API_KEY_FILE). */
 	constructor(models: MutableModels, log: JevLog = () => undefined, apiKey = process.env.TYPESAFE_API_KEY) {
 		this.#models = models;
 		this.#log = log;
 		this.#enabled = !!apiKey;
+		this.#apiKey = apiKey || undefined;
 		if (this.#enabled && !models.getProvider("typesafe")) models.setProvider(typesafeProvider());
 	}
 
@@ -75,10 +78,14 @@ export class Jev {
 		const model = this.#models.getModelOfType("classifier", "typesafe", process.env.TYPESAFE_MODEL ?? "jev-latest");
 		if (!model) throw new Error("typesafe classifier model jev-latest not in catalog");
 		for (let attempt = 0; ; attempt++) {
-			const r = await this.#models.classify(model, {
-				state: state as never,
-				questions: { ...questions(set), ...override } as never,
-			});
+			const r = await this.#models.classify(
+				model,
+				{
+					state: state as never,
+					questions: { ...questions(set), ...override } as never,
+				},
+				this.#apiKey ? { apiKey: this.#apiKey } : {},
+			);
 			if (r.stopReason === "stop") {
 				this.#log({ set, answers: r.answers as Answers });
 				return r.answers as Answers;
@@ -119,7 +126,17 @@ export class Jev {
 		} catch (e) {
 			return { tier: "full", reason: `jev unavailable: ${(e as Error).message}` };
 		}
-		const s = val(a, "structure");
+		// a stop without a usable structure score must not skip review: take the conservative tier
+		const st = a.structure;
+		if (
+			st?.type !== "score" ||
+			typeof st.score !== "number" ||
+			!Number.isFinite(st.score) ||
+			st.score < 0 ||
+			st.score > 2
+		)
+			return { tier: "full", reason: "jev returned no structure score" };
+		const s = st.score;
 		let tier: "skip" | "light" | "full" = s < Q._tiers.light_max ? "skip" : s < Q._tiers.full_min ? "light" : "full";
 		if (val(a, "new_abstraction") >= 0.6 && tier !== "full") tier = "full";
 		return { tier, structure: +s.toFixed(2), new_abstraction: +val(a, "new_abstraction").toFixed(2) };

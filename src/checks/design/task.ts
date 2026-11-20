@@ -12,8 +12,9 @@
  * no-key fallback); without an index the sweep is "degraded" (rg-only) and says so.
  */
 import { execFile } from "node:child_process";
-import { existsSync, promises as fs } from "node:fs";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { promises as fs } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { Context } from "@earendil-works/chord/context";
 import { type ConversationId, configure, defineExtension, defineTool, type Tx } from "@earendil-works/pi-durable";
@@ -23,7 +24,7 @@ import { untrusted } from "../../agents/prompts.ts";
 import { RetryLater } from "../../agents/subagent.ts";
 import { bindReviewer, grepTool, listFilesTool, readFileTool, unbindReviewer } from "../../agents/tools.ts";
 import { commitValue } from "../../durable/util.ts";
-import { git } from "../../git/workspace.ts";
+import { git, isAncestor, showFile } from "../../git/workspace.ts";
 import { buildSnapshot, loadSnapshot, search } from "../../index/embed.ts";
 import { fitDiff } from "../../review/diff-budget.ts";
 import type { Finding } from "../../review/finding.ts";
@@ -43,7 +44,9 @@ async function jev(args: string[], cwd: string): Promise<unknown> {
 		env: {
 			PATH: process.env.PATH ?? "/usr/bin:/bin",
 			HOME: process.env.HOME ?? "/tmp",
-			TYPESAFE_API_KEY: process.env.TYPESAFE_API_KEY ?? "",
+			TYPESAFE_API_KEY: services().config.TYPESAFE_API_KEY ?? "",
+			...(process.env.TYPESAFE_MODEL ? { TYPESAFE_MODEL: process.env.TYPESAFE_MODEL } : {}),
+			...(process.env.TYPESAFE_BASE_URL ? { TYPESAFE_BASE_URL: process.env.TYPESAFE_BASE_URL } : {}),
 			BB_JEV_QUESTIONS: join(DIR, "jev-questions.json"),
 			DESIGN_REVIEW_CACHE: join(services().config.BB_DATA_DIR, "jev-cache"),
 		},
@@ -51,11 +54,15 @@ async function jev(args: string[], cwd: string): Promise<unknown> {
 	return JSON.parse(stdout);
 }
 
+type Hit = { file: string; start: number; end: number; p: number; via: string; text: string };
 type Binding = {
 	worktree: string;
+	mirror: string;
 	snapshotDir: string;
 	degraded: string | null;
 	scratch: string;
+	/** design_search results by query id, merged across calls (also persisted to scratch/hits.json). */
+	hits: Map<string, Hit[]>;
 	result?: { report: string; findings: DesignFinding[] };
 };
 type DesignFinding = {
@@ -93,23 +100,32 @@ const searchTool = defineTool({
 	replay: "safe",
 	execute: async (args, api) => {
 		const b = designBindings.get(api.conversationId as number)!;
-		const result: Record<string, { file: string; start: number; end: number; p: number; via: string; text: string }[]> =
-			{};
+		const result: Record<string, Hit[]> = {};
 		const snap = await loadSnapshot(b.snapshotDir).catch(() => undefined);
+		let semanticError: string | undefined;
 		if (snap) {
-			const excl = args.queries
-				.filter((q) => q.file && q.start && q.end)
-				.map((q) => ({ path: q.file!, start: q.start!, end: q.end! }));
-			const hits = await search(
-				snap,
-				args.queries.map((q) => q.sentence),
-				15,
-				excl,
-			);
-			for (const [i, q] of args.queries.entries()) {
-				result[q.id] = await Promise.all(
-					hits[i]!.map(async (h) => ({ ...h, via: "ck", text: await readRange(b.worktree, h.file, h.start, h.end) })),
+			try {
+				const hits = await search(
+					snap,
+					args.queries.map((q) => ({
+						sentence: q.sentence,
+						self: q.file && q.start && q.end ? { path: q.file, start: q.start, end: q.end } : undefined,
+					})),
+					15,
 				);
+				for (const [i, q] of args.queries.entries()) {
+					// candidate text from the indexed revision the offsets belong to, not the PR checkout
+					result[q.id] = await Promise.all(
+						hits[i]!.map(async (h) => ({
+							...h,
+							via: "ck",
+							text: await blobRange(b.mirror, snap.sha, h.file, h.start, h.end),
+						})),
+					);
+				}
+			} catch (e) {
+				semanticError = `semantic search failed: ${(e as Error).message.slice(0, 200)}`;
+				b.degraded = b.degraded ? `${b.degraded}; ${semanticError}` : semanticError;
 			}
 		}
 		const lit: string[] = [];
@@ -124,7 +140,10 @@ const searchTool = defineTool({
 				/* no matches */
 			}
 		}
-		await fs.writeFile(join(b.scratch, "hits.json"), JSON.stringify(result));
+		for (const [id, hs] of Object.entries(result)) b.hits.set(id, hs);
+		const tmp = join(b.scratch, `hits.json.${randomUUID()}.tmp`);
+		await fs.writeFile(tmp, JSON.stringify(Object.fromEntries(b.hits)));
+		await fs.rename(tmp, join(b.scratch, "hits.json"));
 		const summary = Object.fromEntries(
 			Object.entries(result).map(([id, hs]) => [
 				id,
@@ -135,7 +154,7 @@ const searchTool = defineTool({
 			output: [
 				{
 					type: "text",
-					text: `${snap ? "" : `DEGRADED SWEEP: ${b.degraded ?? "no similarity index for this repo yet"}; only literal grep ran.\n`}${JSON.stringify(summary, null, 1)}${lit.length ? `\n\nLiteral matches:\n${lit.join("\n\n")}` : ""}`,
+					text: `${snap && !semanticError ? "" : `DEGRADED SWEEP: ${semanticError ?? b.degraded ?? "no similarity index for this repo yet"}; only literal grep ran.\n`}${JSON.stringify(summary, null, 1)}${lit.length ? `\n\nLiteral matches:\n${lit.join("\n\n")}` : ""}`,
 				},
 			],
 		};
@@ -150,15 +169,34 @@ const screenTool = defineTool({
 	replay: "safe",
 	execute: async (args, api) => {
 		const b = designBindings.get(api.conversationId as number)!;
-		const all = JSON.parse(await fs.readFile(join(b.scratch, "hits.json"), "utf8").catch(() => "{}")) as Record<
-			string,
-			unknown[]
-		>;
-		const hitsFile = join(b.scratch, `hits-${args.id.replace(/\W/g, "_")}.json`);
-		await fs.writeFile(hitsFile, JSON.stringify(all[args.id] ?? []));
-		const out = await jev(["screen", "--new-code", args.newCode, "--hits", hitsFile], b.worktree).catch((e: Error) => ({
-			error: e.message,
-		}));
+		if (b.hits.size === 0) {
+			const saved = JSON.parse(await fs.readFile(join(b.scratch, "hits.json"), "utf8").catch(() => "{}")) as Record<
+				string,
+				Hit[]
+			>;
+			for (const [id, hs] of Object.entries(saved)) b.hits.set(id, hs);
+		}
+		const hits = b.hits.get(args.id);
+		if (!hits)
+			return {
+				output: [
+					{ type: "text", text: JSON.stringify({ error: `unknown query id ${args.id}: run design_search first` }) },
+				],
+			};
+		let out: unknown;
+		if (process.env.BB_JEV_IMPL === "py") {
+			const hitsFile = join(b.scratch, `hits-${args.id.replace(/\W/g, "_")}.json`);
+			await fs.writeFile(hitsFile, JSON.stringify(hits));
+			out = await jev(["screen", "--new-code", args.newCode, "--hits", hitsFile], b.worktree).catch((e: Error) => ({
+				error: e.message,
+			}));
+		} else
+			out = await screenWithPort(b.worktree, args.newCode, hits).catch((e: Error) => ({
+				new_code: args.newCode,
+				screened: false,
+				reason: `jev unavailable: ${e.message.slice(0, 200)}`,
+				ranked: hits.slice(0, 3).map((h) => ({ ...h, tier: "review" })),
+			}));
 		return { output: [{ type: "text", text: JSON.stringify(out).slice(0, 20_000) }] };
 	},
 });
@@ -183,7 +221,13 @@ const submitTool = defineTool({
 	}),
 	execute: async (args, api) => {
 		const b = designBindings.get(api.conversationId as number);
-		if (b) b.result = { report: args.report, findings: args.findings.slice(0, 7) as DesignFinding[] };
+		if (b) {
+			b.result = { report: args.report, findings: args.findings.slice(0, 7) as DesignFinding[] };
+			// durable before acknowledging: a restart after the conversation finishes reloads it (see designArea)
+			const tmp = join(b.scratch, `result.json.${randomUUID()}.tmp`);
+			await fs.writeFile(tmp, JSON.stringify(b.result));
+			await fs.rename(tmp, join(b.scratch, "result.json"));
+		}
 		return { output: [{ type: "text", text: "submitted" }], control: { terminate: true } };
 	},
 });
@@ -204,16 +248,32 @@ async function screenWithPort(
 ) {
 	const m = /^(.*):(\d+)-(\d+)$/.exec(newCode);
 	const code = m ? await readRange(root, m[1]!, Number(m[2]), Number(m[3])) : newCode;
-	return new Jev(services().models).screen(code, hits);
+	return new Jev(services().models, undefined, services().config.TYPESAFE_API_KEY).screen(code, hits);
 }
 
-async function readRange(root: string, path: string, start: number, end: number): Promise<string> {
-	const t = await fs.readFile(join(root, path), "utf8").catch(() => "");
-	return t
+const sliceRange = (t: string, start: number, end: number) =>
+	t
 		.split("\n")
 		.slice(start - 1, end)
 		.join("\n")
 		.slice(0, 1500);
+
+/** A range of a worktree file. Model-supplied paths: only regular files that resolve inside the worktree. */
+async function readRange(root: string, path: string, start: number, end: number): Promise<string> {
+	try {
+		const base = await fs.realpath(root);
+		const real = await fs.realpath(resolve(base, path));
+		const rel = relative(base, real);
+		if (!rel || rel.startsWith("..") || isAbsolute(rel) || !(await fs.stat(real)).isFile()) return "";
+		return sliceRange(await fs.readFile(real, "utf8"), start, end);
+	} catch {
+		return "";
+	}
+}
+
+/** A range of a file at `sha` in the mirror (the indexed revision). */
+async function blobRange(mirror: string, sha: string, path: string, start: number, end: number): Promise<string> {
+	return sliceRange((await showFile(mirror, sha, path)) ?? "", start, end);
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: runtime generics
@@ -226,7 +286,12 @@ type DesignOutcome = {
 };
 
 export async function runDesignCheck(runtime: RT, p: Prepared, context: Context): Promise<DesignOutcome> {
+	// the repo opted out of AI: no classifier, embedding or model calls
+	if (!p.base.config.ai) return { status: "disabled", detail: "ai: false in repo config", findings: [] };
 	const s = services();
+	const isSource = (f: string) => /\.(ts|tsx|js|jsx|mjs|py|go)$/.test(f);
+	const files = p.deltaPaths.filter(isSource);
+	if (files.length === 0) return { status: "skipped", detail: "no source files changed", findings: [] };
 	const snapshotDir = join(s.config.paths.index, p.repo.replace("/", "__"));
 	// 1. triage on the PR diff (jev.py runs in the worktree: base...HEAD)
 	const triage: { tier: string; structure?: number; reason?: string } =
@@ -235,26 +300,33 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 					tier: "full",
 					reason: e.message,
 				}))) as { tier: string; structure?: number; reason?: string })
-			: await new Jev(s.models).triage(
+			: await new Jev(s.models, undefined, s.config.TYPESAFE_API_KEY).triage(
 					await git(p.mirror, ["diff", "--stat", `${p.mergeBase}..${p.headSha}`]),
 					await git(p.mirror, ["diff", "-U0", `${p.mergeBase}..${p.headSha}`]),
 				);
 	if (triage.tier === "skip")
 		return { status: "skipped", detail: `skipped by triage (structure ${triage.structure ?? "?"})`, findings: [] };
-	// 2. ensure an index exists (lazy first build of the default branch; later refreshes run on push)
+	// 2. ensure the index is of the current default branch (built lazily; incremental thanks to the vector cache).
+	// For a non-stacked PR the base branch is the default branch and `baseSha` its tip; a stacked PR keeps whatever
+	// default-branch snapshot exists (Prepared does not carry the default branch's SHA).
 	let degraded: string | null = null;
-	if (!existsSync(join(snapshotDir, "current"))) {
-		if (!process.env.OPENAI_API_KEY) degraded = "OPENAI_API_KEY not set";
-		else {
-			const head = (
-				await git(p.mirror, ["rev-parse", "refs/bb/base/" + (await baseRefName(p))]).catch(() => p.mergeBase)
-			).trim();
-			await buildSnapshot(p.mirror, head, snapshotDir, { cacheDir: join(s.config.paths.index, "cache") }).catch(
-				(e: Error) => {
-					degraded = `index build failed: ${e.message.slice(0, 200)}`;
-				},
-			);
-		}
+	const current = (await fs.readFile(join(snapshotDir, "current"), "utf8").catch(() => "")).trim();
+	const want = p.stackedOn ? (current ? undefined : p.mergeBase) : p.baseSha;
+	// only move forward: a review of a PR on an older base must not roll the shared index back
+	const target =
+		want && want !== current && (!current || (await isAncestor(p.mirror, current, want).catch(() => false)))
+			? want
+			: undefined;
+	if (target) {
+		if (!process.env.OPENAI_API_KEY) degraded = current ? null : "OPENAI_API_KEY not set";
+		else
+			await buildSnapshot(p.mirror, target, snapshotDir, {
+				cacheDir: join(s.config.paths.index, "cache"),
+				signal: runtime.signal,
+			}).catch((e: Error) => {
+				if (runtime.signal.aborted) throw e;
+				degraded = `index ${current ? "refresh" : "build"} failed: ${e.message.slice(0, 200)}`;
+			});
 	}
 	// 3. design reviewer subagent(s): one per review area on big PRs, so a large change gets focused structural review
 	const pick = await s.admission.pick("design");
@@ -264,9 +336,6 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 	}
 	const model = pick.model;
 	const thinking = pick.thinking;
-	const isSource = (f: string) => /\.(ts|tsx|js|jsx|mjs|py|go)$/.test(f);
-	const files = p.deltaPaths.filter(isSource);
-	if (files.length === 0) return { status: "skipped", detail: "no source files changed", findings: [] };
 	const areas = (
 		p.areas && p.areas.areas.length > 1 ? p.areas.areas : [{ name: "the whole change", paths: files, lines: 0 }]
 	)
@@ -274,7 +343,13 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 		.filter((a) => a.paths.length > 0);
 	const persona = await fs.readFile(join(DIR, "persona.md"), "utf8");
 	const principles = await fs.readFile(join(DIR, "principles.md"), "utf8");
-	const results: { name: string; result?: { report: string; findings: DesignFinding[] }; error?: string }[] = [];
+	const results: {
+		name: string;
+		result?: { report: string; findings: DesignFinding[] };
+		error?: string;
+		/** e.g. a semantic search failure inside this area's sweep */
+		degraded?: string | null;
+	}[] = [];
 	const queue = areas.map((area, i) => ({ area, i }));
 	await Promise.all(
 		Array.from({ length: Math.min(Number(process.env.BB_DESIGN_PARALLEL ?? 3), queue.length) }, async () => {
@@ -285,6 +360,8 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 		const scratch = join(p.worktree, "..", `${p.worktree.split("/").pop()}.design-${i}`);
 		await fs.mkdir(scratch, { recursive: true });
 		const memoKey = areas.length > 1 ? `design:conv:${i}` : "design:conv";
+		const done = (await runtime.memo(`${memoKey}:result`, context)) as Binding["result"] | undefined;
+		if (done) return { name: area.name, result: done };
 		const conversationId =
 			(await runtime.memo(memoKey, context)) ??
 			(await runtime.memo(
@@ -308,11 +385,19 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 				),
 				context,
 			));
-		const binding: Binding = { worktree: p.worktree, snapshotDir, degraded, scratch };
+		const binding: Binding = {
+			worktree: p.worktree,
+			mirror: p.mirror,
+			snapshotDir,
+			degraded,
+			scratch,
+			hits: new Map(),
+		};
 		designBindings.set(conversationId as number, binding);
 		bindReviewer(conversationId as number, p.worktree);
 		try {
 			const diff = await git(p.mirror, [
+				"--literal-pathspecs",
 				"diff",
 				"--no-color",
 				"-M",
@@ -350,9 +435,14 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 				},
 				runtime.signal,
 			);
-			return binding.result
-				? { name: area.name, result: binding.result }
-				: { name: area.name, error: "ended without submit_design" };
+			// a rerun after a restart finds the request already answered: the submission was saved before it was acked
+			binding.result ??= await fs
+				.readFile(join(scratch, "result.json"), "utf8")
+				.then((t) => JSON.parse(t) as Binding["result"])
+				.catch(() => undefined);
+			if (!binding.result) return { name: area.name, error: "ended without submit_design" };
+			await runtime.memo(`${memoKey}:result`, binding.result, context);
+			return { name: area.name, result: binding.result, degraded: binding.degraded };
 		} catch (e) {
 			if (runtime.signal.aborted || e instanceof RetryLater) throw e;
 			return { name: area.name, error: (e as Error).message.slice(0, 200) };
@@ -393,7 +483,7 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 			: ok[0]!.result!.report;
 	const failed = results.filter((r) => !r.result);
 	const notes = [
-		degraded,
+		...new Set([degraded, ...results.map((r) => r.degraded)].filter(Boolean)),
 		failed.length ? `${failed.length}/${results.length} area(s) failed: ${failed.map((f) => f.name).join(", ")}` : null,
 	]
 		.filter(Boolean)
@@ -404,9 +494,4 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 		...(notes ? { detail: notes } : {}),
 		findings,
 	};
-}
-
-async function baseRefName(p: Prepared): Promise<string> {
-	const refs = await git(p.mirror, ["for-each-ref", "--format=%(refname)", "refs/bb/base/"]).catch(() => "");
-	return refs.split("\n").find(Boolean)?.replace("refs/bb/base/", "") ?? "main";
 }
