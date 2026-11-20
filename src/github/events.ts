@@ -42,6 +42,8 @@ export type BbEvent =
 			readonly author: string;
 			readonly authorIsBot: boolean;
 			readonly command: Command;
+			/** Where the command was written: an issue comment or an inline review comment (reaction endpoint differs). */
+			readonly source?: "issue" | "review";
 	  }
 	| {
 			readonly type: "thread_reply";
@@ -57,7 +59,8 @@ export type BbEvent =
 	| { readonly type: "push_default"; readonly installationId: number; readonly repo: string; readonly sha: string }
 	| { readonly type: "ignore"; readonly reason: string };
 
-const BOT_LOGINS = /\[bot\]$|^(dependabot|renovate|github-actions)/i;
+// App bots end in [bot]; the rest are exact legacy machine-user logins (a prefix would catch e.g. "renovate-fan")
+const BOT_LOGINS = /\[bot\]$|^(dependabot|dependabot-preview|renovate|github-actions)$/i;
 export const isBotUser = (u: { login?: string; type?: string } | null | undefined): boolean =>
 	!!u && (u.type === "Bot" || BOT_LOGINS.test(u.login ?? ""));
 
@@ -83,12 +86,37 @@ function snapshot(installationId: number, payload: Json): PrSnapshot {
 	};
 }
 
-/** Parse `@bumblebee <verb> ...` (first matching line). Returns undefined when the bot isn't addressed. */
+/** Lines that are live text: outside fenced code blocks and Markdown quotes. */
+function liveLines(body: string): string[] {
+	const out: string[] = [];
+	let fence: string | null = null;
+	for (const l of body.split("\n")) {
+		const f = /^\s*(`{3,}|~{3,})/.exec(l)?.[1];
+		if (f && (fence === null || f.startsWith(fence))) {
+			fence = fence === null ? f : null;
+			continue;
+		}
+		if (fence === null && !/^\s*>/.test(l)) out.push(l);
+	}
+	return out;
+}
+
+/**
+ * Parse `@bumblebee <verb> ...` (first matching line outside quotes and code; the mention must end at a word
+ * boundary that isn't `-`, so `@bumblebee-dev` doesn't match). Returns undefined when the bot isn't addressed.
+ */
 export function parseCommand(body: string, mention: string): Command | undefined {
 	const escaped = mention.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	const line = body.split("\n").find((l) => new RegExp(`(^|\\s)${escaped}\\b`, "i").test(l));
-	if (!line) return undefined;
-	const rest = line.slice(line.toLowerCase().indexOf(mention.toLowerCase()) + mention.length).trim();
+	const re = new RegExp(`(^|\\s)${escaped}(?![\\w-])`, "i");
+	let rest: string | undefined;
+	for (const l of liveLines(body)) {
+		const m = re.exec(l);
+		if (m) {
+			rest = l.slice(m.index + m[0].length).trim();
+			break;
+		}
+	}
+	if (rest === undefined) return undefined;
 	const [verb = "", ...args] = rest.split(/\s+/);
 	switch (verb.toLowerCase()) {
 		case "review":
@@ -158,6 +186,7 @@ export function normalize(
 				author,
 				authorIsBot: isBotUser(payload.comment.user),
 				command,
+				source: "issue",
 			};
 		}
 		case "pull_request_review_comment": {
@@ -167,20 +196,21 @@ export function normalize(
 			const [owner, repo] = (payload.repository.full_name as string).split("/") as [string, string];
 			const pr = prKey(owner, repo, payload.pull_request.number);
 			const inReplyTo = payload.comment.in_reply_to_id as number | undefined;
-			if (inReplyTo === undefined) {
-				const command = parseCommand(payload.comment.body ?? "", opts.mention);
-				return command
-					? {
-							type: "comment",
-							installationId,
-							pr,
-							commentId: payload.comment.id,
-							author,
-							authorIsBot: isBotUser(payload.comment.user),
-							command,
-						}
-					: { type: "ignore", reason: "top-level review comment, not addressed" };
-			}
+			const command = parseCommand(payload.comment.body ?? "", opts.mention);
+			// explicit verbs (e.g. the `waive` our inline comments suggest) are commands even inside a thread;
+			// a free-form mention in a thread stays a conversational reply
+			if (command && (inReplyTo === undefined || command.kind !== "ask"))
+				return {
+					type: "comment",
+					installationId,
+					pr,
+					commentId: payload.comment.id,
+					author,
+					authorIsBot: isBotUser(payload.comment.user),
+					command,
+					source: "review",
+				};
+			if (inReplyTo === undefined) return { type: "ignore", reason: "top-level review comment, not addressed" };
 			return {
 				type: "thread_reply",
 				installationId,
@@ -196,13 +226,18 @@ export function normalize(
 			if (payload.action !== "rerequested") return { type: "ignore", reason: `check_run.${payload.action}` };
 			if (opts.appId !== undefined && payload.check_run.app?.id !== opts.appId)
 				return { type: "ignore", reason: "other app" };
-			const prRef = payload.check_run.pull_requests?.[0];
-			if (!prRef) return { type: "ignore", reason: "check run without PR" };
 			const [owner, repo] = (payload.repository.full_name as string).split("/") as [string, string];
+			// our external_id starts with the PR key (`owner/repo#n:...`): it identifies the PR even for fork heads
+			// (no `pull_requests`) and when several PRs share the head
+			const ext = /^([^/:#]+)\/([^/:#]+)#(\d+):/.exec((payload.check_run.external_id as string | null) ?? "");
+			const fromExt =
+				ext && `${ext[1]}/${ext[2]}`.toLowerCase() === `${owner}/${repo}`.toLowerCase() ? Number(ext[3]) : undefined;
+			const number = fromExt ?? (payload.check_run.pull_requests?.[0]?.number as number | undefined);
+			if (number === undefined) return { type: "ignore", reason: "check run without PR" };
 			return {
 				type: "rerequested",
 				installationId,
-				pr: prKey(owner, repo, prRef.number),
+				pr: prKey(owner, repo, number),
 				headSha: payload.check_run.head_sha,
 			};
 		}
