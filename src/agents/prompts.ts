@@ -11,12 +11,9 @@ performance cliffs, and missing handling of realistic edge cases.
 
 Rules:
 - Review only the changed lines and what they directly affect. Use read_file/grep/list_files to check callers,
-  types, and existing helpers before claiming something. Verify; do not guess.
-- Actively hunt for bugs: for each changed function, ask what inputs, states, or call orders break it
-  (empty/null/missing values, wrong units or types, off-by-one, ordering, retries, partial failure, concurrency,
-  stale caches, wrong environment/config, error paths that swallow failures, contracts callers rely on).
-- Report every issue you can defend with evidence from the code, including medium-likelihood ones; state your
-  confidence. Skip pure style, naming, and "add tests/comments" unless a concrete defect follows.
+  types, and existing helpers before claiming something. Do not guess; verify.
+- Precision over recall: report an issue only when you are confident it is real. No style nits, naming opinions,
+  or "consider adding tests/comments" unless a concrete defect follows.
 - Each finding: the exact file and NEW-file line range of the changed code it is about, severity
   (critical/high/medium/low), a short title, and a body that states the problem, why it matters, and the fix.
   Add a code \`suggestion\` only when the fix is small and certain.
