@@ -16,7 +16,7 @@ import { loadConfig } from "./config/env.ts";
 import { parsePrKey } from "./durable/docs.ts";
 import { route } from "./durable/router.ts";
 import { Workspace } from "./git/workspace.ts";
-import { tokenPort } from "./github/client.ts";
+import { type GitHubPort, type PullInfo, tokenPort } from "./github/client.ts";
 import { isBotUser } from "./github/events.ts";
 import { log } from "./log.ts";
 import { Admission } from "./models/admission.ts";
@@ -25,6 +25,39 @@ import { setServices } from "./runtime.ts";
 import { openHarness, ROOT, scannerSettings } from "./server.ts";
 
 /** Dev tools use the operator's existing pi login in place. */
+/** Dry run against a local git repo: `main` is the base, `refs/pull/1/head` the change. Nothing touches GitHub. */
+function localPort(l: { dir: string; title: string; body: string }): GitHubPort {
+	const rev = (r: string) => execFileSync("git", ["-C", l.dir, "rev-parse", r], { encoding: "utf8" }).trim();
+	const pull: PullInfo = {
+		number: 1,
+		state: "open",
+		merged: false,
+		draft: false,
+		headSha: rev("refs/pull/1/head"),
+		headRef: "review",
+		baseSha: rev("main"),
+		baseRef: "main",
+		author: "local",
+		authorType: "User",
+		title: l.title,
+		body: l.body,
+		cloneUrl: l.dir,
+		defaultBranch: "main",
+	};
+	return new Proxy({} as GitHubPort, {
+		get(_t, prop) {
+			if (prop === "then") return undefined;
+			if (prop === "token") return async () => "";
+			if (prop === "pull") return async () => pull;
+			if (prop === "listOpenPulls") return async () => [pull];
+			if (prop === "permission") return async () => "admin";
+			return async () => {
+				throw new Error(`local dry run: GitHub ${String(prop)} is not available`);
+			};
+		},
+	});
+}
+
 export function devCredentials(): string {
 	return process.env.BB_CREDENTIALS ?? join(homedir(), ".pi/agent/auth.json");
 }
@@ -41,31 +74,36 @@ export async function dryRun(
 		at?: string;
 		/** Fetch from this git URL or local path instead of the PR's clone URL. */
 		cloneUrl?: string;
+		/** Review a local git repo instead of a GitHub PR: `main` is the base, `refs/pull/1/head` the change. */
+		local?: { dir: string; title: string; body: string };
 	},
 ): Promise<{ capture: DryRunCapture; result: unknown }> {
 	const { owner, repo, number } = parsePrKey(prArg);
 	const dataDir = process.env.BB_DATA_DIR ?? mkdtempSync(join(tmpdir(), "bb-dry-"));
 	process.env.BB_DATA_DIR = dataDir;
 	const config = loadConfig({ ...process.env, BB_DATA_DIR: dataDir, BB_CREDENTIALS: devCredentials() });
-	const token = process.env.GH_TOKEN ?? execFileSync("gh", ["auth", "token"], { encoding: "utf8" }).trim();
-	const real = tokenPort(token);
+	const real = opts.local
+		? undefined
+		: tokenPort(process.env.GH_TOKEN ?? execFileSync("gh", ["auth", "token"], { encoding: "utf8" }).trim());
 	// --at / --cloneUrl: override what pull() reports; every other method goes to the real client (bound, so its
 	// private fields work)
-	const gh = new Proxy(real, {
-		get(target, prop) {
-			if (prop === "pull")
-				return async (o: string, r: string, n: number) => {
-					const p = await target.pull(o, r, n);
-					return {
-						...p,
-						...(opts.at ? { headSha: opts.at } : {}),
-						...(opts.cloneUrl ? { cloneUrl: opts.cloneUrl } : {}),
-					};
-				};
-			const v = Reflect.get(target, prop, target);
-			return typeof v === "function" ? v.bind(target) : v;
-		},
-	});
+	const gh: GitHubPort = opts.local
+		? localPort(opts.local)
+		: new Proxy(real!, {
+				get(target, prop) {
+					if (prop === "pull")
+						return async (o: string, r: string, n: number) => {
+							const p = await target.pull(o, r, n);
+							return {
+								...p,
+								...(opts.at ? { headSha: opts.at } : {}),
+								...(opts.cloneUrl ? { cloneUrl: opts.cloneUrl } : {}),
+							};
+						};
+					const v = Reflect.get(target, prop, target);
+					return typeof v === "function" ? v.bind(target) : v;
+				},
+			});
 	const models = await createBumblebeeModels(config);
 	const capture: DryRunCapture = [];
 	const settings = { maxReviews: 1, paused: false, debounceMs: 0 };

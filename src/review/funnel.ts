@@ -45,6 +45,8 @@ export async function ocrStage(runtime: RT, p: Prepared, context: Context): Prom
 		model: ROLES.ocr.chain[0]!.modelId,
 		effort: ROLES.ocr.thinking,
 		concurrency: Number(process.env.BB_OCR_CONCURRENCY ?? 4),
+		/** OCR's task budget in minutes; 0 = unlimited (very large changes). */
+		timeoutMin: Number(process.env.BB_OCR_TIMEOUT_MIN ?? 25),
 		...(p.base.ocrRuleJson !== undefined ? { baseRuleJson: p.base.ocrRuleJson } : {}),
 		exclude: p.base.config.exclude,
 		scratch: scratchFor(p.worktree, "ocr"),

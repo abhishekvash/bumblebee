@@ -85,7 +85,7 @@ export async function ocrReview(a: {
 	// into extra_headers, where {ocr_session_key} expands per conversation; harmless on the API route.
 	const r = await exec(a.bin, argv, {
 		cwd: a.worktree,
-		timeoutMs: (timeoutMin + 5) * 60_000,
+		timeoutMs: timeoutMin > 0 ? (timeoutMin + 5) * 60_000 : 6 * 3600_000,
 		env: { OCR_LLM_EXTRA_HEADERS: process.env.OCR_LLM_EXTRA_HEADERS ?? "session-id={ocr_session_key}" },
 	});
 	const seconds = Math.round((Date.now() - t0) / 1000);
