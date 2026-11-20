@@ -64,6 +64,31 @@ export function aggregate(input: AggregateInput): Aggregated {
 	// AI duplicates of a deterministic finding on the same line are dropped; distinct categories survive.
 	const all = [...seen.values()];
 	const kept = new Set(byLoc.values());
+	// Two AI reviewers (Opus main + Sol batches) on the same file within ±2 lines: keep one, prefer main (Opus),
+	// then higher severity; record agreement so the comment can say both found it.
+	const aiKept = [...kept].filter((p) => p.finding.origin.kind === "ai");
+	for (const p of aiKept) {
+		if (!kept.has(p)) continue;
+		for (const q of aiKept) {
+			if (p === q || !kept.has(q) || p.finding.path !== q.finding.path) continue;
+			const a = p.finding;
+			const b = q.finding;
+			if (a.startLine > b.endLine + 2 || b.startLine > a.endLine + 2) continue;
+			const ra = a.origin.kind === "ai" ? a.origin.reviewer : "";
+			const rb = b.origin.kind === "ai" ? b.origin.reviewer : "";
+			if (ra === rb) continue; // same reviewer flagged two nearby issues: keep both
+			const keepP = ra === "main" || (rb !== "main" && SEVERITY_RANK[a.severity] >= SEVERITY_RANK[b.severity]);
+			const [win, lose] = keepP ? [p, q] : [q, p];
+			kept.delete(lose);
+			const agreed = new Set([
+				...((win.finding.meta?.agreedBy as string[] | undefined) ?? [ra === "main" || keepP ? ra : rb]),
+				ra,
+				rb,
+			]);
+			win.finding = { ...win.finding, meta: { ...win.finding.meta, agreedBy: [...agreed] } };
+			if (!keepP) break;
+		}
+	}
 
 	const hiddenSet = new Set<string>();
 	const fresh: Placed[] = [];

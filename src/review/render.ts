@@ -22,7 +22,13 @@ function originLabel(p: Placed): string {
 	return o.kind === "scanner"
 		? o.tool
 		: o.kind === "ai"
-			? "AI review"
+			? (p.finding.meta?.agreedBy as string[] | undefined)?.length === 2
+				? "AI review (Opus + Sol agree)"
+				: o.reviewer === "main"
+					? "AI review (Opus)"
+					: o.reviewer === "lead"
+						? "AI review (cross-file)"
+						: "AI review (Sol)"
 			: o.kind === "check"
 				? `check: ${o.check}`
 				: "design";

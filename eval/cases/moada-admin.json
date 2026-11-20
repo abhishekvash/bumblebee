@@ -1,0 +1,35 @@
+[
+  {
+    "id": "moada-admin-f56b25a7",
+    "repo": "/Users/abhishekvash/Projects/Personal/moada-admin",
+    "introSha": "f56b25a7fd8dc500604c22a996ca9c2d6e4c10e5",
+    "fixSha": "d8c2e17b0b51486aca703f8a479f62497651260d",
+    "fixSubject": "Close review findings: prototype-safe projection, durable clock, kept idempotency keys, sanitized provider names",
+    "buggy": [
+      {
+        "path": "packages/google/outputs.ts",
+        "lines": [
+          65
+        ]
+      },
+      {
+        "path": "packages/google/views.ts",
+        "lines": [
+          27,
+          30,
+          36,
+          37,
+          39
+        ]
+      },
+      {
+        "path": "packages/policy/store.ts",
+        "lines": [
+          720
+        ]
+      }
+    ],
+    "introFiles": 7,
+    "introLines": 487
+  }
+]

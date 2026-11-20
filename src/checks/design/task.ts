@@ -19,6 +19,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { type ConversationId, configure, defineExtension, defineTool, type Tx } from "@earendil-works/pi-durable";
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
 import { untrusted } from "../../agents/prompts.ts";
+import { RetryLater } from "../../agents/subagent.ts";
 import { bindReviewer, grepTool, listFilesTool, readFileTool, unbindReviewer } from "../../agents/tools.ts";
 import { commitValue } from "../../durable/util.ts";
 import { git } from "../../git/workspace.ts";
@@ -250,8 +251,11 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 		}
 	}
 	// 3. design reviewer subagent
-	const pick = await s.admission.pick("deep");
-	if ("unavailable" in pick) return { status: "failed", detail: pick.unavailable, findings: [] };
+	const pick = await s.admission.pick("design");
+	if ("unavailable" in pick) {
+		if (pick.retryAt !== undefined) throw new RetryLater(pick.retryAt, pick.unavailable);
+		return { status: "failed", detail: pick.unavailable, findings: [] };
+	}
 	const scratch = join(p.worktree, "..", `${p.worktree.split("/").pop()}.design`);
 	await fs.mkdir(scratch, { recursive: true });
 	const persona = await fs.readFile(join(DIR, "persona.md"), "utf8");
@@ -266,7 +270,7 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 					const c = await tx.createConversation({ ownership: { kind: "task", taskId: runtime.taskId } });
 					await configure(tx, c.id, {
 						model: pick.model,
-						thinkingLevel: "medium",
+						thinkingLevel: pick.thinking,
 						extensions: [DesignTools],
 						instructions: `${persona}\n\n## Principles\n${principles}`,
 						cwd: p.worktree,

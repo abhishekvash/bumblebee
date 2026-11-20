@@ -8,14 +8,14 @@
 import type { Context } from "@earendil-works/chord/context";
 import { type ConversationId, configure, type TaskRuntime, UsageDoc } from "@earendil-works/pi-durable";
 import { commitValue } from "../durable/util.ts";
-import type { ModelRef, Tier } from "../models/index.ts";
+import type { ModelRef, Role } from "../models/index.ts";
 import { services } from "../runtime.ts";
 import { bindReviewer, type ReportedFinding, ReviewerTools, unbindReviewer } from "./tools.ts";
 
 export type SubagentSpec = {
 	/** Unique within the task (e.g. "group-3", "check-no-raw-sql"); used for the requestId and memo keys. */
 	readonly key: string;
-	readonly tier: Tier;
+	readonly tier: Role;
 	readonly instructions: string;
 	readonly input: string;
 	readonly worktree: string;
@@ -42,8 +42,22 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 	const tried = new Set<string>();
 	for (let attempt = 0; attempt < 4; attempt++) {
 		const pick = await admission.pick(spec.tier, tried);
-		if ("unavailable" in pick) return { status: "unavailable", detail: pick.unavailable };
-		const { model, fallback } = pick;
+		if ("unavailable" in pick) {
+			// No cross-model fallback (user decision): wait for the role's model. Short cooldowns wait in-process;
+			// long ones end the phase with a durable sleep (RetryLater → the task sleeps until retryAt and reruns).
+			if (pick.retryAt !== undefined) {
+				const wait = pick.retryAt - Date.now();
+				if (wait <= 120_000) {
+					await new Promise((r) => setTimeout(r, Math.max(1000, wait)));
+					tried.clear();
+					attempt--;
+					continue;
+				}
+				throw new RetryLater(pick.retryAt, pick.unavailable);
+			}
+			return { status: "unavailable", detail: pick.unavailable };
+		}
+		const { model, fallback, thinking } = pick;
 		tried.add(model.provider);
 		const memoKey = `sub:${spec.key}:${attempt}`;
 		// durable conversation id per (key, attempt): a rerun after a crash reuses it
@@ -57,7 +71,7 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 						const conv = await tx.createConversation({ ownership: { kind: "task", taskId: runtime.taskId } });
 						await configure(tx, conv.id, {
 							model,
-							thinkingLevel: spec.tier === "deep" ? "medium" : "low",
+							thinkingLevel: thinking,
 							extensions: [ReviewerTools],
 							instructions: spec.instructions,
 							cwd: spec.worktree,
@@ -119,4 +133,13 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 		}
 	}
 	return { status: "unavailable", detail: `all providers failed: ${[...tried].join(", ")}` };
+}
+
+/** Thrown when a role's model is cooling down for longer than an in-process wait; review phases turn it into a durable sleep. */
+export class RetryLater extends Error {
+	readonly retryAt: number;
+	constructor(retryAt: number, reason: string) {
+		super(`model unavailable until ${new Date(retryAt).toISOString()}: ${reason}`);
+		this.retryAt = retryAt;
+	}
 }

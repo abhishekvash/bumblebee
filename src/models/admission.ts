@@ -8,7 +8,7 @@
  *   - API-key providers only within a daily spend ceiling.
  */
 import type { MutableModels } from "@earendil-works/pi-ai/models";
-import { type ModelRef, TIERS, type Tier } from "./index.ts";
+import { type ModelRef, ROLES, type Role } from "./index.ts";
 
 export type FailureKind = "rate_limit" | "billing" | "auth" | "transient" | "other";
 
@@ -70,17 +70,22 @@ export class Admission {
 
 	/** Resolve a tier to the first usable model, skipping providers that are cooling down / unconfigured / over budget. */
 	async pick(
-		tier: Tier,
+		role: Role,
 		exclude: ReadonlySet<string> = new Set(),
-	): Promise<{ model: ModelRef; fallback: boolean } | { unavailable: string }> {
+	): Promise<
+		| { model: ModelRef; fallback: boolean; thinking: (typeof ROLES)[Role]["thinking"]; retryAt?: number }
+		| { unavailable: string; retryAt?: number }
+	> {
 		const reasons: string[] = [];
 		const disabled = new Set((process.env.BB_DISABLE_PROVIDERS ?? "").split(",").filter(Boolean));
-		const chain = TIERS[tier].filter((r) => !disabled.has(r.provider));
+		const chain = ROLES[role].chain.filter((r) => !disabled.has(r.provider));
+		let retryAt: number | undefined;
 		for (const [i, ref] of chain.entries()) {
 			if (exclude.has(ref.provider)) continue;
 			const s = this.#st(ref.provider);
 			if (s.coolUntil > Date.now()) {
 				reasons.push(`${ref.provider}: cooling down (${s.reason}) until ${new Date(s.coolUntil).toISOString()}`);
+				retryAt = retryAt === undefined ? s.coolUntil : Math.min(retryAt, s.coolUntil);
 				continue;
 			}
 			if (!(await this.#isConfigured(ref.provider))) {
@@ -91,9 +96,12 @@ export class Admission {
 				reasons.push(`${ref.provider}: daily API budget reached`);
 				continue;
 			}
-			return { model: ref, fallback: i > 0 && API_KEY_PROVIDERS.has(ref.provider) };
+			return { model: ref, fallback: i > 0 && API_KEY_PROVIDERS.has(ref.provider), thinking: ROLES[role].thinking };
 		}
-		return { unavailable: reasons.join("; ") || "no providers configured" };
+		return {
+			unavailable: reasons.join("; ") || "no providers configured",
+			...(retryAt !== undefined ? { retryAt } : {}),
+		};
 	}
 
 	/** Run `fn` holding a concurrency slot for `provider`. */

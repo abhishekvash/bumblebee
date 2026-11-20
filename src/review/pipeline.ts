@@ -167,7 +167,7 @@ export async function aiReview(
 	).catch(() => "");
 	if (batches.length === 0) return { status: "skipped", detail: "no reviewable files", ...empty };
 	const MAX_PARALLEL = 4;
-	const results: Awaited<ReturnType<typeof runSubagent>>[] = [];
+	const results: { reviewer: string; r: Awaited<ReturnType<typeof runSubagent>> }[] = [];
 	const prompts: { key: string; instructions: string; input: string }[] = [];
 	const queue = [...batches];
 	const workers = Array.from({ length: Math.min(MAX_PARALLEL, queue.length) }, async () => {
@@ -193,12 +193,13 @@ export async function aiReview(
 					: {}),
 			});
 			if (dryRun?.showPrompt) prompts.push({ key: b.id, instructions, input });
-			results.push(
-				await runSubagent(
+			results.push({
+				reviewer: "batch",
+				r: await runSubagent(
 					runtime,
 					{
 						key: `ai-${b.id}`,
-						tier: p.base.config.models.review ?? "deep",
+						tier: "batch",
 						instructions,
 						input,
 						worktree: p.worktree,
@@ -206,10 +207,49 @@ export async function aiReview(
 					},
 					context,
 				),
-			);
+			});
 		}
 	});
-	await Promise.all(workers);
+	// Opus main reviewer: one whole-PR pass in parallel with the Sol batches (user decision: both run, findings merge).
+	const allFiles = batches.flatMap((b) => b.files);
+	const main = (async () => {
+		const diff = await prDiff(p.mirror, p.deltaFrom, p.headSha, allFiles);
+		const instructions = reviewerInstructions({
+			ruleGroup: [...new Set(batches.map((b) => b.rule))].join("\n\n---\n\n").slice(0, 30_000),
+			reviewMd: p.base.reviewMd,
+			learningsMd: p.base.learningsMd,
+			background: p.base.config.background,
+		});
+		const input = reviewerInput({
+			title: pr.title,
+			body: pr.body,
+			files: allFiles,
+			diff: diff.slice(0, 400_000),
+			ledgerSlice: ledgerSliceFor(allFiles, ledger),
+			...(atlas ? { atlas } : {}),
+			...(p.incremental
+				? { incrementalNote: `Incremental review: only changes since \`${p.deltaFrom.slice(0, 7)}\` are shown.` }
+				: {}),
+		});
+		if (dryRun?.showPrompt) prompts.push({ key: "main", instructions, input });
+		results.push({
+			reviewer: "main",
+			r: await runSubagent(
+				runtime,
+				{
+					key: "ai-main",
+					tier: "main",
+					instructions,
+					input,
+					worktree: p.worktree,
+					allowedPaths: new Set(allFiles),
+					maxTurns: 60,
+				},
+				context,
+			),
+		});
+	})();
+	await Promise.all([...workers, main]);
 	void config;
 	const findings: Finding[] = [];
 	let tokens = 0;
@@ -217,9 +257,9 @@ export async function aiReview(
 	const models = new Set<string>();
 	let fallbackUsed = false;
 	const failures: string[] = [];
-	for (const r of results) {
+	for (const { reviewer, r } of results) {
 		if (r.status !== "done") {
-			failures.push(r.detail);
+			failures.push(`${reviewer}: ${r.detail}`);
 			continue;
 		}
 		tokens += r.usage.tokens;
@@ -228,7 +268,7 @@ export async function aiReview(
 		fallbackUsed ||= r.fallback;
 		for (const f of r.findings) {
 			findings.push({
-				origin: { kind: "ai", reviewer: "general" },
+				origin: { kind: "ai", reviewer },
 				rule: f.category || "general",
 				path: f.path,
 				startLine: f.startLine,
@@ -243,7 +283,7 @@ export async function aiReview(
 			});
 		}
 	}
-	const ok = results.filter((r) => r.status === "done").length;
+	const ok = results.filter((x) => x.r.status === "done").length;
 	const status = ok === 0 ? "failed" : "done";
 	return {
 		status,
@@ -258,7 +298,7 @@ export async function aiReview(
 		usd,
 		models: [...models],
 		fallbackUsed,
-		ranOrigins: ok > 0 ? ["ai:general"] : [],
+		ranOrigins: [...new Set(results.filter((x) => x.r.status === "done").map((x) => `ai:${x.reviewer}`))],
 		...(dryRun?.showPrompt ? { prompts } : {}),
 	};
 }

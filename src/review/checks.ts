@@ -124,7 +124,7 @@ export async function runChecks(
 			runtime,
 			{
 				key: `check-${check.name}`,
-				tier: check.model,
+				tier: "check",
 				instructions: checkInstructions(check),
 				input: reviewerInput({ title: a.title, body: a.body, files, diff: diff.slice(0, 120_000) }) + hitNote,
 				worktree: a.worktree,

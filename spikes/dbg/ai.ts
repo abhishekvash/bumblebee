@@ -50,7 +50,7 @@ const T = defineTask<null, { phase: "go" }, null>({
 				rt,
 				{
 					key: "x",
-					tier: "deep",
+					tier: "batch",
 					instructions: reviewerInstructions({ ruleGroup: "(none)" }),
 					input: reviewerInput({ title: "t", body: "", files: ["src/app.ts"], diff }),
 					worktree: wt,

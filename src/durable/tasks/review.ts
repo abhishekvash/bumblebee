@@ -7,6 +7,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDocFamily, defineTask, type Tx } from "@earendil-works/pi-durable";
+import { RetryLater } from "../../agents/subagent.ts";
 import { AnchorMap, toReviewComment } from "../../github/diff.ts";
 import { Publisher } from "../../github/outbox.ts";
 import { type Aggregated, aggregate } from "../../review/aggregate.ts";
@@ -219,6 +220,16 @@ function guarded<P extends Phase>(
 			await fn(task, runtime, context);
 		} catch (e) {
 			if (runtime.signal.aborted) throw e;
+			// Model rate-limited (no cross-model fallback): sleep durably until it is free, then rerun this phase.
+			// The review keeps its slot; work done earlier in the phase is memoized (subagent conversations by key).
+			if (e instanceof RetryLater) {
+				services().log.info(
+					{ pr: task.input.pr, phase, retryAt: new Date(e.retryAt).toISOString() },
+					"model busy; review waits",
+				);
+				await runtime.sleepUntil(e.retryAt + 5_000, { phase }, context);
+				return;
+			}
 			const message = e instanceof Error ? e.message : String(e);
 			try {
 				services().log.error({ pr: task.input.pr, phase, err: message }, "review phase failed");
@@ -608,8 +619,11 @@ async function runLead(
 	const { leadTurn } = await import("../../agents/lead.ts");
 	const { isAncestor } = await import("../../git/workspace.ts");
 	const s = services();
-	const pick = await s.admission.pick("deep");
-	if ("unavailable" in pick) return;
+	const pick = await s.admission.pick("lead");
+	if ("unavailable" in pick) {
+		if (pick.retryAt !== undefined) throw new RetryLater(pick.retryAt, pick.unavailable);
+		return;
+	}
 	const metaDoc = await runtime.snapshot(LeadDoc, input.pr, context);
 	const meta = metaDoc?.json ? JSON.parse(metaDoc.json) : undefined;
 	const headAncestor = meta ? await isAncestor(p.mirror, meta.headSha, p.headSha) : true;

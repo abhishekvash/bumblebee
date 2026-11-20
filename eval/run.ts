@@ -36,7 +36,7 @@ const opt = (k: string, d?: string) => {
 const caseFiles = args.filter((a, i) => a.endsWith(".json") && args[i - 1] !== "--out");
 const cases: Case[] = (caseFiles.length ? caseFiles : ["eval/cases/profound-rep-monorepo.json", "eval/cases/profound-backend.json", "eval/cases/profound-ai-agent.json"]).flatMap((f) => JSON.parse(readFileSync(f, "utf8")) as Case[]);
 const limit = Number(opt("--limit", String(cases.length)));
-const tier = (opt("--tier", "deep") as "deep" | "fast") ?? "deep";
+const tier = (opt("--tier", "batch") as import("../src/models/index.ts").Role) ?? "batch";
 const useLead = args.includes("--lead");
 const out = opt("--out", `eval/results/run-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "")}.json`)!;
 if (opt("--providers")) process.env.BB_DISABLE_PROVIDERS = ["openai-codex", "claude-code", "openai", "anthropic"].filter((p) => !opt("--providers")!.split(",").includes(p)).join(",");

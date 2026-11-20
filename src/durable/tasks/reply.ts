@@ -181,7 +181,7 @@ async function act(task: { input: ReplyInput }, runtime: RT, context: Context): 
 			pull.headSha,
 			pull.baseSha,
 		);
-		const pick = await s.admission.pick("fast");
+		const pick = await s.admission.pick("reply");
 		if ("unavailable" in pick) {
 			await say("I can't answer right now (no model available). A maintainer can re-ask later.");
 			await s.workspace.remove(co);
@@ -197,7 +197,7 @@ async function act(task: { input: ReplyInput }, runtime: RT, context: Context): 
 						const c = await tx.createConversation({ ownership: { kind: "task", taskId: runtime.taskId } });
 						await configure(tx, c.id, {
 							model: pick.model,
-							thinkingLevel: "low",
+							thinkingLevel: pick.thinking,
 							extensions: [ReplyTools],
 							cwd: co.worktree,
 							maxTurns: 12,
