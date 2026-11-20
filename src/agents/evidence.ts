@@ -6,10 +6,9 @@
  * matches text inside a line range that same conversation actually read with read_file.
  */
 import { promises as fs } from "node:fs";
-import { join } from "node:path";
 import { int, lit, obj, str, union } from "@earendil-works/pi-schema";
 import type { Severity } from "../review/finding.ts";
-import type { ReadSpan } from "./tools.ts";
+import { contain, type ReadSpan } from "./tools.ts";
 
 export type Reach = "normal" | "specific" | "unusual";
 export type Impact = "security" | "data_loss" | "broken" | "degraded" | "cosmetic";
@@ -38,7 +37,29 @@ export function severityOf(reach: Reach | undefined, impact: Impact | undefined)
 	return reach && impact ? TABLE[impact][reach] : undefined;
 }
 
-const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+/**
+ * Normalize only transport differences: line endings, indentation and trailing spaces, blank edge lines. Whitespace
+ * inside a line is kept, so a quote can't match source text that differs from it (e.g. inside a string literal).
+ */
+const norm = (s: string) =>
+	s
+		.replace(/\r\n?/g, "\n")
+		.split("\n")
+		.map((l) => l.trim())
+		.join("\n")
+		.trim();
+/** Same limits as read_file: contained in the worktree (no symlink escapes), at most 2 MB. */
+async function readContained(root: string, path: string): Promise<string> {
+	try {
+		const real = await fs.realpath(root);
+		const p = contain(real, path);
+		const st = await fs.stat(p);
+		if (!st.isFile() || st.size > 2_000_000) return "";
+		return await fs.readFile(p, "utf8");
+	} catch {
+		return "";
+	}
+}
 const cleanPath = (p: string) => p.replace(/^\.?\/+/, "");
 /** Models often copy read_file's "123\t" line prefixes into quotes. */
 const stripLineNumbers = (q: string) =>
@@ -57,12 +78,13 @@ export async function related(root: string, claimPath: string, other: string): P
 	const a = cleanPath(claimPath);
 	const b = cleanPath(other);
 	if (a === b) return true;
-	const read = (p: string) => fs.readFile(join(root, p), "utf8").catch(() => "");
-	const [ta, tb] = await Promise.all([read(a), read(b)]);
+	const [ta, tb] = await Promise.all([readContained(root, a), readContained(root, b)]);
 	const mentions = (text: string, s: string) =>
 		s.length >= 4 && new RegExp(`\\b${s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(text);
 	return mentions(ta, stem(b)) || mentions(tb, stem(a));
 }
+
+const CITE_SLACK = 3;
 
 /** Split evidence into quotes that match text the conversation read, and quotes that don't. */
 export async function checkQuotes(
@@ -72,7 +94,7 @@ export async function checkQuotes(
 ): Promise<{ valid: Evidence[]; invalid: Evidence[] }> {
 	const files = new Map<string, string[]>();
 	const lines = async (p: string) => {
-		if (!files.has(p)) files.set(p, (await fs.readFile(join(root, p), "utf8").catch(() => "")).split("\n"));
+		if (!files.has(p)) files.set(p, (await readContained(root, p)).split("\n"));
 		return files.get(p)!;
 	};
 	const valid: Evidence[] = [];
@@ -80,9 +102,15 @@ export async function checkQuotes(
 	for (const ev of evidence) {
 		const path = cleanPath(ev.path);
 		const q = norm(stripLineNumbers(ev.quote));
-		const spans = reads.filter((r) => r.path === path);
+		// the quote must sit in the lines it cites (a few lines of slack for off-by-some citations), within what was read
+		const lo = Math.min(ev.startLine, ev.endLine) - CITE_SLACK;
+		const hi = Math.max(ev.startLine, ev.endLine) + CITE_SLACK;
+		const spans = reads
+			.filter((r) => r.path === path && r.start <= hi && r.end >= lo)
+			.map((r) => ({ start: Math.max(r.start, lo), end: Math.min(r.end, hi) }));
 		let ok = false;
-		if (q.length >= 6) {
+		// no filesystem access for paths the conversation never read
+		if (q.length >= 6 && spans.length > 0) {
 			const ls = await lines(path);
 			ok = spans.some((s) => norm(ls.slice(s.start - 1, s.end).join("\n")).includes(q));
 		}

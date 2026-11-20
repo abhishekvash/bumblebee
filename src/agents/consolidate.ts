@@ -12,10 +12,18 @@
 import type { Context } from "@earendil-works/chord/context";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, opt, str } from "@earendil-works/pi-schema";
-import { type Finding, fingerprint, originKey, SEVERITY_RANK, type Severity } from "../review/finding.ts";
+import {
+	type Finding,
+	fingerprint,
+	isDeterministic,
+	originKey,
+	SEVERITY_RANK,
+	type Severity,
+} from "../review/finding.ts";
 import { untrusted } from "./prompts.ts";
 import { runSubagent } from "./subagent.ts";
-import { bindingOf, grepTool, listFilesTool, readFileTool } from "./tools.ts";
+import { bindingOf, grepTool, listFilesTool, persistBinding, readFileTool } from "./tools.ts";
+import { digest } from "./verify.ts";
 
 type RawGroup = { ids: number[]; keep: number; inline: boolean; rank?: number; title?: string; body?: string };
 
@@ -35,10 +43,11 @@ const submitTool = defineTool({
 			}),
 		),
 	}),
-	execute: async (args, api) => {
+	execute: async (args, api, context) => {
 		const b = bindingOf(api.conversationId as number);
 		b.notes.push({ groups: args.groups });
 		b.reported = true;
+		await persistBinding(api, context);
 		return {
 			output: [{ type: "text", text: `recorded ${args.groups.length} group(s)` }],
 			control: { terminate: true },
@@ -106,6 +115,8 @@ export type Placement = {
 	body?: string;
 	/** Placement was forced by a harness floor, overriding the model. */
 	forced?: boolean;
+	/** The group holds a floor finding (possibly a merged member): the inline cap never demotes it. */
+	floor?: boolean;
 };
 
 export type ConsolidateOutcome = {
@@ -139,6 +150,12 @@ function mustInline(f: Finding, minSeverity: Severity): boolean {
 	return f.meta?.verify === "confirmed" && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.high;
 }
 
+/** The funnel's rule: an unverified claim is summary-only (floors aside), whatever the model chooses. */
+const mayInline = (f: Finding) => f.meta?.verify !== "unverified";
+
+/** Severity first, then verified over unverified: the stronger of two findings with one fingerprint. */
+const strength = (f: Finding) => SEVERITY_RANK[f.severity] * 2 + (f.meta?.verify === "unverified" ? 0 : 1);
+
 export async function consolidate(
 	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
 	runtime: any,
@@ -149,10 +166,20 @@ export async function consolidate(
 		title: string;
 		minSeverity: Severity;
 		maxInline?: number;
+		/** Whether a finding can be posted on a diff line (default: all can). Keepers of a group prefer anchorable ones. */
+		anchorable?: (f: Finding) => boolean;
 	},
 	context: Context,
 ): Promise<ConsolidateOutcome> {
-	const items = a.findings.filter(consolidatable);
+	// one entry per fingerprint (placements are keyed by it), keeping the strongest
+	const byFp = new Map<string, Finding>();
+	for (const f of a.findings.filter(consolidatable)) {
+		const fp = fingerprint(f);
+		const prev = byFp.get(fp);
+		if (!prev || strength(f) > strength(prev)) byFp.set(fp, f);
+	}
+	const items = [...byFp.values()];
+	const anchorable = a.anchorable ?? (() => true);
 	const base: ConsolidateOutcome = {
 		status: "done",
 		placements: {},
@@ -167,7 +194,7 @@ export async function consolidate(
 		reads: 0,
 	};
 	if (items.length === 0) return { ...base, status: "skipped", detail: "nothing to consolidate" };
-	const fps = items.map((f) => fingerprint(f));
+	const fps = [...byFp.keys()];
 	const input = [
 		`Findings (${items.length}):`,
 		untrusted("findings", items.map((f, i) => describe(f, i + 1)).join("\n\n")),
@@ -176,7 +203,8 @@ export async function consolidate(
 	const r = await runSubagent(
 		runtime,
 		{
-			key: a.key,
+			// keyed by the exact ordered inputs: ids are positions, so a rerun with a different list needs its own run
+			key: `${a.key}-${digest(fps)}`,
 			tier: "consolidate",
 			instructions: INSTRUCTIONS,
 			input,
@@ -198,15 +226,27 @@ export async function consolidate(
 	const note = r.notes.at(-1) as { groups: RawGroup[] } | undefined;
 	if (!note) return { ...out, status: "failed", detail: "consolidator ended without submit_consolidation" };
 
+	/**
+	 * The group's keeper: the model's choice, unless a deterministic member exists (presentation prefers it at a
+	 * location, so an AI keeper would be hidden behind its own merged member) or the choice can't be posted inline
+	 * while another member can.
+	 */
+	const keeperOf = (ids: number[], chosen: number): number => {
+		const det = ids.filter((i) => isDeterministic(items[i - 1]!) && anchorable(items[i - 1]!));
+		if (det.length && !det.includes(chosen)) return det[0]!;
+		if (anchorable(items[chosen - 1]!)) return chosen;
+		return ids.find((i) => anchorable(items[i - 1]!)) ?? chosen;
+	};
 	const seen = new Set<number>();
 	for (const g of note.groups) {
 		const ids = [...new Set(g.ids.filter((i) => i >= 1 && i <= items.length && !seen.has(i)))];
 		if (ids.length === 0) continue;
-		const keep = ids.includes(g.keep) ? g.keep : ids[0]!;
+		const keep = keeperOf(ids, ids.includes(g.keep) ? g.keep : ids[0]!);
 		for (const i of ids) seen.add(i);
 		out.groups++;
 		const floor = ids.some((i) => mustInline(items[i - 1]!, a.minSeverity));
-		const inline = g.inline || floor;
+		const wanted = g.inline && ids.some((i) => mayInline(items[i - 1]!));
+		const inline = wanted || floor;
 		if (inline && !g.inline) out.forced++;
 		out.placements[fps[keep - 1]!] = {
 			inline,
@@ -214,6 +254,7 @@ export async function consolidate(
 			...(g.title ? { title: g.title } : {}),
 			...(g.body ? { body: g.body } : {}),
 			...(inline && !g.inline ? { forced: true } : {}),
+			...(floor ? { floor: true } : {}),
 		};
 		for (const i of ids) {
 			if (i === keep) continue;
@@ -226,19 +267,18 @@ export async function consolidate(
 		if (seen.has(i + 1)) return;
 		out.missing++;
 		out.groups++;
+		const floor = mustInline(f, a.minSeverity);
 		out.placements[fps[i]!] = {
-			inline: mustInline(f, a.minSeverity) || SEVERITY_RANK[f.severity] >= SEVERITY_RANK[a.minSeverity],
+			inline: floor || (mayInline(f) && SEVERITY_RANK[f.severity] >= SEVERITY_RANK[a.minSeverity]),
+			...(floor ? { floor: true } : {}),
 		};
 	});
-	// optional cap: demote the lowest-ranked inline groups beyond maxInline (floors are never demoted)
+	// optional cap: floor groups take their slots first, then the best-ranked others; the rest go to the summary
 	if (a.maxInline !== undefined) {
 		const inlineFps = Object.entries(out.placements)
 			.filter(([, p]) => p.inline && !p.mergedInto)
-			.sort(([, x], [, y]) => (x.rank ?? 999) - (y.rank ?? 999));
-		for (const [fp, p] of inlineFps.slice(a.maxInline)) {
-			const f = items[fps.indexOf(fp)]!;
-			if (!mustInline(f, a.minSeverity)) out.placements[fp] = { ...p, inline: false };
-		}
+			.sort(([, x], [, y]) => Number(!!y.floor) - Number(!!x.floor) || (x.rank ?? 999) - (y.rank ?? 999));
+		for (const [fp, p] of inlineFps.slice(a.maxInline)) if (!p.floor) out.placements[fp] = { ...p, inline: false };
 	}
 	out.inline = Object.values(out.placements).filter((p) => p.inline && !p.mergedInto).length;
 	return out;
@@ -258,10 +298,13 @@ export function applyConsolidation(findings: readonly Finding[], c: ConsolidateO
 		const fp = fingerprint(f);
 		const p = c.placements[fp];
 		if (!p) return f;
+		let placement = "summary";
+		if (p.mergedInto) placement = "merged";
+		else if (p.inline) placement = "inline";
 		const meta = {
 			...f.meta,
 			fpTitle: typeof f.meta?.fpTitle === "string" ? f.meta.fpTitle : f.title,
-			placement: p.mergedInto ? "merged" : p.inline ? "inline" : "summary",
+			placement,
 			...(p.mergedInto ? { mergedInto: p.mergedInto } : {}),
 			...(p.rank !== undefined ? { rank: p.rank } : {}),
 		};

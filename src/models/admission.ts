@@ -24,6 +24,34 @@ export function classifyFailure(message: string): FailureKind {
 	return "other";
 }
 
+/** A "retry after N seconds" hint in a provider error, as an absolute time (bounded to a day). */
+function retryAfterHint(message: string, now: number): number | undefined {
+	const m = /retry[-_ ]after["':\s]*(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds)?/i.exec(message);
+	if (!m) return undefined;
+	const n = Number(m[1]);
+	const ms = m[2]?.toLowerCase() === "ms" ? n : n * 1000;
+	return Number.isFinite(ms) && ms > 0 && ms <= 24 * 3600_000 ? now + ms : undefined;
+}
+
+/** Thrown when a role's model is cooling down for longer than an in-process wait; review phases turn it into a durable sleep. */
+export class RetryLater extends Error {
+	readonly retryAt: number;
+	constructor(retryAt: number, reason: string) {
+		super(`model unavailable until ${new Date(retryAt).toISOString()}: ${reason}`);
+		this.retryAt = retryAt;
+	}
+}
+
+/**
+ * Thrown by `with()` when the provider's circuit opened while the call waited for a slot. `runSubagent` picks again;
+ * other callers let it end the phase in a durable sleep like any RetryLater.
+ */
+export class ProviderCooling extends RetryLater {
+	constructor(provider: string, retryAt: number, reason: string) {
+		super(retryAt, `${provider} cooling down (${reason})`);
+	}
+}
+
 type ProviderState = { inFlight: number; coolUntil: number; reason?: string; waiters: (() => void)[] };
 
 export class Admission {
@@ -58,14 +86,25 @@ export class Admission {
 		return ok;
 	}
 
-	#budgetOk(provider: string): boolean {
-		if (!API_KEY_PROVIDERS.has(provider)) return true;
+	/** Today's (UTC) API spend; rolls over at midnight for both reads and writes. */
+	#today(): number {
 		const day = new Date().toISOString().slice(0, 10);
 		if (day !== this.#spentDay) {
 			this.#spentDay = day;
 			this.#spentToday = 0;
 		}
-		return this.#spentToday < this.#dailyApiBudgetUsd;
+		return this.#spentToday;
+	}
+
+	#budgetOk(provider: string): boolean {
+		if (!API_KEY_PROVIDERS.has(provider)) return true;
+		return this.#today() < this.#dailyApiBudgetUsd;
+	}
+
+	/** When `provider`'s circuit closes again, or undefined when it isn't cooling down. */
+	coolingUntil(provider: string): number | undefined {
+		const s = this.#st(provider);
+		return s.coolUntil > Date.now() ? s.coolUntil : undefined;
 	}
 
 	/** Resolve a tier to the first usable model, skipping providers that are cooling down / unconfigured / over budget. */
@@ -81,8 +120,12 @@ export class Admission {
 		const chain = ROLES[role].chain.filter((r) => !disabled.has(r.provider));
 		let retryAt: number | undefined;
 		for (const [i, ref] of chain.entries()) {
-			if (exclude.has(ref.provider)) continue;
 			const s = this.#st(ref.provider);
+			if (exclude.has(ref.provider)) {
+				// not selectable now, but its cooldown still says when the role can run again
+				if (s.coolUntil > Date.now()) retryAt = retryAt === undefined ? s.coolUntil : Math.min(retryAt, s.coolUntil);
+				continue;
+			}
 			if (s.coolUntil > Date.now()) {
 				reasons.push(`${ref.provider}: cooling down (${s.reason}) until ${new Date(s.coolUntil).toISOString()}`);
 				retryAt = retryAt === undefined ? s.coolUntil : Math.min(retryAt, s.coolUntil);
@@ -90,6 +133,10 @@ export class Admission {
 			}
 			if (!(await this.#isConfigured(ref.provider))) {
 				reasons.push(`${ref.provider}: not configured`);
+				continue;
+			}
+			if (!this.#models.getModel(ref.provider, ref.modelId)) {
+				reasons.push(`${ref.provider}: model ${ref.modelId} not available`);
 				continue;
 			}
 			if (!this.#budgetOk(ref.provider)) {
@@ -108,12 +155,26 @@ export class Admission {
 	async with<T>(provider: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
 		const s = this.#st(provider);
 		const cap = this.#caps[provider] ?? 2;
+		signal?.throwIfAborted();
 		while (s.inFlight >= cap) {
 			await new Promise<void>((resolve, reject) => {
-				s.waiters.push(resolve);
-				signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+				const wake = () => {
+					signal?.removeEventListener("abort", onAbort);
+					resolve();
+				};
+				// a cancelled waiter leaves the queue, so a released slot wakes a live one
+				const onAbort = () => {
+					const i = s.waiters.indexOf(wake);
+					if (i >= 0) s.waiters.splice(i, 1);
+					reject(signal?.reason);
+				};
+				s.waiters.push(wake);
+				signal?.addEventListener("abort", onAbort, { once: true });
 			});
 		}
+		signal?.throwIfAborted();
+		// the circuit may have opened while this call queued
+		if (s.coolUntil > Date.now()) throw new ProviderCooling(provider, s.coolUntil, s.reason ?? "cooling down");
 		s.inFlight++;
 		try {
 			return await fn();
@@ -126,20 +187,24 @@ export class Admission {
 	/** Record an outcome; failures may open the provider's circuit. */
 	report(
 		provider: string,
-		outcome: { ok: true; usd?: number } | { ok: false; message: string; resetAt?: number },
+		outcome: { ok: true; usd?: number } | { ok: false; message: string; resetAt?: number; usd?: number },
 	): FailureKind | undefined {
-		if (outcome.ok) {
-			if (outcome.usd && API_KEY_PROVIDERS.has(provider)) this.#spentToday += outcome.usd;
-			return undefined;
-		}
+		// failed calls can have spent tokens too
+		if (outcome.usd && API_KEY_PROVIDERS.has(provider)) this.#spentToday = this.#today() + outcome.usd;
+		if (outcome.ok) return undefined;
 		const kind = classifyFailure(outcome.message);
 		const s = this.#st(provider);
 		const now = Date.now();
-		if (kind === "rate_limit") s.coolUntil = outcome.resetAt ?? now + 5 * 60_000;
-		else if (kind === "billing") s.coolUntil = now + 6 * 3600_000;
-		else if (kind === "auth") s.coolUntil = now + 30 * 60_000;
+		let until: number;
+		if (kind === "rate_limit") until = outcome.resetAt ?? retryAfterHint(outcome.message, now) ?? now + 5 * 60_000;
+		else if (kind === "billing") until = now + 6 * 3600_000;
+		else if (kind === "auth") until = now + 30 * 60_000;
 		else return kind;
-		s.reason = kind;
+		// never shorten a cooldown another call opened (a billing stop must not be replaced by a 5-minute rate limit)
+		if (until > s.coolUntil) {
+			s.coolUntil = until;
+			s.reason = kind;
+		}
 		this.#configured.delete(provider);
 		return kind;
 	}

@@ -10,13 +10,36 @@ import { runSubagent } from "../agents/subagent.ts";
 import { type BaseConfig, loadBaseConfig, matchesAny } from "../config/repo-config.ts";
 import type { LedgerEntry } from "../durable/docs.ts";
 import { git, prDiff } from "../git/workspace.ts";
-import { AnchorMap } from "../github/diff.ts";
 import { services } from "../runtime.ts";
 import { binResolver, runScanners, scannersFor } from "../scanners/registry.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import { runChecks } from "./checks.ts";
 import type { Finding, Severity } from "./finding.ts";
 import { batchGroups, ocrPlan } from "./ocr.ts";
+import { redactSecrets } from "./redact.ts";
+
+/**
+ * Changed paths from Git's NUL-delimited inventory (new path for renames, old path for deletions). Unlike the patch
+ * parser, it can't lose a path with spaces whose diff has no ---/+++ lines (binary or mode-only changes).
+ */
+async function changedPathsOf(mirror: string, from: string, to: string): Promise<string[]> {
+	const out = await git(mirror, ["diff", "--no-ext-diff", "-z", "--name-status", "-M", `${from}..${to}`]);
+	return namesFromNameStatusZ(out);
+}
+export function namesFromNameStatusZ(out: string): string[] {
+	const parts = out.split("\0");
+	const paths: string[] = [];
+	for (let i = 0; i < parts.length - 1; ) {
+		const status = parts[i++]!;
+		if (!status) continue;
+		// renames and copies carry two paths: old, new
+		if (status.startsWith("R") || status.startsWith("C")) {
+			i++;
+			paths.push(parts[i++]!);
+		} else paths.push(parts[i++]!);
+	}
+	return [...new Set(paths)];
+}
 
 export type Prepared = {
 	/** owner/repo */
@@ -56,22 +79,29 @@ export type PrepareInput = {
 export async function prepare(i: PrepareInput): Promise<Prepared> {
 	const { workspace } = services();
 	const stacked = !!i.defaultBranch && i.defaultBranch !== i.baseRef;
-	await workspace.fetch(i.fullName, i.cloneUrl, i.token, [
-		`+refs/pull/${i.prNumber}/head:refs/bb/pr/${i.prNumber}`,
-		`+refs/heads/${i.baseRef}:refs/bb/base/${i.baseRef}`,
-		...(stacked ? [`+refs/heads/${i.defaultBranch}:refs/bb/base/${i.defaultBranch}`] : []),
-	]);
+	// config must come from a branch the PR author can't change: without the default branch that can't be checked
+	if (!i.defaultBranch)
+		throw new Error("the repository's default branch is unknown; can't pick a trusted config commit");
+	await workspace
+		.fetch(i.fullName, i.cloneUrl, i.token, [
+			`+refs/pull/${i.prNumber}/head:refs/bb/pr/${i.prNumber}`,
+			`+refs/heads/${i.baseRef}:refs/bb/base/${i.baseRef}`,
+			...(stacked ? [`+refs/heads/${i.defaultBranch}:refs/bb/base/${i.defaultBranch}`] : []),
+		])
+		.catch((e: unknown) => {
+			// git's error repeats its argv, which carries the auth header: never let it reach logs or task errors
+			throw new Error(redactSecrets(e instanceof Error ? e.message : String(e)));
+		});
 	const co = await workspace.checkout(i.fullName, `pr${i.prNumber}-g${i.generation}`, i.headSha, i.baseSha);
 	const diff = await prDiff(co.mirror, co.mergeBase, i.headSha);
-	const anchors = AnchorMap.fromDiff(diff);
-	const changedPaths = anchors.changedPaths();
+	const changedPaths = await changedPathsOf(co.mirror, co.mergeBase, i.headSha);
 	let incremental = false;
 	let deltaFrom = co.mergeBase;
 	let deltaPaths = changedPaths;
 	if (!i.full && i.lastReviewedSha && i.lastReviewedSha !== i.headSha) {
 		const { isAncestor } = await import("../git/workspace.ts");
 		if (await isAncestor(co.mirror, i.lastReviewedSha, i.headSha)) {
-			const delta = AnchorMap.fromDiff(await prDiff(co.mirror, i.lastReviewedSha, i.headSha)).changedPaths();
+			const delta = await changedPathsOf(co.mirror, i.lastReviewedSha, i.headSha);
 			// fall back to full when the delta is most of the PR
 			if (delta.length > 0 && delta.length <= Math.max(1, changedPaths.length * 0.5)) {
 				incremental = true;
@@ -82,8 +112,13 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 	}
 	// Config comes from a commit the PR author can't change in this PR. For a stacked PR the base is the parent PR's
 	// branch (unmerged, same author), so read config from the default branch instead.
+	// If the default branch can't be resolved, fail: falling back to the merge base would trust the parent PR's branch.
 	const configSha = stacked
-		? (await git(co.mirror, ["rev-parse", `refs/bb/base/${i.defaultBranch}`]).catch(() => co.mergeBase)).trim()
+		? (
+				await git(co.mirror, ["rev-parse", "--verify", `refs/bb/base/${i.defaultBranch}^{commit}`]).catch(() => {
+					throw new Error(`can't resolve the default branch ${i.defaultBranch} to read trusted config`);
+				})
+			).trim()
 		: co.mergeBase;
 	const base = await loadBaseConfig(co.mirror, configSha);
 	const { fileWeights, generatedByHeader, planAreas } = await import("./areas.ts");
@@ -126,7 +161,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 	};
 }
 
-export async function scan(p: Prepared, scratch: string): Promise<ScanResult[]> {
+export async function scan(p: Prepared, scratch: string, signal?: AbortSignal): Promise<ScanResult[]> {
 	const { scanners } = services();
 	const list = scannersFor({ ...scanners, enabled: p.base.config.scanners });
 	mkdirSync(scratch, { recursive: true });
@@ -141,6 +176,7 @@ export async function scan(p: Prepared, scratch: string): Promise<ScanResult[]> 
 			changedPaths: p.changedPaths.filter((f) => !matchesAny(f, p.base.config.exclude)),
 			baseFiles: p.base.scannerFiles,
 			bin: binResolver(scanners.toolsDir),
+			...(signal ? { signal } : {}),
 		},
 		scratch,
 	);
@@ -179,7 +215,6 @@ export async function aiReview(
 ): Promise<AiOutcome> {
 	const empty = { findings: [], reviewers: 0, tokens: 0, usd: 0, models: [], fallbackUsed: false, ranOrigins: [] };
 	if (!pr.aiEnabled || !p.base.config.ai) return { status: "disabled", ...empty };
-	const { config, dryRun } = services();
 	mkdirSync(scratch, { recursive: true });
 	let plan: Awaited<ReturnType<typeof ocrPlan>>;
 	try {
@@ -205,7 +240,6 @@ export async function aiReview(
 	if (batches.length === 0) return { status: "skipped", detail: "no reviewable files", ...empty };
 	const MAX_PARALLEL = 4;
 	const results: { reviewer: string; r: Awaited<ReturnType<typeof runSubagent>> }[] = [];
-	const prompts: { key: string; instructions: string; input: string }[] = [];
 	const queue = [...batches];
 	const workers = Array.from({ length: Math.min(MAX_PARALLEL, queue.length) }, async () => {
 		for (let b = queue.shift(); b; b = queue.shift()) {
@@ -229,7 +263,6 @@ export async function aiReview(
 						}
 					: {}),
 			});
-			if (dryRun?.showPrompt) prompts.push({ key: b.id, instructions, input });
 			results.push({
 				reviewer: "batch",
 				r: await runSubagent(
@@ -268,7 +301,6 @@ export async function aiReview(
 				? { incrementalNote: `Incremental review: only changes since \`${p.deltaFrom.slice(0, 7)}\` are shown.` }
 				: {}),
 		});
-		if (dryRun?.showPrompt) prompts.push({ key: "main", instructions, input });
 		results.push({
 			reviewer: "main",
 			r: await runSubagent(
@@ -287,7 +319,6 @@ export async function aiReview(
 		});
 	})();
 	await Promise.all([...workers, main]);
-	void config;
 	const findings: Finding[] = [];
 	let tokens = 0;
 	let usd = 0;
@@ -336,7 +367,6 @@ export async function aiReview(
 		models: [...models],
 		fallbackUsed,
 		ranOrigins: [...new Set(results.filter((x) => x.r.status === "done").map((x) => `ai:${x.reviewer}`))],
-		...(dryRun?.showPrompt ? { prompts } : {}),
 	};
 }
 

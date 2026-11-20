@@ -54,21 +54,25 @@ export async function generatedByHeader(
 }
 
 export async function fileWeights(mirror: string, from: string, to: string): Promise<FileWeight[]> {
-	const out = await git(mirror, ["diff", "--numstat", "-M", `${from}..${to}`]);
-	return out
-		.split("\n")
-		.filter(Boolean)
-		.map((l) => {
-			const [a, d, ...rest] = l.split("\t");
-			// renames: "old => new" or "dir/{old => new}/x"
-			let path = rest.join("\t");
-			const brace = /^(.*)\{.* => (.*)\}(.*)$/.exec(path);
-			if (brace) path = `${brace[1]}${brace[2]}${brace[3]}`.replace(/\/\//g, "/");
-			else if (path.includes(" => ")) path = path.split(" => ")[1]!;
-			const added = a === "-" ? 0 : Number(a);
-			const deleted = d === "-" ? 0 : Number(d);
-			return { path, added, deleted, weight: Math.round(added + 0.2 * deleted) };
-		});
+	// -z: raw paths (no quoting), and a rename's old and new path as separate fields: "a\td\t\0old\0new\0"
+	const out = await git(mirror, ["diff", "--numstat", "-z", "-M", `${from}..${to}`]);
+	const parts = out.split("\0");
+	const weights: FileWeight[] = [];
+	for (let i = 0; i < parts.length; i++) {
+		const rec = parts[i]!;
+		if (!rec) continue;
+		const [a, d, inline] = rec.split("\t");
+		let path = inline ?? "";
+		if (path === "") {
+			i++; // old path
+			path = parts[++i] ?? "";
+		}
+		if (!path) continue;
+		const added = a === "-" ? 0 : Number(a);
+		const deleted = d === "-" ? 0 : Number(d);
+		weights.push({ path, added, deleted, weight: Math.round(added + 0.2 * deleted) });
+	}
+	return weights;
 }
 
 const dirOf = (p: string) => p.split("/").slice(0, -1).join("/");
@@ -96,7 +100,10 @@ export function planAreas(
 ): AreaPlan {
 	const maxAreas = opts.maxAreas ?? Number(process.env.BB_MAX_AREAS ?? 8);
 	const skipped = weights.filter((w) => isSkippable(w.path, opts.exclude)).map((w) => w.path);
-	const files = weights.filter((w) => !isSkippable(w.path, opts.exclude) && w.weight > 0);
+	// zero-weight paths (pure renames, mode changes, tiny deletions) still get reviewed: cost 1 line, for packing only
+	const files = weights
+		.filter((w) => !isSkippable(w.path, opts.exclude))
+		.map((w) => (w.weight > 0 ? w : { ...w, weight: 1 }));
 	const totalLines = files.reduce((s, f) => s + f.weight, 0);
 	const maxLines = Math.max(
 		opts.maxLines ?? Number(process.env.BB_AREA_LINES ?? 1500),
@@ -163,8 +170,12 @@ export function planAreas(
 		flush();
 	}
 	const areas: Area[] = [];
+	const cap = Math.max(1, maxAreas);
 	for (const p of pieces.sort((a, b) => b.lines - a.lines)) {
-		const fit = areas.find((a) => a.lines + p.lines <= maxLines);
+		// at the area cap, the smallest area grows instead of the count
+		const fit =
+			areas.find((a) => a.lines + p.lines <= maxLines) ??
+			(areas.length >= cap ? areas.reduce((m, a) => (a.lines < m.lines ? a : m)) : undefined);
 		if (fit) {
 			fit.paths.push(...p.paths);
 			fit.lines += p.lines;

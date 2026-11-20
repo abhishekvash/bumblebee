@@ -4,12 +4,14 @@
  *
  * Roles (user decisions, 2026-11-20):
  *   Opus 5.5:           verifier (medium) and hunter (high) in the funnel; main review, lead, replies (medium).
- *   Sol 6.2 (high):     native OCR review (funnel stage 1); override with BB_OCR_MODEL / BB_OCR_EFFORT.
- *   Astra 6.2 (medium): native OCR review (funnel stage 1) and design review.
+ *   Sol 6.2 (high):     native OCR review (funnel stage 1; BB_OCR_MODEL / BB_OCR_EFFORT) and design review
+ *                       (BB_DESIGN_MODEL / BB_DESIGN_EFFORT). Both are subscription-only (no paid route).
+ *   Astra 6.2:          in the Codex catalog (BB_ASTRA_MODEL) for overrides; no role uses it by default.
  *   Sol 6.1 (high):     focused checks (custom agents), legacy OCR batch reviewers.
  * No cross-model fallback: when a role's model is rate-limited the work waits and retries (admission controller).
  * The only alternative per role is the SAME model on its paid API key, used only under a daily spend ceiling.
  */
+import { existsSync } from "node:fs";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { createModels, type MutableModels } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
@@ -31,20 +33,26 @@ const OPUS: readonly ModelRef[] = [
 	{ provider: "anthropic", modelId: process.env.BB_OPUS_MODEL ?? "claude-opus-5-5" },
 ];
 export const ASTRA_ID = process.env.BB_ASTRA_MODEL ?? "gpt-6.2-astra";
-const ASTRA: readonly ModelRef[] = [
-	{ provider: "openai-codex", modelId: ASTRA_ID },
-	{ provider: "openai", modelId: ASTRA_ID },
-];
 const SOL: readonly ModelRef[] = [
 	{ provider: "openai-codex", modelId: process.env.BB_SOL_MODEL ?? "gpt-6.1-sol" },
 	{ provider: "openai", modelId: process.env.BB_SOL_MODEL ?? "gpt-6.1-sol" },
 ];
 
+const THINKING = new Set<ModelThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+/** A thinking level from the environment, validated at startup (a typo would otherwise break every review stage). */
+function thinkingFrom(name: string, fallback: ModelThinkingLevel): ModelThinkingLevel {
+	const v = process.env[name];
+	if (v === undefined || v === "") return fallback;
+	if (!THINKING.has(v as ModelThinkingLevel))
+		throw new Error(`${name}=${v} is not a thinking level (${[...THINKING].join(", ")})`);
+	return v as ModelThinkingLevel;
+}
+
 export const ROLES: Record<Role, RoleSpec> = {
 	main: { chain: OPUS, thinking: "medium", label: "Opus · main review" },
 	design: {
 		chain: [{ provider: "openai-codex", modelId: process.env.BB_DESIGN_MODEL ?? "gpt-6.2-sol" }],
-		thinking: (process.env.BB_DESIGN_EFFORT as ModelThinkingLevel | undefined) ?? "high",
+		thinking: thinkingFrom("BB_DESIGN_EFFORT", "high"),
 		label: "Sol · design review",
 	},
 	verify: { chain: OPUS, thinking: "medium", label: "Opus · verifier" },
@@ -52,7 +60,7 @@ export const ROLES: Record<Role, RoleSpec> = {
 	consolidate: { chain: OPUS, thinking: "medium", label: "Opus · consolidator" },
 	ocr: {
 		chain: [{ provider: "openai-codex", modelId: process.env.BB_OCR_MODEL ?? "gpt-6.2-sol" }],
-		thinking: (process.env.BB_OCR_EFFORT as ModelThinkingLevel | undefined) ?? "high",
+		thinking: thinkingFrom("BB_OCR_EFFORT", "high"),
 		label: "native OCR review",
 	},
 	lead: { chain: OPUS, thinking: "medium", label: "Opus · lead" },
@@ -61,24 +69,19 @@ export const ROLES: Record<Role, RoleSpec> = {
 	check: { chain: SOL, thinking: "high", label: "Sol high · focused checks" },
 };
 
-/** Back-compat for config/check frontmatter that still says deep/fast. */
 export type Tier = Role;
-export function roleFor(x: string | undefined, fallback: Role): Role {
-	return x && x in ROLES ? (x as Role) : fallback;
-}
 
 export async function createBumblebeeModels(config: Config): Promise<MutableModels> {
 	const models = createModels({ credentials: new FileCredentialStore(config.paths.credentials) });
 	models.setProvider(withNewerCodexModels(openaiCodexProvider()));
 	models.setProvider(openaiProvider());
 	models.setProvider(anthropicProvider());
-	try {
-		// Vendored + compiled (see vendor/pi-claude-code/COMMIT). Optional: absent dist just disables the route.
+	// Vendored + compiled (see vendor/pi-claude-code/COMMIT). Optional: an unbuilt dist just disables the route (Opus
+	// then needs ANTHROPIC_API_KEY). Any other failure (a broken import, a throwing constructor) is surfaced.
+	if (existsSync(new URL("../../vendor/pi-claude-code/dist/provider.js", import.meta.url))) {
 		const { createClaudeCodeProvider } = await import("../../vendor/pi-claude-code/dist/provider.js");
 		models.setProvider(createClaudeCodeProvider());
-	} catch {
-		// claude-code provider not built; Opus then needs ANTHROPIC_API_KEY.
-	}
+	} else console.error("claude-code provider not built (vendor/pi-claude-code/dist); Opus uses the API route only");
 	return models;
 }
 

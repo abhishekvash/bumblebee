@@ -36,12 +36,29 @@ export async function ocrPlan(a: {
 	if (a.exclude.length) common.push("--exclude", a.exclude.join(","));
 	const pv = await exec(a.bin, ["delegate", "preview", ...common], { cwd: a.worktree, timeoutMs: 120_000 });
 	if (pv.code !== 0) throw new Error(`ocr delegate preview failed: ${pv.spawnError ?? tail(pv.stderr || pv.stdout)}`);
-	const preview = JSON.parse(pv.stdout) as OcrPreview;
+	const preview = JSON.parse(pv.stdout) as OcrPreview | null;
+	if (!preview || !Array.isArray(preview.reviewable_files))
+		throw new Error("ocr delegate preview returned no file list");
 	const files = preview.reviewable_files.filter((f) => f.status !== "deleted").map((f) => f.path);
 	if (files.length === 0) return { preview, groups: [] };
-	const rl = await exec(a.bin, ["delegate", "rule", ...common, ...files], { cwd: a.worktree, timeoutMs: 120_000 });
+	// `--`: PR filenames are positional data even when they start with a dash
+	const rl = await exec(a.bin, ["delegate", "rule", ...common, "--", ...files], {
+		cwd: a.worktree,
+		timeoutMs: 120_000,
+	});
 	if (rl.code !== 0) throw new Error(`ocr delegate rule failed: ${rl.spawnError ?? tail(rl.stderr || rl.stdout)}`);
-	const groups = (JSON.parse(rl.stdout) as { groups: OcrRuleGroup[] }).groups;
+	const groups = (JSON.parse(rl.stdout) as { groups?: unknown } | null)?.groups;
+	const valid = (g: unknown): g is OcrRuleGroup => {
+		const x = g as Partial<OcrRuleGroup> | null;
+		return (
+			!!x &&
+			typeof x.group_id === "number" &&
+			typeof x.rule === "string" &&
+			Array.isArray(x.files) &&
+			x.files.every((f) => typeof f === "string")
+		);
+	};
+	if (!Array.isArray(groups) || !groups.every(valid)) throw new Error("ocr delegate rule returned no valid groups");
 	return { preview, groups };
 }
 

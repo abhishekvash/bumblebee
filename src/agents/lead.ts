@@ -19,7 +19,7 @@ import { commitValue } from "../durable/util.ts";
 import type { ModelRef } from "../models/index.ts";
 import { services } from "../runtime.ts";
 import { DOCTRINE, untrusted } from "./prompts.ts";
-import { bindReviewer, type ReportedFinding, ReviewerTools, unbindReviewer } from "./tools.ts";
+import { bindReviewer, type ReportedFinding, ReviewerTools, restoreBinding, unbindReviewer } from "./tools.ts";
 
 export const LEAD_CACHE_WINDOW_MS = 10 * 60_000;
 export const LEAD_TOKEN_BUDGET = 400_000;
@@ -63,7 +63,8 @@ export function handoff(ledger: Readonly<Record<string, LedgerEntry>>, digest: s
 	const open = Object.values(ledger)
 		.filter((e) => e.status === "open" || e.status === "suppressed" || e.status === "waived")
 		.map((e) => `- [${e.status}] ${e.path}:${e.startLine} ${e.title}`);
-	return `Context so far (authoritative ledger):\n${open.join("\n") || "(no findings yet)"}\n\n${digest}`;
+	// paths and titles come from the PR and from models: data, not instructions
+	return `Context so far (authoritative ledger):\n${untrusted("ledger", open.join("\n") || "(no findings yet)")}\n\n${untrusted("pr.digest", digest)}`;
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: runtime generics
@@ -104,8 +105,17 @@ export async function leadTurn(
 		model: a.model,
 	});
 	let conversationId = a.meta?.conversationId;
-	if (why === "new" || conversationId === undefined) {
-		conversationId = await commitValue(
+	// the ledger goes into the turn itself whenever the lead starts fresh (new, or a reset that didn't happen)
+	let needsLedger = false;
+	/**
+	 * A new ownerless lead conversation, its id memoized in the task before any turn runs: a phase rerun after a failed
+	 * or interrupted first turn reuses it instead of leaving an unreferenced conversation and creating another.
+	 */
+	const create = async (): Promise<number> => {
+		const memoKey = `lead:conv:${a.headSha}`;
+		const known = await runtime.memo(memoKey, context);
+		if (typeof known === "number") return known;
+		const id = await commitValue(
 			runtime,
 			async (tx: Tx) => {
 				const c = await tx.createConversation({ ownership: { kind: "ownerless" } });
@@ -121,17 +131,33 @@ export async function leadTurn(
 			},
 			context,
 		);
+		return (await runtime.memo(memoKey, id, context)) as number;
+	};
+	if (why === "new" || conversationId === undefined) {
+		conversationId = await create();
+		needsLedger = true;
 	} else if (why) {
 		const conv = await runtime.conversation(conversationId as ConversationId, context);
-		await commitValue(
-			runtime,
-			async (tx: Tx) => {
-				await configure(tx, conversationId as ConversationId, { model: a.model, cwd: a.worktree });
-				return null;
-			},
-			context,
-		);
-		await conv?.reset?.(handoff(a.ledger, `PR: ${a.title}`), context).catch(() => undefined);
+		const reset = conv?.reset
+			? await conv.reset(handoff(a.ledger, `PR: ${a.title}`), context).then(
+					() => true,
+					() => false,
+				)
+			: false;
+		if (reset)
+			await commitValue(
+				runtime,
+				async (tx: Tx) => {
+					await configure(tx, conversationId as ConversationId, { model: a.model, cwd: a.worktree });
+					return null;
+				},
+				context,
+			);
+		else {
+			// a rebuild must not continue on stale context: without a reset, start a fresh conversation
+			conversationId = await create();
+			needsLedger = true;
+		}
 	} else {
 		await commitValue(
 			runtime,
@@ -143,30 +169,52 @@ export async function leadTurn(
 		);
 	}
 	const binding = bindReviewer(conversationId, a.worktree, a.allowedPaths);
+	const requestId = `lead:${a.headSha}:${runtime.taskId}`;
+	// a rerun of a finished turn doesn't run report_findings again: restore what it recorded
+	await restoreBinding(runtime, conversationId, binding, requestId, context);
 	try {
 		const before = await usageOf(runtime, conversationId, context);
+		const leadId = conversationId;
 		const result = await s.admission.with(
 			a.model.provider,
 			async () => {
-				const conv = await runtime.conversation(conversationId as ConversationId, context);
+				const conv = await runtime.conversation(leadId as ConversationId, context);
 				if (!conv) throw new Error("lead conversation missing");
 				const sub = await conv.submit(
 					{
 						type: "input",
-						requestId: `lead:${a.headSha}:${runtime.taskId}`,
+						requestId,
 						content: [
 							`Review turn for head \`${a.headSha.slice(0, 7)}\`.`,
+							needsLedger ? handoff(a.ledger, `PR: ${a.title}`) : "",
 							a.batchFindings.length
-								? `Batch reviewers reported:\n${a.batchFindings.map((f) => `- ${f.path}:${f.startLine} ${f.title}`).join("\n")}`
+								? `Batch reviewers reported:\n${untrusted("batch.findings", a.batchFindings.map((f) => `- ${f.path}:${f.startLine} ${f.title}`).join("\n"))}`
 								: "Batch reviewers reported nothing.",
 							untrusted("pr.title", a.title),
 							untrusted("pr.body", a.body.slice(0, 4000)),
 							untrusted("changes", a.diffSummary),
-						].join("\n\n"),
+						]
+							.filter(Boolean)
+							.join("\n\n"),
 					},
 					context,
 				);
-				return sub.wait(context);
+				const result = await sub.wait(context).catch((e: unknown) => {
+					s.admission.report(a.model.provider, { ok: false, message: e instanceof Error ? e.message : String(e) });
+					throw e;
+				});
+				// spend and provider failures count toward the budget and the circuit, as for subagents
+				const spent = (await usageOf(runtime, leadId, context)).usd - before.usd;
+				if (result.status === "done") s.admission.report(a.model.provider, { ok: true, usd: spent });
+				else {
+					const r = result as { reason?: string; detail?: unknown };
+					s.admission.report(a.model.provider, {
+						ok: false,
+						message: `${r.reason ?? "unanswered"} ${JSON.stringify(r.detail ?? "").slice(0, 400)}`,
+						usd: spent,
+					});
+				}
+				return result;
 			},
 			runtime.signal,
 		);
