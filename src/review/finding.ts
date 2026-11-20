@@ -61,7 +61,9 @@ function normalize(text: string): string {
  */
 export function fingerprint(f: Finding): string {
 	const anchor = f.anchorText !== undefined ? normalize(f.anchorText) : `L${f.startLine}`;
-	const extra = f.origin.kind === "ai" || f.origin.kind === "design" ? normalize(f.title) : "";
+	// fpTitle: the title before the Opus pass rewrote it, so a rewrite doesn't change identity
+	const title = typeof f.meta?.fpTitle === "string" ? f.meta.fpTitle : f.title;
+	const extra = f.origin.kind === "ai" || f.origin.kind === "design" ? normalize(title) : "";
 	return createHash("sha256")
 		.update([originKey(f.origin), f.rule, f.path, anchor, extra].join("\u0000"))
 		.digest("hex")

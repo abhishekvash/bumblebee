@@ -18,6 +18,7 @@ import { promisify } from "node:util";
 import type { Context } from "@earendil-works/chord/context";
 import { type ConversationId, configure, defineExtension, defineTool, type Tx } from "@earendil-works/pi-durable";
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { codemodeEnabled, REVIEWER_CODEMODE } from "../../agents/codemode.ts";
 import { untrusted } from "../../agents/prompts.ts";
 import { RetryLater } from "../../agents/subagent.ts";
 import { bindReviewer, grepTool, listFilesTool, readFileTool, unbindReviewer } from "../../agents/tools.ts";
@@ -186,6 +187,10 @@ const submitTool = defineTool({
 	},
 });
 
+/** With code mode on, the model gets codemode + submit_design; scripts call the read/search/screen tools. */
+const DESIGN_MODEL_TOOLS = { remove: [readFileTool, grepTool, listFilesTool, extractTool, searchTool, screenTool] };
+const DESIGN_CODEMODE_HINT = `\n\n## Tools\nUse the \`codemode\` tool for all reading and searching: one script per step that runs every call you need in parallel\n(\`tools.read_file\`, \`tools.grep\`, \`tools.list_files\`, \`tools.design_extract\`, \`tools.design_search\`, \`tools.design_screen\`),\nprinting only what matters. Call \`submit_design\` directly.`;
+
 export const DesignTools = defineExtension({
 	name: "bb.design",
 	tools: [readFileTool, grepTool, listFilesTool, extractTool, searchTool, screenTool, submitTool],
@@ -271,8 +276,9 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 					await configure(tx, c.id, {
 						model: pick.model,
 						thinkingLevel: pick.thinking,
-						extensions: [DesignTools],
-						instructions: `${persona}\n\n## Principles\n${principles}`,
+						extensions: codemodeEnabled() ? [DesignTools, REVIEWER_CODEMODE] : [DesignTools],
+						...(codemodeEnabled() ? { modelTools: DESIGN_MODEL_TOOLS } : {}),
+						instructions: `${persona}\n\n## Principles\n${principles}${codemodeEnabled() ? DESIGN_CODEMODE_HINT : ""}`,
 						cwd: p.worktree,
 						maxTurns: 40,
 					});

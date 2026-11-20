@@ -28,7 +28,11 @@ function originLabel(p: Placed): string {
 					? "AI review (Opus)"
 					: o.reviewer === "lead"
 						? "AI review (cross-file)"
-						: "AI review (Sol)"
+						: o.reviewer === "ocr"
+							? "AI review (OCR, checked by Opus)"
+							: o.reviewer === "denoise"
+								? "AI review (Opus)"
+								: "AI review (Sol)"
 			: o.kind === "check"
 				? `check: ${o.check}`
 				: "design";
@@ -55,6 +59,8 @@ export function renderComment(group: CommentGroup, runId: string): string {
 	return lines.join("\n");
 }
 
+export type DenoiseRow = { title: string; path: string; line: number; source: string; reason: string };
+
 export type SummaryInput = {
 	runId: string;
 	headSha: string;
@@ -68,6 +74,14 @@ export type SummaryInput = {
 	ai: { status: "done" | "skipped" | "failed" | "disabled"; detail?: string; reviewers?: number; findings?: number };
 	design?: { status: "done" | "skipped" | "degraded" | "failed" | "disabled"; markdown?: string; detail?: string };
 	checks?: { ran: string[]; failed: string[] };
+	denoise?: {
+		status: "done" | "failed" | "skipped";
+		detail?: string;
+		candidates: number;
+		kept: number;
+		dropped: readonly DenoiseRow[];
+		low: readonly DenoiseRow[];
+	};
 	cost?: { tokens: number; usd: number; models: string[]; fallbackUsed?: boolean };
 	configErrors?: readonly string[];
 	hidden: number;
@@ -99,6 +113,27 @@ export function renderSummary(s: SummaryInput): { summary: string; overflow: str
 				? "disabled for this PR (bot author or repo config)"
 				: `${s.ai.status}${s.ai.detail ? `: ${s.ai.detail}` : ""}`;
 	out.push("", `### AI review`, aiLine);
+	if (s.denoise) {
+		const d = s.denoise;
+		if (d.status === "done")
+			out.push(
+				`Opus checked ${d.candidates} candidate finding(s) from OCR, linters, checks and design review: kept ${d.kept}, filtered ${d.dropped.length}.`,
+			);
+		else if (d.status === "failed") out.push(`> ⚠️ Opus pass failed, findings shown unfiltered: ${d.detail ?? ""}`);
+		const rows = (xs: readonly DenoiseRow[]) =>
+			xs.map((r) => `- **${r.title}** · \`${r.path}:${r.line}\` · ${r.source}${r.reason ? `: ${r.reason}` : ""}`);
+		if (d.low.length)
+			out.push("", `<details><summary>Minor (${d.low.length})</summary>`, "", ...rows(d.low), "", "</details>");
+		if (d.dropped.length)
+			out.push(
+				"",
+				`<details><summary>Filtered as noise (${d.dropped.length})</summary>`,
+				"",
+				...rows(d.dropped),
+				"",
+				"</details>",
+			);
+	}
 	if (s.checks && (s.checks.ran.length || s.checks.failed.length)) {
 		out.push(
 			"",

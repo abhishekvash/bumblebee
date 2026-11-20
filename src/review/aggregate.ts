@@ -100,6 +100,11 @@ export function aggregate(input: AggregateInput): Aggregated {
 			hiddenSet.add(p.fp);
 			continue;
 		}
+		// dropped by the Opus pass: hidden (shown in the summary's filtered list), but still "seen", so not fixed
+		if (p.finding.meta?.denoise === "dropped" && !p.finding.blocking) {
+			hiddenSet.add(p.fp);
+			continue;
+		}
 		if (!kept.has(p) && !deterministic) {
 			hiddenSet.add(p.fp);
 			continue;
@@ -136,7 +141,8 @@ export function aggregate(input: AggregateInput): Aggregated {
 	const summaryOnly: Placed[] = [];
 	const groupIndex = new Map<string, CommentGroup>();
 	for (const p of fresh) {
-		if (p.finding.origin.kind === "design") continue; // design findings live in the Design section only
+		// design findings live in the Design section, unless the Opus pass kept them at or above minSeverity
+		if (p.finding.origin.kind === "design" && p.finding.meta?.denoise !== "kept") continue;
 		if (!p.anchor) {
 			summaryOnly.push(p);
 			continue;

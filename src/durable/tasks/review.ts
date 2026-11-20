@@ -7,11 +7,13 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDocFamily, defineTask, type Tx } from "@earendil-works/pi-durable";
+import { applyDenoise, type DenoiseOutcome } from "../../agents/denoise.ts";
 import { RetryLater } from "../../agents/subagent.ts";
 import { AnchorMap, toReviewComment } from "../../github/diff.ts";
 import { Publisher } from "../../github/outbox.ts";
 import { type Aggregated, aggregate } from "../../review/aggregate.ts";
 import { fingerprint, isDeterministic, originKey } from "../../review/finding.ts";
+import { denoiseStage, denoiseSummary, funnelOutcome, ocrStage } from "../../review/funnel.ts";
 import { computeGate, type GateResult } from "../../review/gate.ts";
 import {
 	type AiOutcome,
@@ -74,6 +76,7 @@ type Work = {
 		detail?: string;
 		findings: AiOutcome["findings"];
 	} | null;
+	denoise: DenoiseOutcome | null;
 	conclusion: string | null;
 	posted: number;
 };
@@ -84,6 +87,7 @@ const EMPTY_WORK: Work = {
 	ai: null,
 	checks: null,
 	design: null,
+	denoise: null,
 	conclusion: null,
 	posted: 0,
 };
@@ -338,6 +342,48 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			const p = w.prepared as Prepared;
 			const st = await runtime.snapshot(PrStateDoc, task.input.pr, context);
 			const ledger = (await runtime.snapshot(LedgerDoc, task.input.pr, context))?.entries ?? {};
+			const checksInput = {
+				checks: p.base.checks,
+				worktree: p.worktree,
+				mirror: p.mirror,
+				from: p.deltaFrom,
+				head: p.headSha,
+				deltaPaths: p.deltaPaths,
+				title: st?.title ?? "",
+				body: st?.body ?? "",
+				scratch: scratchFor(p.worktree, "checks"),
+				astGrepBin: astGrepBin(),
+				aiEnabled: task.input.aiEnabled && p.base.config.ai,
+			};
+			if (p.base.config.pipeline === "funnel") {
+				// stage 1 in parallel: native OCR (Astra), focused checks, design review (Astra); scanners ran in `scan`
+				const aiOn = task.input.aiEnabled && p.base.config.ai;
+				const [ocr, checks, design] = await Promise.all([
+					aiOn ? ocrStage(runtime, p, context) : Promise.resolve(null),
+					runChecks(runtime, checksInput, context),
+					runDesign(runtime, p, task.input, context),
+				]);
+				// stage 2: one Opus pass over everything non-blocking
+				const den = aiOn
+					? await denoiseStage(
+							runtime,
+							p,
+							{ title: st?.title ?? "", body: st?.body ?? "" },
+							(w.scans ?? []) as ScanResult[],
+							ocr,
+							checks,
+							design,
+							context,
+						)
+					: null;
+				await saveWork(runtime, context, "publish", (x) => {
+					x.ai = funnelOutcome(ocr, den);
+					x.checks = checks;
+					x.design = design;
+					x.denoise = den;
+				});
+				return;
+			}
 			const [ai, checks] = await Promise.all([
 				aiReview(
 					runtime,
@@ -347,23 +393,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					scratchFor(p.worktree, "ai"),
 					context,
 				),
-				runChecks(
-					runtime,
-					{
-						checks: p.base.checks,
-						worktree: p.worktree,
-						mirror: p.mirror,
-						from: p.deltaFrom,
-						head: p.headSha,
-						deltaPaths: p.deltaPaths,
-						title: st?.title ?? "",
-						body: st?.body ?? "",
-						scratch: scratchFor(p.worktree, "checks"),
-						astGrepBin: astGrepBin(),
-						aiEnabled: task.input.aiEnabled && p.base.config.ai,
-					},
-					context,
-				),
+				runChecks(runtime, checksInput, context),
 			]);
 			if (ai.status === "done" && p.base.config.lead)
 				await runLead(runtime, p, task.input, ai, ledger, st?.title ?? "", st?.body ?? "", context);
@@ -392,12 +422,15 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 
 			// 2. presentation
 			const anchors = AnchorMap.fromDiff(p.diff);
-			const allFindings = [
-				...scans.flatMap((x) => x.findings),
-				...(w.ai?.findings ?? []),
-				...(w.checks?.findings ?? []),
-				...(w.design?.findings ?? []),
-			];
+			const allFindings = applyDenoise(
+				[
+					...scans.flatMap((x) => x.findings),
+					...(w.ai?.findings ?? []),
+					...(w.checks?.findings ?? []),
+					...(w.design?.findings ?? []),
+				],
+				w.denoise,
+			);
 			const agg: Aggregated = aggregate({
 				findings: allFindings,
 				anchors,
@@ -485,6 +518,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			];
 			const tokens = (w.ai?.tokens ?? 0) + (w.checks?.tokens ?? 0);
 			const usd = (w.ai?.usd ?? 0) + (w.checks?.usd ?? 0);
+			const den = w.denoise ? denoiseSummary(allFindings, w.denoise, p.base.config.minSeverity) : null;
 			const { summary, overflow } = renderSummary({
 				runId,
 				headSha: input.headSha,
@@ -511,6 +545,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 						}
 					: {}),
 				...(w.checks ? { checks: { ran: w.checks.ran, failed: w.checks.failed } } : {}),
+				...(den ? { denoise: den } : {}),
 				...(tokens > 0
 					? { cost: { tokens, usd, models: w.ai?.models ?? [], fallbackUsed: !!w.ai?.fallbackUsed } }
 					: {}),

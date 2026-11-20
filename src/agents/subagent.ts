@@ -6,6 +6,7 @@
  * The admission controller wraps the whole run; failures are classified and may fall back to the next model.
  */
 import type { Context } from "@earendil-works/chord/context";
+import type { Extension } from "@earendil-works/pi-durable";
 import { type ConversationId, configure, type TaskRuntime, UsageDoc } from "@earendil-works/pi-durable";
 import { commitValue } from "../durable/util.ts";
 import type { ModelRef, Role } from "../models/index.ts";
@@ -22,6 +23,8 @@ export type SubagentSpec = {
 	readonly worktree: string;
 	readonly allowedPaths?: ReadonlySet<string>;
 	readonly maxTurns?: number;
+	/** Tool extension (default ReviewerTools). Its read tools must be read_file/grep/list_files for code mode. */
+	readonly extension?: Extension;
 };
 
 export type SubagentResult =
@@ -32,6 +35,10 @@ export type SubagentResult =
 			fallback: boolean;
 			usage: { tokens: number; usd: number };
 			reported: boolean;
+			notes: unknown[];
+			/** Nested read_file/grep/list_files calls. */
+			calls: number;
+			conversationId: number;
 	  }
 	| { status: "unavailable" | "failed"; detail: string };
 
@@ -73,7 +80,9 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 						await configure(tx, conv.id, {
 							model,
 							thinkingLevel: thinking,
-							extensions: codemodeEnabled() ? [ReviewerTools, REVIEWER_CODEMODE] : [ReviewerTools],
+							extensions: codemodeEnabled()
+								? [spec.extension ?? ReviewerTools, REVIEWER_CODEMODE]
+								: [spec.extension ?? ReviewerTools],
 							...(codemodeEnabled() ? { modelTools: CODEMODE_MODEL_TOOLS } : {}),
 							instructions: codemodeEnabled() ? spec.instructions + CODEMODE_HINT : spec.instructions,
 							cwd: spec.worktree,
@@ -113,6 +122,9 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 					fallback,
 					usage: { tokens, usd },
 					reported: binding.reported,
+					notes: binding.notes,
+					calls: binding.calls,
+					conversationId,
 				};
 			}
 			const reason = (result as { reason?: string; detail?: unknown }).reason ?? "unanswered";
@@ -120,7 +132,17 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 			const kind = admission.report(model.provider, { ok: false, message: `${reason} ${detail}` });
 			log.warn({ key: spec.key, provider: model.provider, reason, kind }, "subagent unanswered");
 			if (binding.reported)
-				return { status: "done", findings: binding.findings, model, fallback, usage: { tokens, usd }, reported: true };
+				return {
+					status: "done",
+					findings: binding.findings,
+					model,
+					fallback,
+					usage: { tokens, usd },
+					reported: true,
+					notes: binding.notes,
+					calls: binding.calls,
+					conversationId,
+				};
 			if (kind === "rate_limit" || kind === "billing" || kind === "auth" || reason === "model_error") continue;
 			return { status: "failed", detail: `${model.provider}/${model.modelId}: ${reason} ${detail}` };
 		} catch (e) {

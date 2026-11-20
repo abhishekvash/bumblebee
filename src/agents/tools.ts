@@ -32,6 +32,8 @@ type Binding = {
 	reported: boolean;
 	allowedPaths?: ReadonlySet<string>;
 	notes: unknown[];
+	/** read_file/grep/list_files calls, direct or from code mode scripts. */
+	calls: number;
 };
 const bindings = new Map<number, Binding>();
 
@@ -43,6 +45,7 @@ export function bindReviewer(conversationId: number, root: string, allowedPaths?
 		reported: false,
 		...(allowedPaths ? { allowedPaths } : {}),
 		notes: [],
+		calls: 0,
 	};
 	bindings.set(conversationId, b);
 	return b;
@@ -51,6 +54,9 @@ export function unbindReviewer(conversationId: number): Binding | undefined {
 	const b = bindings.get(conversationId);
 	bindings.delete(conversationId);
 	return b;
+}
+export function bindingOf(conversationId: number): Binding {
+	return binding(conversationId);
 }
 function binding(conversationId: number): Binding {
 	const b = bindings.get(conversationId);
@@ -79,6 +85,7 @@ export const readFileTool = defineTool({
 	replay: "safe",
 	execute: async (args, api) => {
 		const b = binding(api.conversationId as number);
+		b.calls++;
 		const p = contain(b.root, args.path);
 		const st = await fs.stat(p);
 		if (st.isDirectory()) return text(`${args.path} is a directory; use list_files`);
@@ -103,6 +110,7 @@ export const grepTool = defineTool({
 	replay: "safe",
 	execute: async (args, api) => {
 		const b = binding(api.conversationId as number);
+		b.calls++;
 		const argv = [
 			"--no-config",
 			"--line-number",
@@ -136,6 +144,7 @@ export const listFilesTool = defineTool({
 	replay: "safe",
 	execute: async (args, api) => {
 		const b = binding(api.conversationId as number);
+		b.calls++;
 		const dir = contain(b.root, args.dir ?? ".");
 		const { stdout } = await run("git", ["--no-pager", "ls-files", "--", relative(b.root, dir) || "."], {
 			cwd: b.root,
@@ -187,6 +196,10 @@ export const reportFindingsTool = defineTool({
 			b.findings.push(f as ReportedFinding);
 		}
 		b.reported = true;
+		if (process.env.BB_DEBUG_REPORT)
+			console.error(
+				`[report] got=${args.findings.length} kept=${args.findings.length - errors.length} ${errors.slice(0, 5).join("; ")}`,
+			);
 		return {
 			output: [
 				{

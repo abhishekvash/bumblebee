@@ -2,9 +2,10 @@
  * Model access: one pi-ai `Models` with the subscription providers (Codex OAuth, Claude Code CLI) and API-key
  * providers, backed by the file credential store.
  *
- * Roles (user decision, 2026-11-20): exactly two models.
- *   Opus 5.5 (medium): main review, design review, lead (cross-file), replies.
- *   Sol 6.1 (high):    OCR-driven batch reviewers, focused checks (custom agents).
+ * Roles (user decisions, 2026-11-20):
+ *   Opus 5.5 (medium):  denoiser (final funnel stage), main review, lead (cross-file), replies.
+ *   Astra 6.2 (medium): native OCR review (funnel stage 1) and design review.
+ *   Sol 6.1 (high):     focused checks (custom agents), legacy OCR batch reviewers.
  * No cross-model fallback: when a role's model is rate-limited the work waits and retries (admission controller).
  * The only alternative per role is the SAME model on its paid API key, used only under a daily spend ceiling.
  */
@@ -17,7 +18,7 @@ import type { Config } from "../config/env.ts";
 import { FileCredentialStore } from "./credential-store.ts";
 
 export type ModelRef = { readonly provider: string; readonly modelId: string };
-export type Role = "main" | "design" | "lead" | "reply" | "batch" | "check";
+export type Role = "main" | "design" | "lead" | "reply" | "batch" | "check" | "denoise" | "ocr";
 export type RoleSpec = {
 	readonly chain: readonly ModelRef[];
 	readonly thinking: ModelThinkingLevel;
@@ -28,6 +29,11 @@ const OPUS: readonly ModelRef[] = [
 	{ provider: "claude-code", modelId: process.env.BB_OPUS_MODEL ?? "claude-opus-5-5" },
 	{ provider: "anthropic", modelId: process.env.BB_OPUS_MODEL ?? "claude-opus-5-5" },
 ];
+export const ASTRA_ID = process.env.BB_ASTRA_MODEL ?? "gpt-6.2-astra";
+const ASTRA: readonly ModelRef[] = [
+	{ provider: "openai-codex", modelId: ASTRA_ID },
+	{ provider: "openai", modelId: ASTRA_ID },
+];
 const SOL: readonly ModelRef[] = [
 	{ provider: "openai-codex", modelId: process.env.BB_SOL_MODEL ?? "gpt-6.1-sol" },
 	{ provider: "openai", modelId: process.env.BB_SOL_MODEL ?? "gpt-6.1-sol" },
@@ -35,7 +41,9 @@ const SOL: readonly ModelRef[] = [
 
 export const ROLES: Record<Role, RoleSpec> = {
 	main: { chain: OPUS, thinking: "medium", label: "Opus · main review" },
-	design: { chain: OPUS, thinking: "medium", label: "Opus · design review" },
+	design: { chain: ASTRA, thinking: "medium", label: "Astra · design review" },
+	denoise: { chain: OPUS, thinking: "medium", label: "Opus · denoiser" },
+	ocr: { chain: ASTRA, thinking: "medium", label: "Astra · native OCR review" },
 	lead: { chain: OPUS, thinking: "medium", label: "Opus · lead" },
 	reply: { chain: OPUS, thinking: "medium", label: "Opus · replies" },
 	batch: { chain: SOL, thinking: "high", label: "Sol high · OCR batches" },
@@ -50,7 +58,7 @@ export function roleFor(x: string | undefined, fallback: Role): Role {
 
 export async function createBumblebeeModels(config: Config): Promise<MutableModels> {
 	const models = createModels({ credentials: new FileCredentialStore(config.paths.credentials) });
-	models.setProvider(openaiCodexProvider());
+	models.setProvider(withAstra(openaiCodexProvider()));
 	models.setProvider(openaiProvider());
 	models.setProvider(anthropicProvider());
 	try {
@@ -61,6 +69,23 @@ export async function createBumblebeeModels(config: Config): Promise<MutableMode
 		// claude-code provider not built; Opus then needs ANTHROPIC_API_KEY.
 	}
 	return models;
+}
+
+/**
+ * pi-ai 1.5.2's Codex catalog predates gpt-6.2-astra (the backend serves it; native OCR uses it). Add it as a copy
+ * of the gpt-6-astra entry so the subscription route can address it. No-op once the catalog has it.
+ */
+function withAstra<P extends ReturnType<typeof openaiCodexProvider>>(p: P): P {
+	const known = p.getModels();
+	if (known.some((m) => m.id === ASTRA_ID)) return p;
+	const tmpl = known.find((m) => m.id === "gpt-6-astra");
+	if (!tmpl) return p;
+	const extra = { ...tmpl, id: ASTRA_ID, name: ASTRA_ID };
+	return {
+		...p,
+		getModels: () => [...p.getModels(), extra],
+		getAllModels: () => [...(p.getAllModels?.() ?? p.getModels()), extra],
+	} as P;
 }
 
 /** Providers the operator can log into from the CLI (OAuth/device flows). */

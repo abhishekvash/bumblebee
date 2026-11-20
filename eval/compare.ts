@@ -29,7 +29,7 @@ import { setServices } from "../src/runtime.ts";
 
 type Known = { path: string; line: number; label: string; source: string; confirmed: boolean };
 type KCase = { id: string; repo: string; from: string; to: string; paths?: string[]; known: Known[] };
-type F = { path: string; startLine: number; endLine: number; title: string };
+type F = { path: string; startLine: number; endLine: number; title: string; body?: string; severity?: string; suggestion?: string };
 
 const args = process.argv.slice(2);
 const opt = (k: string) => (args.includes(k) ? args[args.indexOf(k) + 1] : undefined);
@@ -38,14 +38,14 @@ const out = opt("--out") ?? "eval/results/compare.json";
 let cases = JSON.parse(readFileSync("eval/cases/known.json", "utf8")) as KCase[];
 if (opt("--case")) cases = cases.filter((c) => c.id === opt("--case"));
 
-const config = loadConfig({ ...process.env, BB_DATA_DIR: join(tmpdir(), "bb-cmp"), BB_CREDENTIALS: devCredentials() });
+const config = loadConfig({ ...process.env, BB_DATA_DIR: join(tmpdir(), process.env.BB_CMP_TAG ?? "bb-cmp"), BB_CREDENTIALS: devCredentials() });
 const models = await createBumblebeeModels(config);
 const ws = new Workspace(config.paths.mirrors, config.paths.worktrees);
 setServices({ config, log, models, admission: new Admission(models), workspace: ws, scanners: {} as never, github: () => ({}) as never, botLogin: "*", settings: { maxReviews: 1, paused: false, debounceMs: 0 } });
 
 /** Check out `to` into a scratch git repo whose `main` is `from`, restricted to `paths` when given. */
 function prepare(c: KCase): { dir: string; base: string } {
-	const dir = join(tmpdir(), `bb-cmp-${c.id}`);
+	const dir = join(tmpdir(), `${process.env.BB_CMP_TAG ?? "bb-cmp"}-${c.id}`);
 	rmSync(dir, { recursive: true, force: true });
 	mkdirSync(dir, { recursive: true });
 	const g = (...a: string[]) => execFileSync("git", ["-C", dir, ...a], { encoding: "utf8", maxBuffer: 256 << 20 });
@@ -114,6 +114,7 @@ async function bumblebee(dir: string, base: string, id: string): Promise<{ findi
 						if (process.env.BB_CMP_NO_MAIN === "1" || allFiles.length === 0) return;
 						const diff = execFileSync("git", ["-C", mirror, "diff", "--no-color", "-M", `${base}..${head}`, "--", ...allFiles], { encoding: "utf8", maxBuffer: 64 << 20 });
 						const r = await runSubagent(rt, { key: "c-main", tier: "main", instructions: reviewerInstructions({ ruleGroup: [...new Set(batches.map((b) => b.rule))].join("\n\n---\n\n").slice(0, 30_000) }), input: reviewerInput({ title: "change", body: "", files: allFiles, diff: diff.slice(0, 400_000) }), worktree: co.worktree, allowedPaths: new Set(allFiles), maxTurns: 60 }, cx);
+						console.error(`[main] status=${r.status} ${r.status === "done" ? `findings=${r.findings.length} tokens=${r.usage.tokens} model=${r.model.modelId}` : r.detail}`);
 						if (r.status !== "done") {
 							err ??= `main: ${r.detail}`;
 							return;
@@ -123,7 +124,7 @@ async function bumblebee(dir: string, base: string, id: string): Promise<{ findi
 						findings.push(...r.findings.map((f) => ({ ...f, title: `[opus] ${f.title}` })));
 					})();
 					await Promise.all([main, ...
-						Array.from({ length: 4 }, async () => {
+						Array.from({ length: process.env.BB_CMP_NO_BATCH === "1" ? 0 : 4 }, async () => {
 							for (let b = q.shift(); b; b = q.shift()) {
 								const diff = execFileSync("git", ["-C", mirror, "diff", "--no-color", "-M", `${base}..${head}`, "--", ...b.files], { encoding: "utf8", maxBuffer: 64 << 20 });
 								const r = await runSubagent(rt, { key: `c-${b.id}`, tier: "batch", instructions: reviewerInstructions({ ruleGroup: b.rule }), input: reviewerInput({ title: "change", body: "", files: b.files, diff: diff.slice(0, 200_000) }), worktree: co.worktree, allowedPaths: new Set(b.files) }, cx);
@@ -152,7 +153,7 @@ async function bumblebee(dir: string, base: string, id: string): Promise<{ findi
 		h.resume();
 		await h.waitForTask(tid, ctx);
 		await h.close(ctx);
-		return { findings, seconds: Math.round((Date.now() - t0) / 1000), tokens, usd, ...(err && findings.length === 0 ? { error: err } : {}) };
+		return { findings, seconds: Math.round((Date.now() - t0) / 1000), tokens, usd, ...(err ? { error: err } : {}) };
 	} finally {
 		await ws.remove(co).catch(() => undefined);
 		rmSync(scratch, { recursive: true, force: true });
@@ -165,7 +166,7 @@ function nativeOcr(dir: string, base: string): { findings: F[]; seconds: number;
 	const seconds = Math.round((Date.now() - t0) / 1000);
 	try {
 		const d = JSON.parse(r.stdout) as { comments?: { path: string; start_line: number; end_line?: number; content: string }[]; summary?: { total_tokens?: number }; status?: string };
-		return { findings: (d.comments ?? []).map((c) => ({ path: c.path, startLine: c.start_line, endLine: c.end_line ?? c.start_line, title: c.content.slice(0, 120) })), seconds, tokens: d.summary?.total_tokens ?? 0, ...(d.status !== "complete" ? { error: `ocr status ${d.status}` } : {}) };
+		return { findings: (d.comments ?? []).map((c) => ({ path: c.path, startLine: c.start_line, endLine: c.end_line ?? c.start_line, title: c.content.slice(0, 120), body: c.content, ...((c as { severity?: string }).severity ? { severity: (c as { severity?: string }).severity } : {}) })), seconds, tokens: d.summary?.total_tokens ?? 0, ...(d.status !== "complete" ? { error: `ocr status ${d.status}` } : {}) };
 	} catch {
 		return { findings: [], seconds, tokens: 0, error: `ocr failed (exit ${r.status}): ${(r.stderr || "").slice(-300)}` };
 	}
@@ -182,7 +183,7 @@ for (const c of cases) {
 	for (const [name, r] of [["bumblebee", runs[0]], ["ocr", runs[1]]] as const) {
 		if (!r) continue;
 		const s = score(c, r.findings);
-		row[name] = { ...s, findings: r.findings.length, seconds: r.seconds, tokens: r.tokens, ...("usd" in r ? { usd: +(r.usd as number).toFixed(3) } : {}), ...(r.error ? { error: r.error.slice(0, 200) } : {}), all: r.findings.map((f) => `${f.path}:${f.startLine} ${f.title.slice(0, 90)}`) };
+		row[name] = { ...s, findings: r.findings.length, seconds: r.seconds, tokens: r.tokens, ...("usd" in r ? { usd: +(r.usd as number).toFixed(3) } : {}), ...(r.error ? { error: r.error.slice(0, 200) } : {}), all: r.findings.map((f) => `${f.path}:${f.startLine} ${f.title.slice(0, 90)}`), full: r.findings };
 		console.log(`${c.id.padEnd(26)} ${name.padEnd(9)} recall ${(s.recall * 100).toFixed(0).padStart(3)}% (${s.matched.length}/${c.known.length}) confirmed ${Number.isNaN(s.recallConfirmed) ? "  -" : `${(s.recallConfirmed * 100).toFixed(0).padStart(3)}%`} findings ${r.findings.length} ${r.seconds}s${r.error ? ` ERR ${r.error.slice(0, 80)}` : ""}`);
 	}
 	results.push(row);
