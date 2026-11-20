@@ -40,6 +40,19 @@ const SEVERITY: Record<string, Severity> = {
 	info: "low",
 };
 
+/**
+ * OCR's environment. BB_OCR_HOME selects which OCR config and auth it uses (its `~/.opencodereview`): a ChatGPT login,
+ * or an `openai-responses` provider on the API key, which is passed through as OPENAI_RESPONSES_API_KEY. Sessions live
+ * under that HOME too, so resume lookups use the same one.
+ */
+function ocrEnv(): Record<string, string> {
+	const env: Record<string, string> = {};
+	if (process.env.BB_OCR_HOME) env.HOME = process.env.BB_OCR_HOME;
+	const key = process.env.OPENAI_RESPONSES_API_KEY;
+	if (key) env.OPENAI_RESPONSES_API_KEY = key;
+	return env;
+}
+
 export async function ocrReview(a: {
 	bin: string;
 	worktree: string;
@@ -88,6 +101,7 @@ export async function resumableSession(
 	const r = await exec(bin, ["session", "list", "--repo", repo, "--json", "--limit", "20"], {
 		cwd: worktree,
 		timeoutMs: 30_000,
+		env: ocrEnv(),
 		...(signal ? { signal } : {}),
 	});
 	if (r.code !== 0) return undefined;
@@ -157,7 +171,7 @@ async function runOcr(
 	const r = await exec(a.bin, argv, {
 		cwd: a.worktree,
 		timeoutMs: timeoutMin > 0 ? (timeoutMin + 5) * 60_000 : 6 * 3600_000,
-		env: { OCR_LLM_EXTRA_HEADERS: process.env.OCR_LLM_EXTRA_HEADERS ?? "session-id={ocr_session_key}" },
+		env: { ...ocrEnv(), OCR_LLM_EXTRA_HEADERS: process.env.OCR_LLM_EXTRA_HEADERS ?? "session-id={ocr_session_key}" },
 		...(a.signal ? { signal: a.signal } : {}),
 	});
 	a.signal?.throwIfAborted();

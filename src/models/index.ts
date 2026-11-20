@@ -51,7 +51,13 @@ function thinkingFrom(name: string, fallback: ModelThinkingLevel): ModelThinking
 export const ROLES: Record<Role, RoleSpec> = {
 	main: { chain: OPUS, thinking: "medium", label: "Opus · main review" },
 	design: {
-		chain: [{ provider: "openai-codex", modelId: process.env.BB_DESIGN_MODEL ?? "gpt-6.2-sol" }],
+		// BB_DESIGN_PROVIDER=openai routes design review to the paid API (same model) instead of the Codex login
+		chain: [
+			{
+				provider: process.env.BB_DESIGN_PROVIDER ?? "openai-codex",
+				modelId: process.env.BB_DESIGN_MODEL ?? "gpt-6.2-sol",
+			},
+		],
 		thinking: thinkingFrom("BB_DESIGN_EFFORT", "high"),
 		label: "Sol · design review",
 	},
@@ -74,7 +80,7 @@ export type Tier = Role;
 export async function createBumblebeeModels(config: Config): Promise<MutableModels> {
 	const models = createModels({ credentials: new FileCredentialStore(config.paths.credentials) });
 	models.setProvider(withNewerCodexModels(openaiCodexProvider()));
-	models.setProvider(openaiProvider());
+	models.setProvider(withNewerCodexModels(openaiProvider()));
 	models.setProvider(anthropicProvider());
 	// Vendored + compiled (see vendor/pi-claude-code/COMMIT). Optional: an unbuilt dist just disables the route (Opus
 	// then needs ANTHROPIC_API_KEY). Any other failure (a broken import, a throwing constructor) is surfaced.
@@ -93,7 +99,9 @@ const NEWER: readonly [id: string, template: string][] = [
 	["gpt-6.2-sol", "gpt-6.1-sol"],
 	[ASTRA_ID, "gpt-6-astra"],
 ];
-function withNewerCodexModels<P extends ReturnType<typeof openaiCodexProvider>>(p: P): P {
+function withNewerCodexModels<P extends ReturnType<typeof openaiCodexProvider> | ReturnType<typeof openaiProvider>>(
+	p: P,
+): P {
 	const known = p.getModels();
 	const extra = NEWER.filter(([id]) => !known.some((m) => m.id === id)).flatMap(([id, tmpl]) => {
 		const t = known.find((m) => m.id === tmpl);
