@@ -43,7 +43,11 @@ export const ROLES: Record<Role, RoleSpec> = {
 	main: { chain: OPUS, thinking: "medium", label: "Opus · main review" },
 	design: { chain: ASTRA, thinking: "medium", label: "Astra · design review" },
 	denoise: { chain: OPUS, thinking: "medium", label: "Opus · denoiser" },
-	ocr: { chain: ASTRA, thinking: "medium", label: "Astra · native OCR review" },
+	ocr: {
+		chain: process.env.BB_OCR_MODEL ? [{ provider: "openai-codex", modelId: process.env.BB_OCR_MODEL }] : ASTRA,
+		thinking: (process.env.BB_OCR_EFFORT as ModelThinkingLevel | undefined) ?? "medium",
+		label: "native OCR review",
+	},
 	lead: { chain: OPUS, thinking: "medium", label: "Opus · lead" },
 	reply: { chain: OPUS, thinking: "medium", label: "Opus · replies" },
 	batch: { chain: SOL, thinking: "high", label: "Sol high · OCR batches" },

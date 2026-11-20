@@ -42,7 +42,10 @@ const opt = (k: string) => (args.includes(k) ? args[args.indexOf(k) + 1] : undef
 const out = opt("--out") ?? "eval/results/funnel.json";
 const withDesign = args.includes("--design");
 let cases = JSON.parse(readFileSync("eval/cases/known.json", "utf8")) as KCase[];
-if (opt("--case")) cases = cases.filter((c) => c.id === opt("--case"));
+if (opt("--case")) {
+	const ids = new Set(opt("--case")!.split(","));
+	cases = cases.filter((c) => ids.has(c.id));
+}
 const TAG = process.env.BB_CMP_TAG ?? "bb-fun";
 const saved = process.env.BB_FUNNEL_OCR_FROM
 	? (JSON.parse(readFileSync(process.env.BB_FUNNEL_OCR_FROM, "utf8")) as { results: { id: string; ocr?: { full?: { path: string; startLine: number; endLine: number; body?: string; title: string; severity?: string }[] } }[] })
@@ -202,6 +205,7 @@ for (const c of cases) {
 				to: head,
 				model: ROLES.ocr.chain[0]!.modelId,
 				effort: ROLES.ocr.thinking,
+				concurrency: Number(process.env.BB_OCR_CONCURRENCY ?? 4),
 				exclude: [],
 				scratch: join(scratch, "ocr"),
 			});
