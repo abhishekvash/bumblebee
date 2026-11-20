@@ -86,7 +86,17 @@ export function reduce(
 			const { snap } = event;
 			const headChanged = state.headSha !== "" && state.headSha !== snap.headSha;
 			applySnap(snap);
-			if (event.action === "draft") {
+			// the webhook maps a reopen into draft to `draft`, and a closed PR can't otherwise be converted to draft:
+			// on a closed PR that is a reopen (reset closed/epoch), held as a draft until `ready`
+			const reopen = event.action === "reopened" || (state.closed && event.action === "draft");
+			if (reopen) {
+				state.epoch++;
+				state.closed = false;
+				state.merged = false;
+				state.leadConversationId = null;
+			}
+			// a PR reopened as a draft (or converted) waits for `ready`
+			if (event.action === "draft" || (reopen && snap.draft)) {
 				state.pending = null;
 				if (state.active) abortActive = true;
 				effects.push({
@@ -100,22 +110,7 @@ export function reduce(
 				break;
 			}
 			if (event.action === "edited_meta") break;
-			if (event.action === "reopened") {
-				state.epoch++;
-				state.closed = false;
-				state.merged = false;
-				state.leadConversationId = null;
-			}
-			const reason: ReviewReason =
-				event.action === "push"
-					? "push"
-					: event.action === "base_changed"
-						? "base_changed"
-						: event.action === "ready"
-							? "ready"
-							: event.action === "reopened"
-								? "reopened"
-								: "opened";
+			const reason: ReviewReason = event.action;
 			if (event.action === "push" && !headChanged && state.lastReviewedSha === snap.headSha) break; // replayed push
 			newGeneration(reason, false);
 			break;
@@ -130,7 +125,7 @@ export function reduce(
 			break;
 		}
 		case "comment": {
-			if (state.closed) break;
+			if (state.closed || event.authorIsBot) break;
 			if (event.command.kind === "review") {
 				if (state.active && !state.pending) {
 					// a review is running for the current head: re-run after it, full scope
@@ -195,13 +190,12 @@ export async function kick(tx: Tx, settings: RouteSettings, slots?: Slots): Prom
 	if (settings.paused) return;
 	slots ??= await tx.doc(SlotsDoc);
 	const keep: Slots["waiting"] = [];
-	let burst = 0;
 	while (Object.keys(slots.held).length < settings.maxReviews && slots.waiting.length > 0) {
-		const pri = slots.waiting.filter((w) => w.priority);
-		const pickPriority = pri.length > 0 && burst < PRIORITY_BURST;
-		const next = pickPriority ? pri[0]! : slots.waiting[0]!;
+		// the burst count is persisted, so it survives slots freeing one at a time across kicks
+		const pri = slots.waiting.find((w) => w.priority);
+		const normal = slots.waiting.find((w) => !w.priority);
+		const next = pri && (!normal || (slots.priorityBurst ?? 0) < PRIORITY_BURST) ? pri : normal!;
 		slots.waiting.splice(slots.waiting.indexOf(next), 1);
-		burst = pickPriority ? burst + 1 : 0;
 		const state = await tx.doc(PrStateDoc, next.pr, { installationId: 0 });
 		if (state.pending === null || state.closed) continue;
 		if (state.active !== null) {
@@ -229,8 +223,23 @@ export async function kick(tx: Tx, settings: RouteSettings, slots?: Slots): Prom
 		state.pending = null;
 		state.active = { taskId: taskId as number, generation: p.generation };
 		slots.held[String(taskId)] = next.pr;
+		slots.priorityBurst = next.priority ? (slots.priorityBurst ?? 0) + 1 : 0;
 	}
 	slots.waiting.unshift(...keep);
+}
+
+/** Start one reply task per queued ask (no review slot needed). Asks stay queued while paused. */
+async function drainAsks(tx: Tx, state: PrState, pr: PrKey, settings: RouteSettings): Promise<void> {
+	if (state.asks.length === 0 || settings.paused || state.closed) return;
+	const conversationId = await ensureConversation(tx, state);
+	for (const ask of state.asks.splice(0)) {
+		const id = await tx.createTask(
+			ReplyTask,
+			{ pr, ask, installationId: state.installationId },
+			{ ownership: { kind: "conversation" }, conversationId },
+		);
+		state.activeReplies.push(id as number);
+	}
 }
 
 /** Release a review's slot and start the next waiting review, inside the caller's commit. */
@@ -253,6 +262,8 @@ export async function route(
 	settings: RouteSettings,
 	context: Context,
 	now = Date.now(),
+	/** Reconcile: skip (without consuming the delivery id) if the PR's state was updated after this time. */
+	opts: { ifNotUpdatedSince?: number } = {},
 ): Promise<RouteOutcome> {
 	return harness.commit(async (tx) => {
 		const inbox = await tx.doc(InboxDoc);
@@ -277,6 +288,10 @@ export async function route(
 		const installationId =
 			event.type === "pr" || event.type === "closed" ? event.snap.installationId : event.installationId;
 		const state = await tx.doc(PrStateDoc, pr, { installationId });
+		if (opts.ifNotUpdatedSince !== undefined && state.updatedAt > opts.ifNotUpdatedSince) {
+			delete inbox.seen[delivery];
+			return { duplicate: true, abort: [], effects: [] };
+		}
 		state.installationId = installationId;
 		const catalog = await tx.doc(CatalogDoc);
 		const repoName = pr.slice(0, pr.indexOf("#"));
@@ -330,19 +345,7 @@ export async function route(
 			effects.push({ kind: "kick_atlas", installationId, repo: repoName });
 		}
 
-		// replies: one task per ask, no review slot needed
-		if (state.asks.length > 0 && !settings.paused) {
-			const conversationId = await ensureConversation(tx, state);
-			for (const ask of state.asks.splice(0)) {
-				const id = await tx.createTask(
-					ReplyTask,
-					{ pr, ask, installationId },
-					{ ownership: { kind: "conversation" }, conversationId },
-				);
-				state.activeReplies.push(id as number);
-			}
-		}
-
+		await drainAsks(tx, state, pr, settings);
 		await kick(tx, settings);
 		return { duplicate: false, abort, effects };
 	}, context);
@@ -363,8 +366,10 @@ export async function repair(
 	inboxTtlMs: number,
 	now = Date.now(),
 ): Promise<{ freed: string[]; reAborted: number[] }> {
-	const live = new Set((await harness.inspect(context)).tasks.map((t) => t.record.id as number));
+	// slots BEFORE liveness: a review created after this snapshot is not a candidate, and one in it that inspect()
+	// doesn't list really ended (task ids are never reused); the commit re-checks the entry is unchanged.
 	const slots = await harness.snapshot(SlotsDoc, context);
+	const live = new Set((await harness.inspect(context)).tasks.map((t) => t.record.id as number));
 	const freed: string[] = [];
 	const reAborted: number[] = [];
 	for (const [taskId, pr] of Object.entries(slots?.held ?? {})) {
@@ -382,6 +387,7 @@ export async function repair(
 			const i = f.indexOf(":");
 			const taskId = f.slice(0, i);
 			const pr = f.slice(i + 1);
+			if (s.held[taskId] !== pr) continue;
 			delete s.held[taskId];
 			const st = await tx.doc(PrStateDoc, pr, { installationId: 0 });
 			if (st.active?.taskId === Number(taskId)) st.active = null;
@@ -389,6 +395,15 @@ export async function repair(
 		}
 		const inbox = await tx.doc(InboxDoc);
 		for (const [id, at] of Object.entries(inbox.seen)) if (now - at > inboxTtlMs) delete inbox.seen[id];
+		// asks queued while paused: only another event for the same PR would drain them otherwise
+		if (!settings.paused) {
+			const catalog = await tx.doc(CatalogDoc);
+			for (const [pr, c] of Object.entries(catalog.prs)) {
+				if (!c.open) continue;
+				const st = await tx.doc(PrStateDoc, pr, { installationId: 0 });
+				await drainAsks(tx, st, pr, settings);
+			}
+		}
 		await kick(tx, settings, s);
 	}, context);
 	await applyAborts(harness, reAborted, context);
