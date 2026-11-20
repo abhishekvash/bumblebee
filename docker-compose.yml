@@ -7,6 +7,8 @@ services:
     env_file: .env
     environment:
       BB_DATA_DIR: /data
+      # Caddy and the healthcheck dial 3000; pin it so a BB_PORT in .env can't break ingress.
+      BB_PORT: "3000"
       GITHUB_PRIVATE_KEY_FILE: /run/secrets/github_private_key
       GITHUB_WEBHOOK_SECRET_FILE: /run/secrets/github_webhook_secret
     secrets: [github_private_key, github_webhook_secret]
