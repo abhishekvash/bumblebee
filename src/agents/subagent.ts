@@ -5,14 +5,25 @@
  *   3. wait, collect `report_findings`, record usage, and release.
  * The admission controller wraps the whole run; failures are classified and may fall back to the next model.
  */
+import { setTimeout as sleep } from "node:timers/promises";
 import type { Context } from "@earendil-works/chord/context";
 import type { Extension } from "@earendil-works/pi-durable";
 import { type ConversationId, configure, type TaskRuntime, UsageDoc } from "@earendil-works/pi-durable";
 import { commitValue } from "../durable/util.ts";
+import { ProviderCooling, RetryLater } from "../models/admission.ts";
 import type { ModelRef, Role } from "../models/index.ts";
 import { services } from "../runtime.ts";
 import { CODEMODE_HINT, CODEMODE_MODEL_TOOLS, codemodeEnabled, REVIEWER_CODEMODE } from "./codemode.ts";
-import { bindReviewer, type ReadSpan, type ReportedFinding, ReviewerTools, unbindReviewer } from "./tools.ts";
+import {
+	bindReviewer,
+	type ReadSpan,
+	type ReportedFinding,
+	ReviewerTools,
+	restoreBinding,
+	unbindReviewer,
+} from "./tools.ts";
+
+export { RetryLater };
 
 export type SubagentSpec = {
 	/** Unique within the task (e.g. "group-3", "check-no-raw-sql"); used for the requestId and memo keys. */
@@ -47,7 +58,7 @@ export type SubagentResult =
 type AnyRuntime = TaskRuntime<any, any, any, any>;
 
 export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, context: Context): Promise<SubagentResult> {
-	const { admission, log } = services();
+	const { admission, log, dryRun } = services();
 	const tried = new Set<string>();
 	for (let attempt = 0; attempt < 4; attempt++) {
 		const pick = await admission.pick(spec.tier, tried);
@@ -57,7 +68,8 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 			if (pick.retryAt !== undefined) {
 				const wait = pick.retryAt - Date.now();
 				if (wait <= 120_000) {
-					await new Promise((r) => setTimeout(r, Math.max(1000, wait)));
+					// abortable: a superseded review must not sleep on and then start another attempt
+					await sleep(Math.max(1000, wait), undefined, { signal: runtime.signal });
 					tried.clear();
 					attempt--;
 					continue;
@@ -68,8 +80,10 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 		}
 		const { model, fallback, thinking } = pick;
 		tried.add(model.provider);
-		const memoKey = `sub:${spec.key}:${attempt}`;
-		// durable conversation id per (key, attempt): a rerun after a crash reuses it
+		// durable conversation id per (key, attempt, route): a rerun after a crash reuses it only when admission picked
+		// the same provider and model again, so the conversation always runs on the route that was admitted
+		const route = `${model.provider}/${model.modelId}`;
+		const memoKey = `sub:${spec.key}:${attempt}:${route}`;
 		const conversationId =
 			(await runtime.memo<number>(memoKey, context)) ??
 			(await runtime.memo<number>(
@@ -96,26 +110,38 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 				context,
 			));
 		const binding = bindReviewer(conversationId, spec.worktree, spec.allowedPaths);
+		// a rerun that reuses a finished request doesn't run the tools again: restore what they recorded
+		const requestId = `${spec.key}:${attempt}:${route}`;
+		await restoreBinding(runtime, conversationId, binding, requestId, context);
+		// --show-prompt: every subagent's prompt, in both pipelines
+		if (dryRun?.showPrompt)
+			dryRun.sink("prompts", [{ key: spec.key, instructions: spec.instructions, input: spec.input }]);
 		try {
-			const result = await admission.with(
+			// the outcome is reported while the slot is still held, so a queued call sees a circuit this one opened
+			const { result, tokens, usd, kind, reason, detail } = await admission.with(
 				model.provider,
 				async () => {
 					const conv = await runtime.conversation(conversationId as ConversationId, context);
 					if (!conv) throw new Error(`subagent conversation ${conversationId} missing`);
-					const sub = await conv.submit(
-						{ type: "input", content: spec.input, requestId: `${spec.key}:${attempt}` },
-						context,
-					);
-					return sub.wait(context);
+					const sub = await conv.submit({ type: "input", content: spec.input, requestId }, context);
+					const result = await sub.wait(context);
+					const usage = await runtime.snapshot(UsageDoc, conversationId as ConversationId, context);
+					const models = Object.values(usage?.models ?? {});
+					const tokens = models.reduce((s, u) => s + u.totalTokens, 0);
+					const usd = models.reduce((s, u) => s + u.cost.total, 0);
+					if (result.status === "done") {
+						admission.report(model.provider, { ok: true, usd });
+						return { result, tokens, usd, kind: undefined, reason: "", detail: "" };
+					}
+					const reason = (result as { reason?: string; detail?: unknown }).reason ?? "unanswered";
+					const detail = JSON.stringify((result as { detail?: unknown }).detail ?? "").slice(0, 400);
+					const kind = admission.report(model.provider, { ok: false, message: `${reason} ${detail}`, usd });
+					return { result, tokens, usd, kind, reason, detail };
 				},
 				runtime.signal,
 			);
-			const usage = await runtime.snapshot(UsageDoc, conversationId as ConversationId, context);
-			const models = Object.values(usage?.models ?? {});
-			const tokens = models.reduce((s, u) => s + u.totalTokens, 0);
-			const usd = models.reduce((s, u) => s + u.cost.total, 0);
-			if (result.status === "done") {
-				admission.report(model.provider, { ok: true, usd });
+			// a clean exit without the structured report is not a review: it counts as a failed attempt
+			if (result.status === "done" && binding.reported) {
 				return {
 					status: "done",
 					findings: binding.findings,
@@ -129,9 +155,8 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 					conversationId,
 				};
 			}
-			const reason = (result as { reason?: string; detail?: unknown }).reason ?? "unanswered";
-			const detail = JSON.stringify((result as { detail?: unknown }).detail ?? "").slice(0, 400);
-			const kind = admission.report(model.provider, { ok: false, message: `${reason} ${detail}` });
+			if (result.status === "done")
+				return { status: "failed", detail: `${route}: ended without submitting its report` };
 			log.warn({ key: spec.key, provider: model.provider, reason, kind }, "subagent unanswered");
 			if (binding.reported)
 				return {
@@ -151,6 +176,8 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 		} catch (e) {
 			const msg = e instanceof Error ? e.message : String(e);
 			if (runtime.signal.aborted) throw e;
+			// the circuit opened while this call queued: pick again (it reports the cooldown when nothing else is usable)
+			if (e instanceof ProviderCooling) continue;
 			const kind = admission.report(model.provider, { ok: false, message: msg });
 			log.warn({ key: spec.key, provider: model.provider, kind, msg }, "subagent error");
 			if (kind === "rate_limit" || kind === "billing" || kind === "auth" || kind === "transient") continue;
@@ -162,11 +189,26 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 	return { status: "unavailable", detail: `all providers failed: ${[...tried].join(", ")}` };
 }
 
-/** Thrown when a role's model is cooling down for longer than an in-process wait; review phases turn it into a durable sleep. */
-export class RetryLater extends Error {
-	readonly retryAt: number;
-	constructor(retryAt: number, reason: string) {
-		super(`model unavailable until ${new Date(retryAt).toISOString()}: ${reason}`);
-		this.retryAt = retryAt;
-	}
+/**
+ * Run `fn` over `items` with at most `n` in flight. After the first error no new item starts, and every running one
+ * settles before the error is rethrown, so nothing keeps using the worktree once the phase ends or sleeps.
+ */
+export async function pool<T>(
+	items: readonly T[],
+	n: number,
+	fn: (item: T, index: number) => Promise<void>,
+): Promise<void> {
+	const queue = items.map((item, i) => ({ item, i }));
+	let failed: { error: unknown } | undefined;
+	const workers = Array.from({ length: Math.min(Math.max(1, n), queue.length) }, async () => {
+		for (let job = queue.shift(); job && !failed; job = queue.shift()) {
+			try {
+				await fn(job.item, job.i);
+			} catch (error) {
+				failed ??= { error };
+			}
+		}
+	});
+	await Promise.all(workers);
+	if (failed) throw failed.error;
 }

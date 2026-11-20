@@ -9,7 +9,14 @@ import { execFile } from "node:child_process";
 import { existsSync, promises as fs, realpathSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { defineExtension, defineTool } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
+import {
+	type ConversationId,
+	defineDoc,
+	defineExtension,
+	defineTool,
+	type ToolExecutionApi,
+} from "@earendil-works/pi-durable";
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
 
 const run = promisify(execFile);
@@ -36,9 +43,76 @@ type Binding = {
 	calls: number;
 	/** Line ranges read with read_file (for checking evidence quotes). */
 	reads: ReadSpan[];
+	/** Identifies the turn the results belong to (its requestId), so a long-lived conversation never restores an older turn's. */
+	turn?: string;
 };
 export type ReadSpan = { path: string; start: number; end: number };
 const bindings = new Map<number, Binding>();
+
+/**
+ * Durable copy of a binding's results (reports, notes, read spans). Tools write it when they record something, so a
+ * phase rerun that reuses a finished conversation (its request is idempotent and the tools don't run again) gets the
+ * results back instead of an empty in-memory binding.
+ */
+const ReviewerStateDoc = defineDoc<{ json: string; turn: string }>({
+	kind: "bb.reviewerState",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({ json: "", turn: "" }),
+	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 20,
+});
+type Persisted = Pick<Binding, "findings" | "reported" | "notes" | "calls" | "reads">;
+
+/**
+ * Store the binding's results durably (from inside a tool). Serialized inside the commit, so concurrent calls never
+ * overwrite a newer state with an older one. `deferred` for read spans (frequent, cheap to lose only on a crash).
+ */
+export async function persistBinding(api: ToolExecutionApi, context: Context, deferred = false): Promise<void> {
+	const b = binding(api.conversationId as number);
+	await api.commit(
+		async (tx) => {
+			const state: Persisted = {
+				findings: b.findings,
+				reported: b.reported,
+				notes: b.notes,
+				calls: b.calls,
+				reads: b.reads,
+			};
+			const d = await tx.doc(ReviewerStateDoc, api.conversationId);
+			d.json = JSON.stringify(state);
+			d.turn = b.turn ?? "";
+		},
+		context,
+		deferred ? { persistence: { kind: "deferred" } } : undefined,
+	);
+}
+
+/**
+ * Load what an earlier run of the same turn recorded into a fresh binding (call right after `bindReviewer`). `turn` is
+ * the requestId of the submission; state from another turn is ignored (and overwritten by this turn's first write).
+ */
+export async function restoreBinding(
+	// biome-ignore lint/suspicious/noExplicitAny: task runtime generics are irrelevant here
+	runtime: { snapshot: (...a: any[]) => Promise<any> },
+	conversationId: number,
+	b: Binding,
+	turn: string,
+	context: Context,
+): Promise<void> {
+	b.turn = turn;
+	const doc = (await runtime.snapshot(ReviewerStateDoc, conversationId as ConversationId, context)) as
+		| { json: string; turn: string }
+		| undefined;
+	if (!doc?.json || doc.turn !== turn) return;
+	const saved = JSON.parse(doc.json) as Persisted;
+	b.findings.push(...saved.findings);
+	b.notes.push(...saved.notes);
+	b.reads.push(...saved.reads);
+	b.calls += saved.calls;
+	b.reported ||= saved.reported;
+}
 
 /** Bind a conversation to its worktree before submitting to it. */
 export function bindReviewer(conversationId: number, root: string, allowedPaths?: ReadonlySet<string>): Binding {
@@ -87,23 +161,34 @@ export const readFileTool = defineTool({
 		"Read a file of the repository at the reviewed head. Lines are numbered. Use startLine/endLine for large files (max 600 lines per call).",
 	parameters: obj({ path: str(), startLine: opt(int()), endLine: opt(int()) }),
 	replay: "safe",
-	execute: async (args, api) => {
+	execute: async (args, api, context) => {
 		const b = binding(api.conversationId as number);
 		b.calls++;
 		const p = contain(b.root, args.path);
 		const st = await fs.stat(p);
 		if (st.isDirectory()) return text(`${args.path} is a directory; use list_files`);
-		if (st.size > 2_000_000) return text(`${args.path} is ${st.size} bytes; read a line range`);
+		if (st.size > 2_000_000)
+			return text(`${args.path} is ${st.size} bytes, too large for read_file (max 2 MB); search it with grep instead`);
 		const lines = (await fs.readFile(p, "utf8")).split("\n");
 		const s = Math.max(1, args.startLine ?? 1);
-		const e = Math.min(lines.length, args.endLine ?? s + 599, s + 599);
-		b.reads.push({ path: relative(b.root, p), start: s, end: e });
-		return text(
-			lines
-				.slice(s - 1, e)
-				.map((l, i) => `${s + i}\t${l}`)
-				.join("\n") + (e < lines.length ? `\n…(${lines.length - e} more lines)` : ""),
-		);
+		let e = Math.min(lines.length, args.endLine ?? s + 599, s + 599);
+		// only lines that fit the output limit are returned, and only those count as read (for evidence checks)
+		const out: string[] = [];
+		let size = 0;
+		for (let n = s; n <= e; n++) {
+			const line = `${n}\t${lines[n - 1]}`;
+			if (out.length > 0 && size + line.length + 1 > MAX_OUT - 200) {
+				e = n - 1;
+				break;
+			}
+			out.push(line);
+			size += line.length + 1;
+		}
+		if (e >= s) {
+			b.reads.push({ path: relative(b.root, p), start: s, end: e });
+			await persistBinding(api, context, true);
+		}
+		return text(out.join("\n") + (e < lines.length ? `\n…(${lines.length - e} more lines)` : ""));
 	},
 });
 
@@ -116,8 +201,13 @@ export const grepTool = defineTool({
 	execute: async (args, api) => {
 		const b = binding(api.conversationId as number);
 		b.calls++;
+		// tracked files only: hidden and gitignored files are searched too (a fresh checkout has nothing untracked)
 		const argv = [
 			"--no-config",
+			"--hidden",
+			"--no-ignore",
+			"-g",
+			"!.git",
 			"--line-number",
 			"--no-heading",
 			"--color=never",
@@ -151,11 +241,11 @@ export const listFilesTool = defineTool({
 		const b = binding(api.conversationId as number);
 		b.calls++;
 		const dir = contain(b.root, args.dir ?? ".");
-		const { stdout } = await run("git", ["--no-pager", "ls-files", "--", relative(b.root, dir) || "."], {
+		const { stdout } = await run("git", ["--no-pager", "ls-files", "-z", "--", relative(b.root, dir) || "."], {
 			cwd: b.root,
 			maxBuffer: 16 << 20,
 		});
-		const files = stdout.split("\n").filter(Boolean);
+		const files = stdout.split("\0").filter(Boolean);
 		return text(files.slice(0, 500).join("\n") + (files.length > 500 ? `\n…(${files.length - 500} more)` : ""));
 	},
 });
@@ -164,7 +254,7 @@ const severity = union([lit("critical"), lit("high"), lit("medium"), lit("low")]
 export const reportFindingsTool = defineTool({
 	name: "report_findings",
 	description:
-		"Report ALL your findings at once, then stop. Call exactly once (an empty list means no issues). Each finding: path and NEW-file line numbers of the changed code it is about, severity, category, a short title, and a body explaining the problem and the fix.",
+		"Report ALL your findings at once, then stop. Call once (an empty list means no issues); if any finding is rejected nothing is recorded, so fix or drop it and call again. Each finding: path and NEW-file line numbers of the changed code it is about, severity, category, a short title, and a body explaining the problem and the fix.",
 	parameters: obj({
 		findings: arr(
 			obj({
@@ -180,9 +270,10 @@ export const reportFindingsTool = defineTool({
 			}),
 		),
 	}),
-	execute: async (args, api) => {
+	execute: async (args, api, context) => {
 		const b = binding(api.conversationId as number);
 		const errors: string[] = [];
+		const ok: ReportedFinding[] = [];
 		for (const f of args.findings) {
 			try {
 				contain(b.root, f.path);
@@ -198,24 +289,25 @@ export const reportFindingsTool = defineTool({
 				errors.push(`${f.path}: invalid line range ${f.startLine}-${f.endLine}`);
 				continue;
 			}
-			b.findings.push(f as ReportedFinding);
+			ok.push(f as ReportedFinding);
 		}
-		b.reported = true;
 		if (process.env.BB_DEBUG_REPORT)
-			console.error(
-				`[report] got=${args.findings.length} kept=${args.findings.length - errors.length} ${errors.slice(0, 5).join("; ")}`,
-			);
-		return {
-			output: [
-				{
-					type: "text",
-					text: errors.length
-						? `recorded ${args.findings.length - errors.length}; rejected: ${errors.join("; ")}`
-						: `recorded ${args.findings.length}`,
-				},
-			],
-			control: { terminate: true },
-		};
+			console.error(`[report] got=${args.findings.length} rejected=${errors.length} ${errors.slice(0, 5).join("; ")}`);
+		// a rejected batch records nothing and keeps the turn going, so the reviewer can correct it and resubmit
+		if (errors.length)
+			return {
+				output: [
+					{
+						type: "text",
+						text: `nothing recorded; rejected: ${errors.join("; ")}. Fix or drop these and call report_findings again with the full list.`,
+					},
+				],
+				isError: true,
+			};
+		b.findings.push(...ok);
+		b.reported = true;
+		await persistBinding(api, context);
+		return { output: [{ type: "text", text: `recorded ${ok.length}` }], control: { terminate: true } };
 	},
 });
 
