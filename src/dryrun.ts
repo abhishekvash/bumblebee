@@ -49,12 +49,23 @@ export async function dryRun(
 	const config = loadConfig({ ...process.env, BB_DATA_DIR: dataDir, BB_CREDENTIALS: devCredentials() });
 	const token = process.env.GH_TOKEN ?? execFileSync("gh", ["auth", "token"], { encoding: "utf8" }).trim();
 	const real = tokenPort(token);
-	const gh = Object.assign(Object.create(Object.getPrototypeOf(real)), real, {
-		pull: async (o: string, r: string, n: number) => {
-			const p = await real.pull(o, r, n);
-			return { ...p, ...(opts.at ? { headSha: opts.at } : {}), ...(opts.cloneUrl ? { cloneUrl: opts.cloneUrl } : {}) };
+	// --at / --cloneUrl: override what pull() reports; every other method goes to the real client (bound, so its
+	// private fields work)
+	const gh = new Proxy(real, {
+		get(target, prop) {
+			if (prop === "pull")
+				return async (o: string, r: string, n: number) => {
+					const p = await target.pull(o, r, n);
+					return {
+						...p,
+						...(opts.at ? { headSha: opts.at } : {}),
+						...(opts.cloneUrl ? { cloneUrl: opts.cloneUrl } : {}),
+					};
+				};
+			const v = Reflect.get(target, prop, target);
+			return typeof v === "function" ? v.bind(target) : v;
 		},
-	}) as typeof real;
+	});
 	const models = await createBumblebeeModels(config);
 	const capture: DryRunCapture = [];
 	const settings = { maxReviews: 1, paused: false, debounceMs: 0 };
