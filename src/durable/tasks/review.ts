@@ -13,9 +13,10 @@ import { Publisher } from "../../github/outbox.ts";
 import { type Aggregated, aggregate } from "../../review/aggregate.ts";
 import { fingerprint, isDeterministic, originKey } from "../../review/finding.ts";
 import {
-	applyFunnel,
 	claimsFor,
+	consolidateStage,
 	type FunnelWork,
+	finalizeFunnel,
 	funnelOutcome,
 	funnelSummary,
 	huntStage,
@@ -378,6 +379,18 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				const claims = claimsFor((w.scans ?? []) as ScanResult[], ocr, checks);
 				const verified = aiOn ? await verifyStage(runtime, p, pr, claims, context) : null;
 				const fw: FunnelWork = { verify: verified, hunt: hunted };
+				// stage 3: the zoom-out pass over everything that survived, from every source
+				if (aiOn) {
+					const nonSecurity = ((w.scans ?? []) as ScanResult[])
+						.filter((s) => !s.security)
+						.flatMap((s) => s.findings)
+						.filter((f) => f.meta?.preexisting !== true);
+					const pool = finalizeFunnel(
+						[...(ocr?.findings ?? []), ...(checks?.findings ?? []), ...(design?.findings ?? []), ...nonSecurity],
+						fw,
+					);
+					fw.consolidate = await consolidateStage(runtime, p, pr, pool, context);
+				}
 				await saveWork(runtime, context, "publish", (x) => {
 					x.ai = { ...funnelOutcome(ocr, fw), findings: [...(ocr?.findings ?? [])] };
 					x.checks = checks;
@@ -424,7 +437,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 
 			// 2. presentation
 			const anchors = AnchorMap.fromDiff(p.diff);
-			const allFindings = applyFunnel(
+			const allFindings = finalizeFunnel(
 				[
 					...scans.flatMap((x) => x.findings),
 					...(w.ai?.findings ?? []),

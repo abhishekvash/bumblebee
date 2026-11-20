@@ -12,6 +12,7 @@ import { Hono } from "hono";
 import { serveLogin } from "./admin/login.ts";
 import { serveAdmin } from "./admin/socket.ts";
 import { REVIEWER_CODEMODE } from "./agents/codemode.ts";
+import { ConsolidateTools } from "./agents/consolidate.ts";
 import { HuntTools } from "./agents/hunt.ts";
 import { ReviewerTools } from "./agents/tools.ts";
 import { VerifyTools } from "./agents/verify.ts";
@@ -64,6 +65,7 @@ export async function openHarness(
 	registry.install(DesignTools);
 	registry.install(VerifyTools);
 	registry.install(HuntTools);
+	registry.install(ConsolidateTools);
 	return Harness.open(
 		storage,
 		{

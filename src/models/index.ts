@@ -19,7 +19,7 @@ import type { Config } from "../config/env.ts";
 import { FileCredentialStore } from "./credential-store.ts";
 
 export type ModelRef = { readonly provider: string; readonly modelId: string };
-export type Role = "main" | "design" | "lead" | "reply" | "batch" | "check" | "verify" | "hunt" | "ocr";
+export type Role = "main" | "design" | "lead" | "reply" | "batch" | "check" | "verify" | "hunt" | "consolidate" | "ocr";
 export type RoleSpec = {
 	readonly chain: readonly ModelRef[];
 	readonly thinking: ModelThinkingLevel;
@@ -45,6 +45,7 @@ export const ROLES: Record<Role, RoleSpec> = {
 	design: { chain: ASTRA, thinking: "medium", label: "Astra · design review" },
 	verify: { chain: OPUS, thinking: "medium", label: "Opus · verifier" },
 	hunt: { chain: OPUS, thinking: "high", label: "Opus · hunter" },
+	consolidate: { chain: OPUS, thinking: "medium", label: "Opus · consolidator" },
 	ocr: {
 		chain: [{ provider: "openai-codex", modelId: process.env.BB_OCR_MODEL ?? "gpt-6.2-sol" }],
 		thinking: (process.env.BB_OCR_EFFORT as ModelThinkingLevel | undefined) ?? "high",

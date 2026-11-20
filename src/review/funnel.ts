@@ -8,6 +8,7 @@
  * `pipeline: legacy` keeps the older Opus main + Sol batches review.
  */
 import type { Context } from "@earendil-works/chord/context";
+import { applyConsolidation, type ConsolidateOutcome, consolidate } from "../agents/consolidate.ts";
 import { type HuntOutcome, hunt } from "../agents/hunt.ts";
 import { type VerifyOutcome, verifyClaims } from "../agents/verify.ts";
 import { prDiff } from "../git/workspace.ts";
@@ -23,7 +24,11 @@ import type { FunnelRow, FunnelSummary } from "./render.ts";
 // biome-ignore lint/suspicious/noExplicitAny: runtime generics
 type RT = any;
 
-export type FunnelWork = { verify: VerifyOutcome | null; hunt: HuntOutcome | null };
+export type FunnelWork = {
+	verify: VerifyOutcome | null;
+	hunt: HuntOutcome | null;
+	consolidate?: ConsolidateOutcome | null;
+};
 
 const diffFor = (p: Prepared) => (paths: readonly string[]) => prDiff(p.mirror, p.deltaFrom, p.headSha, paths);
 
@@ -151,6 +156,36 @@ export function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null 
 	return [...out, ...added.slice(0, HUNT_CAP)];
 }
 
+/**
+ * Stage 3: the Opus consolidator over everything non-blocking and not from a security scanner (verified OCR, hunter,
+ * checks, design, linters), after verification. Returns the placements to apply at publish time.
+ */
+export function consolidateStage(
+	runtime: RT,
+	p: Prepared,
+	pr: { title: string },
+	findings: readonly Finding[],
+	context: Context,
+) {
+	return consolidate(
+		runtime,
+		{
+			key: `consolidate-${p.deltaFrom.slice(0, 8)}-${p.headSha.slice(0, 8)}`,
+			findings,
+			worktree: p.worktree,
+			title: pr.title,
+			minSeverity: p.base.config.minSeverity,
+			...(p.base.config.maxInline !== undefined ? { maxInline: p.base.config.maxInline } : {}),
+		},
+		context,
+	);
+}
+
+/** Verifier + hunter + consolidator applied to the raw findings, in that order. */
+export function finalizeFunnel(findings: readonly Finding[], fw: FunnelWork | null | undefined): Finding[] {
+	return applyConsolidation(applyFunnel(findings, fw), fw?.consolidate);
+}
+
 /** The AI section of the work product for a funnel run. */
 export function funnelOutcome(ocr: OcrReviewOutcome | null, fw: FunnelWork): AiOutcome {
 	if (!ocr && !fw.hunt)
@@ -197,13 +232,19 @@ export function funnelSummary(findings: readonly Finding[], fw: FunnelWork, minS
 		note,
 	});
 	const v = (f: Finding) => f.meta?.verify;
+	const placed = (f: Finding) => f.meta?.placement as string | undefined;
 	const review = findings
 		.filter(
 			(f) =>
 				!f.blocking &&
-				(v(f) === "unverified" || (v(f) === "confirmed" && SEVERITY_RANK[f.severity] < SEVERITY_RANK[minSeverity])),
+				v(f) !== "refuted" &&
+				f.origin.kind !== "design" &&
+				(placed(f) === "summary" ||
+					(placed(f) === undefined &&
+						(v(f) === "unverified" ||
+							(v(f) === "confirmed" && SEVERITY_RANK[f.severity] < SEVERITY_RANK[minSeverity])))),
 		)
-		.map((f) => row(f, v(f) === "unverified" ? "unverified" : `confirmed, ${f.severity}`));
+		.map((f) => row(f, v(f) === "unverified" ? "unverified" : `${v(f) ?? "reported"}, ${f.severity}`));
 	const refuted = findings
 		.filter((f) => v(f) === "refuted")
 		.map((f) => row(f, `${String(f.meta?.refutation ?? "refuted")}: ${String(f.meta?.quote ?? "").slice(0, 160)}`));
@@ -218,6 +259,10 @@ export function funnelSummary(findings: readonly Finding[], fw: FunnelWork, minS
 		refutedCount: checks.filter((c) => c.status === "refuted").length,
 		hunted: fw.hunt?.findings.length ?? 0,
 		huntOverlap: findings.filter((f) => f.meta?.alsoFoundBy === "opus").length,
+		merged: findings.filter((f) => f.meta?.placement === "merged").length,
+		...(fw.consolidate && fw.consolidate.status === "failed"
+			? { consolidateFailed: fw.consolidate.detail ?? "failed" }
+			: {}),
 		review,
 		refuted,
 	};

@@ -100,9 +100,15 @@ export function aggregate(input: AggregateInput): Aggregated {
 			hiddenSet.add(p.fp);
 			continue;
 		}
-		// refuted by the Opus verifier, or unverified: summary lists only (still "seen", so not marked fixed)
+		// funnel: the consolidator's placement wins; refuted/unverified claims and summary/merged findings are listed in
+		// the summary only (still "seen", so not marked fixed)
 		const verdict = p.finding.meta?.verify;
-		if ((verdict === "refuted" || verdict === "unverified") && !p.finding.blocking) {
+		const placement = p.finding.meta?.placement;
+		if (!p.finding.blocking && (placement === "merged" || placement === "summary")) {
+			hiddenSet.add(p.fp);
+			continue;
+		}
+		if (placement !== "inline" && (verdict === "refuted" || verdict === "unverified") && !p.finding.blocking) {
 			hiddenSet.add(p.fp);
 			continue;
 		}
@@ -110,7 +116,11 @@ export function aggregate(input: AggregateInput): Aggregated {
 			hiddenSet.add(p.fp);
 			continue;
 		}
-		if (!deterministic && SEVERITY_RANK[p.finding.severity] < SEVERITY_RANK[input.minSeverity]) {
+		if (
+			!deterministic &&
+			placement !== "inline" &&
+			SEVERITY_RANK[p.finding.severity] < SEVERITY_RANK[input.minSeverity]
+		) {
 			hiddenSet.add(p.fp);
 			continue;
 		}
@@ -143,7 +153,7 @@ export function aggregate(input: AggregateInput): Aggregated {
 	const groupIndex = new Map<string, CommentGroup>();
 	for (const p of fresh) {
 		// design findings live in the Design section, unless the Opus pass kept them at or above minSeverity
-		if (p.finding.origin.kind === "design" && p.finding.meta?.verify !== "confirmed") continue;
+		if (p.finding.origin.kind === "design" && p.finding.meta?.placement !== "inline") continue;
 		if (!p.anchor) {
 			summaryOnly.push(p);
 			continue;

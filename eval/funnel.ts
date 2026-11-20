@@ -16,6 +16,7 @@ import { basename, join } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createRegistry, defineExtension, defineTask, Harness, MemoryStorage, type Tx } from "@earendil-works/pi-durable";
 import { REVIEWER_CODEMODE } from "../src/agents/codemode.ts";
+import { ConsolidateTools, type ConsolidateOutcome, consolidate } from "../src/agents/consolidate.ts";
 import { HuntTools, type HuntOutcome, hunt } from "../src/agents/hunt.ts";
 import { ReviewerTools } from "../src/agents/tools.ts";
 import { VerifyTools, type VerifyOutcome, verifyClaims } from "../src/agents/verify.ts";
@@ -27,7 +28,7 @@ import { log } from "../src/log.ts";
 import { Admission } from "../src/models/admission.ts";
 import { createBumblebeeModels, ROLES } from "../src/models/index.ts";
 import { type Finding, SEVERITY_RANK } from "../src/review/finding.ts";
-import { applyFunnel, claimsFor } from "../src/review/funnel.ts";
+import { applyFunnel, claimsFor, finalizeFunnel } from "../src/review/funnel.ts";
 import { type OcrComment, ocrFindings, ocrReview } from "../src/review/ocr-review.ts";
 import { ROOT, setServices } from "../src/runtime.ts";
 import { ADVISORY_SCANNERS } from "../src/scanners/advisory.ts";
@@ -43,6 +44,7 @@ const out = opt("--out") ?? "eval/results/funnel.json";
 const doHunt = !args.includes("--no-hunt");
 const doVerify = !args.includes("--no-verify");
 const runOcr = args.includes("--run-ocr");
+const doConsolidate = !args.includes("--no-consolidate");
 const repeat = Number(opt("--repeat") ?? 1);
 let cases = JSON.parse(readFileSync("eval/cases/known.json", "utf8")) as KCase[];
 if (opt("--case")) {
@@ -241,6 +243,7 @@ for (const c of cases)
 
 			let verified: VerifyOutcome | null = null;
 			let hunted: HuntOutcome | null = null;
+			let consolidated: ConsolidateOutcome | null = null;
 			let stats: Record<string, unknown> = {};
 			const T = defineTask<null, { phase: "go" }, null>({
 				name: `fun.${c.id}.${rep}`,
@@ -257,6 +260,15 @@ for (const c of cases)
 								? hunt(rt, { key: `h-${c.id}-${rep}`, changedPaths, diff, diffFor, ...pr, worktree: co.worktree }, cx)
 								: Promise.resolve(null),
 						]);
+						if (doConsolidate) {
+							const advisory = scans.filter((s) => !s.security).flatMap((s) => s.findings);
+							const pool = applyFunnel([...ocr, ...advisory], { verify: verified, hunt: hunted });
+							consolidated = await consolidate(
+								rt,
+								{ key: `k-${c.id}-${rep}`, findings: pool, worktree: co.worktree, title: pr.title, minSeverity: "medium" },
+								cx,
+							);
+						}
 						await rt.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), cx);
 					},
 				},
@@ -267,6 +279,7 @@ for (const c of cases)
 			reg.install(ReviewerTools);
 			reg.install(VerifyTools);
 			reg.install(HuntTools);
+			reg.install(ConsolidateTools);
 			reg.install(REVIEWER_CODEMODE);
 			const h = await Harness.open(new MemoryStorage(), { models, registry: reg }, ctx);
 			const root = await h.root(ctx);
@@ -275,29 +288,32 @@ for (const c of cases)
 			await h.waitForTask(tid, ctx);
 			const v = verified as VerifyOutcome | null;
 			const hu = hunted as HuntOutcome | null;
+			const ko = consolidated as ConsolidateOutcome | null;
 			stats = {
 				verify: v ? await transcriptStats(h, v.conversations) : null,
 				hunt: hu ? await transcriptStats(h, hu.conversations) : null,
+				consolidate: ko?.conversationId !== undefined ? await transcriptStats(h, [ko.conversationId]) : null,
 			};
 			await h.close(ctx);
 
 			// score
 			const security = scans.filter((s) => s.security).flatMap((s) => s.findings);
-			const all = applyFunnel([...security, ...claims], { verify: v, hunt: hu });
+			const all = finalizeFunnel([...security, ...claims], { verify: v, hunt: hu, consolidate: ko });
 			const vs = (f: Finding) => f.meta?.verify as string | undefined;
-			const inline = all.filter(
-				(f) =>
-					f.blocking ||
-					(vs(f) !== "refuted" &&
-						vs(f) !== "unverified" &&
-						SEVERITY_RANK[f.severity] >= SEVERITY_RANK.medium),
+			const pl = (f: Finding) => f.meta?.placement as string | undefined;
+			const inline = all.filter((f) =>
+				f.blocking ||
+				(pl(f) !== undefined
+					? pl(f) === "inline"
+					: vs(f) !== "refuted" && vs(f) !== "unverified" && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.medium),
 			);
-			const summary = all.filter((f) => !inline.includes(f) && vs(f) !== "refuted");
+			const summary = all.filter((f) => !inline.includes(f) && vs(f) !== "refuted" && pl(f) !== "merged");
+			const mergedCount = all.filter((f) => pl(f) === "merged").length;
 			const refuted = all.filter((f) => vs(f) === "refuted");
 			const huntOnly = all.filter((f) => src(f) === "hunt");
 			const hStage1 = hits(c, claims);
 			const hInline = hits(c, inline);
-			const hShown = hits(c, [...inline, ...summary]);
+			const hShown = hits(c, [...inline, ...summary, ...all.filter((f) => pl(f) === "merged")]);
 			const hHunt = hits(c, hu?.findings ?? []);
 			const wronglyRefuted = c.known
 				.map((k, i) => ({ k, i }))
@@ -343,7 +359,8 @@ for (const c of cases)
 					hunt: count(hHunt),
 					huntUnique: huntUnique.length,
 				},
-				comments: { inline: inline.length, summary: summary.length, refuted: refuted.length, huntOnly: huntOnly.length },
+				consolidate: ko && { status: ko.status, detail: ko.detail, findings: ko.findings, groups: ko.groups, inline: ko.inline, merged: ko.merged, forced: ko.forced, missing: ko.missing, usd: +ko.usd.toFixed(3) },
+				comments: { inline: inline.length, summary: summary.length, merged: mergedCount, refuted: refuted.length, huntOnly: huntOnly.length },
 				wronglyRefuted,
 				huntUnique,
 				inline: inline.map((f) => ({ sev: f.severity, src: src(f), v: vs(f), at: `${f.path}:${f.startLine}`, title: f.title, body: f.body })),
@@ -375,10 +392,10 @@ const summary = {
 	runs: results.length,
 	known: results.reduce((s, r) => s + (r.known as number), 0),
 	recall: Object.fromEntries(["stage1", "inline", "shown", "hunt", "huntUnique"].map((f) => [f, tot("recall", f)])),
-	comments: Object.fromEntries(["inline", "summary", "refuted", "huntOnly"].map((f) => [f, tot("comments", f)])),
+	comments: Object.fromEntries(["inline", "summary", "merged", "refuted", "huntOnly"].map((f) => [f, tot("comments", f)])),
 	wronglyRefuted: results.reduce((s, r) => s + ((r.wronglyRefuted as unknown[] | undefined)?.length ?? 0), 0),
 	invalidRefutations: tot("verify", "invalidRefutations"),
-	usd: +(tot("verify", "usd") + tot("hunt", "usd")).toFixed(2),
+	usd: +(tot("verify", "usd") + tot("hunt", "usd") + tot("consolidate", "usd")).toFixed(2),
 	seconds: results.reduce((s, r) => s + ((r.seconds as number) ?? 0), 0),
 };
 writeFileSync(out, JSON.stringify({ summary, results }, null, 2));

@@ -73,6 +73,8 @@ export type FunnelSummary = {
 	refutedCount: number;
 	hunted: number;
 	huntOverlap: number;
+	merged: number;
+	consolidateFailed?: string;
 	review: readonly FunnelRow[];
 	refuted: readonly FunnelRow[];
 };
@@ -132,6 +134,9 @@ export function renderSummary(s: SummaryInput): { summary: string; overflow: str
 			out.push(`> ⚠️ Opus verifier ${d.verifyStatus}; unchecked claims are shown as reported: ${d.verifyDetail ?? ""}`);
 		if (d.hunted || d.huntOverlap)
 			out.push(`Opus independent review: ${d.hunted} finding(s), ${d.huntOverlap} also reported by OCR.`);
+		if (d.merged) out.push(`${d.merged} duplicate finding(s) merged across reviewers.`);
+		if (d.consolidateFailed)
+			out.push(`> ⚠️ Opus consolidation failed; findings placed by severity: ${d.consolidateFailed}`);
 		const rows = (xs: readonly FunnelRow[]) =>
 			xs.map((r) => `- **${r.title}** · \`${r.path}:${r.line}\` · ${r.source} · ${r.note}`);
 		if (d.review.length)

@@ -12,6 +12,8 @@ const RepoConfigSchema = z
 		enabled: z.boolean().default(true),
 		exclude: z.array(z.string()).default([]),
 		minSeverity: z.enum(["critical", "high", "medium", "low"]).default("medium"),
+		/** Optional cap on inline AI comments per review (the rest go to the summary). Off by default. */
+		maxInline: z.number().int().positive().optional(),
 		scanners: z.record(z.string(), z.boolean()).default({}),
 		checks: z
 			.object({ design: z.boolean().default(true) })

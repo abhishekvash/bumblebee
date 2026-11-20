@@ -47,6 +47,21 @@ const stripLineNumbers = (q: string) =>
 		.map((l) => l.replace(/^\s*\d+\t/, ""))
 		.join("\n");
 
+const stem = (p: string) => (p.split("/").pop() ?? p).replace(/\.[^.]+$/, "");
+
+/**
+ * Is `other` plausibly relevant to `claimPath`? The same file, or one of the two mentions the other by name (an
+ * import, a component tag, a route). Stops a refutation from quoting real but unrelated code.
+ */
+export async function related(root: string, claimPath: string, other: string): Promise<boolean> {
+	const a = cleanPath(claimPath);
+	const b = cleanPath(other);
+	if (a === b) return true;
+	const read = (p: string) => fs.readFile(join(root, p), "utf8").catch(() => "");
+	const [ta, tb] = await Promise.all([read(a), read(b)]);
+	return (stem(b).length > 2 && ta.includes(stem(b))) || (stem(a).length > 2 && tb.includes(stem(a)));
+}
+
 /** Split evidence into quotes that match text the conversation read, and quotes that don't. */
 export async function checkQuotes(
 	root: string,

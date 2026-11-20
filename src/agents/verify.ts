@@ -21,6 +21,7 @@ import {
 	impactSchema,
 	type Reach,
 	reachSchema,
+	related,
 	severityOf,
 } from "./evidence.ts";
 import { untrusted } from "./prompts.ts";
@@ -95,8 +96,9 @@ For each claim: read the cited lines and whatever guards, callers, state or conf
 ${FACTS_GUIDE}
 
 Evidence: copy each quote exactly from lines you read with read_file in this conversation (without the line-number
-prefix), with its path and line range. Quotes are checked: a refutation whose quotes don't match what you read counts as
-unverified.
+prefix), with its path and line range. Quotes are checked: a refutation counts only when a quote matches what you read
+AND comes from the claim's file or a file connected to it (one imports, renders or names the other). Otherwise it counts
+as unverified.
 
 Rewrite confirmed claims: title (at most 12 words, names the defect) and body (what breaks, in which situation, and
 the fix; 2 to 5 sentences, no filler). Keep a code suggestion only when it is small and certainly correct.
@@ -278,7 +280,10 @@ export async function verifyClaims(
 					if (!item) continue;
 					const { valid, invalid } = await checkQuotes(a.worktree, r.reads, raw.evidence ?? []);
 					let status: Status = raw.status;
-					if (status === "refuted" && valid.length === 0) {
+					// a refutation needs a checked quote from the claim's file or a file it is connected to
+					const relevant: Evidence[] = [];
+					for (const ev of valid) if (await related(a.worktree, item.f.path, ev.path)) relevant.push(ev);
+					if (status === "refuted" && relevant.length === 0) {
 						status = "unverified";
 						out.invalidRefutations++;
 					}
