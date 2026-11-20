@@ -13,6 +13,6 @@ Curated rules: `rules/opengrep/bumblebee-blocking.yml` (13 rules). Add a rule on
 near-zero false positives on our repos; anything noisier belongs in an advisory pack.
 
 Operations:
-- The osv offline DB refreshes twice a day via the reconciler (`/data/osv-db`, ~260 MB for npm/Go/PyPI). Manual refresh: `bumblebee refresh-osv`.
+- The osv offline DB refreshes twice a day via the reconciler (`/data/osv-db`, ~260 MB for npm/Go/PyPI). Manual refresh: the server's `refresh-osv` admin-socket method (no CLI subcommand yet).
 - Circuit breaker: 3 consecutive non-ok runs of a scanner open its circuit for 10 min. The gate still fails closed, but fast.
 - Waivers: `@bumblebee waive <fp> <reason>` by a non-author with write access. Recorded in the ledger and shown in the summary.

@@ -40,8 +40,5 @@
     "pino-pretty": "13.2.0",
     "typescript": "7.0.2"
   },
-  "bin": {
-    "bumblebee": "src/cli.ts"
-  },
   "packageManager": "pnpm@12.21.0"
 }
