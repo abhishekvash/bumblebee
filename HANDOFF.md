@@ -1,62 +1,79 @@
-# Bumblebee: session handoff (2026-11-20)
+# Bumblebee: handoff (2026-11-21)
 
-Read this first after a context reset. Plan: `PLAN.md` (approved, v5+). Spike findings: `spikes/*/FINDINGS.md`.
-Eval: `eval/RESULTS.md`. Ops: `docs/setup.md`, `docs/scanners.md`, `docs/checks.md`.
+Read this first when picking the work up again. Plan: `PLAN.md` (approved). Results: `eval/RESULTS.md` and `eval/results/`.
+Ops: `docs/setup.md`, `docs/scanners.md`, `docs/checks.md`.
 
-## Status
-- Plan steps 1–19 are done **except step 13** (make the check required in branch protection). It's blocked on (a) the GitHub App,
-  which the user creates in a browser, and (b) a pilot showing acceptable quality. Don't mark 13 done.
-- 15+ commits on `main` in this repo. Container image builds on **Podman** (`podman build -t bumblebee:local .`), and every scanner
-  is pinned and verified by sha256. The Podman VM may still be running (`podman machine stop`).
+## State
+- Everything is on `main`. There are no other branches or worktrees. Typecheck (`npx tsc --noEmit`) and lint
+  (`npx biome check src`) are clean.
+- Plan steps 1–19 are done except **step 13** (make the Bumblebee check required in branch protection). It waits on a
+  GitHub App, a server, and a pilot showing good numbers.
+- The sandbox repo `abhishekvash/bumblebee-sandbox` still exists. The Podman VM may still be running
+  (`podman machine stop`).
 
-## Model roles (user decision; `src/models/index.ts`)
-- **Opus 5.5, medium** (`claude-code/claude-opus-5-5` via the vendored pi-claude-code; API-key `anthropic` only as a
-  spend-capped stand-in for the same model): main review (whole-PR pass), design review, lead (cross-file), replies.
-- **Sol 6.1, high** (`openai-codex/gpt-6.1-sol`; `openai` API key as the same-model stand-in): OCR-driven batch
-  reviewers and focused checks.
-- **No cross-model fallback.** When rate-limited, work waits: in-process ≤2 min, otherwise `RetryLater` turns into a durable `sleepUntil`
-  in `guarded()` (review.ts). Overrides: `BB_OPUS_MODEL`, `BB_SOL_MODEL`.
-- Opus main and Sol batches both run on every PR. Findings merge, and AI-vs-AI duplicates within ±2 lines keep one (Opus preferred),
-  marked "Opus + Sol agree" (`aggregate.ts`).
-- There is NO LLM "managing agent": orchestration is durable code. The user wanted the orchestrator/conversational agent on Opus;
-  that maps to main + lead + reply = Opus.
+## Pipeline: the funnel, which is the default (`pipeline: funnel`)
+Stage 1, in parallel:
+- scanners: betterleaks, osv and opengrep can block. ruff (security rules), fallow (complexity and duplication),
+  hadolint and zizmor are advisory. actionlint is opt-in. General lint and type checking stay in the repo's own CI.
+- native OCR review on Sol 6.2 high;
+- per-repo focused checks;
+- design review on Sol 6.2 high, one reviewer per area on big PRs;
+- the Opus "hunter", an independent review, one per area on big PRs.
 
-## In flight
-1. **Head-to-head eval running** in the background: `node eval/compare.ts --out eval/results/compare-known.json`
-   (log `/tmp/bb-compare.log`). 10 cases from `eval/cases/known.json` (built by `eval/build-known.ts`): cat.log bot findings,
-   bare-minimum-theory (CodeRabbit PR#38, Macroscope PR#39, OCR's own earlier sessions fixed in 0d86b4f), and moada-admin's
-   7 security-review findings at 9dd8c39. 33 known issues, 16 confirmed. Compares Bumblebee (Opus main + Sol batches) with native
-   `ocr review` (chatgpt provider, gpt-6.1-sol; user logged OCR in). After 4/10 cases: Bumblebee 1 hit, OCR 1 hit; Bumblebee is
-   2–4× slower (Opus via the claude -p CLI restarts per tool turn). When done: summarize, append to `eval/RESULTS.md`, commit.
-2. **Next task (user approved): code mode.** Add pi-durable's `createCodemodeExtension` (`@earendil-works/pi-durable/codemode`
-   plus `CodemodeSandbox` from `@earendil-works/pi-codemode`, installed 1.5.2) to the reviewer tools, so a reviewer batches
-   read_file/grep/list_files into one script per model turn. Keep `report_findings` direct. Register the extension in
-   `openHarness` (server.ts), like ReviewerTools. Then A/B on `eval/cases/known.json` (or a subset): turns, time, recall, with and
-   without. Check that the claude-code relay passes the codemode tool through. Don't change anything while the compare run is in
-   progress (wait for it to finish first).
-3. Afterwards, ideas to speed up Opus: give the main reviewer more context up front (fewer turns); raise pi-claude-code's 2-warm-process
-   cap in `vendor/pi-claude-code`; or Opus via an API key (Max/Team monthly API credits).
+Stage 2: the Opus verifier. It checks claims in chunks of about 8. A finding can only be refuted by quoting code that
+was actually read and is related to the finding. Severity is computed as reach × impact.
 
-## Eval so far (`eval/RESULTS.md`)
-- Mined golden set (40 bug-introducing commits, profound-* repos), Sol-era prompt: recall 0.15, 0.75 findings/case, ~$0.08, ~31 s.
-  A "hunt harder" prompt was worse (reverted). Lead pass +0.05 recall at +70% cost → opt-in `lead: true`.
-- OCR's published AACR-Bench: native OCR 11.7–20% recall; Claude Code alone 28.9% at 7% precision; Codex CLI 4.9%.
+Stage 3: Opus consolidation. It merges duplicates, decides inline vs summary, and ranks. It cannot delete findings.
+Confirmed high and critical findings, and focused-check findings, always go inline. `maxInline` is optional.
 
-## Gotchas learned
-- Tool extensions (ReviewerTools, ReplyTools, DesignTools) MUST be installed in the registry, or the model answers in prose
-  and returns 0 findings. A subagent that never calls `report_findings` is now treated as failed, not clean.
-- Don't put non-JSON (classes, Sets) in pi-durable docs. The review work product is stored as a JSON string (`bb.reviewWork`).
-- `runtime.commit` callbacks must return a task state; use `commitValue()` (durable/util.ts) to get values out.
-- `kick()` must keep a PR waiting in the queue while its old review is still being aborted.
-- Biome reformatting can break later text-replace edits. Re-grep before assuming an edit landed.
-- Dev tools read `~/.pi/agent/auth.json` in place (`BB_CREDENTIALS`); never copy credentials.
-- `.tools/` holds macOS scanner binaries for local runs (`BB_TOOLS_DIR=$PWD/.tools`).
-- Fake secret fixtures in `bumblebee-sandbox` trigger GitGuardian. The user marks them as tests; use non-matching fixtures in future.
+Blocking scanner findings bypass stages 2 and 3. Big PRs are split into review areas (import graph plus directories,
+about 1500 logic lines each; generated and lock files are skipped). No diff is truncated silently. PRs with several
+independent concerns get a nudge to stack. Stacked PRs read their config from the default branch.
 
-## Keys / access (env, not in repo)
-`OPENAI_API_KEY` (embeddings; works), `TYPESAFE_API_KEY` (Jev; works), Codex + Claude Code logins, `gh` (abhishekvash),
-`ocr auth` (chatgpt). Sandbox repo: `abhishekvash/bumblebee-sandbox` (PRs #1–#7; #6 = learnings PR).
+## Models (`src/models/index.ts`)
+- Opus 5.5 via the vendored pi-claude-code (Claude Code CLI): verifier (medium), hunter (high), consolidation, replies.
+- Sol 6.2 high: OCR and design review.
+- Routes for Sol:
+  - ChatGPT login: OCR needs `session-id={ocr_session_key}` (Bumblebee sets `OCR_LLM_EXTRA_HEADERS`). Without it the
+    ChatGPT route caches about 12% instead of about 89% (OCR issue #1845, unmerged PR #1944).
+  - API key: `BB_OCR_HOME=<dir with an openai-responses OCR config>` plus `OPENAI_RESPONSES_API_KEY`, and
+    `BB_DESIGN_PROVIDER=openai`. The API route defaults OCR to 2 groups at a time (1M TPM limit). Bumblebee honours
+    OpenAI's "try again in Ns" on rate limits.
+- Astra 6.2 was tested on PR #38: 7/9 known issues, same as Sol, but a different 7, at about $13. Not used by default.
 
-## User preferences
-Concise answers; plain language in decision questions. Prefers OCR-style precision but wants better recall. Wants to pilot before
-requiring the check. VM sizing given: 4 vCPU / 8 GB / 80 GB SSD.
+## Eval highlights
+- PR #38 (bare-minimum-theory): Sol 6.2 high finds 7/9 known issues. The funnel keeps 7/7 visible and 4 inline, with
+  0 wrongly refuted, across 2 runs.
+- monorepo #1759: 6/8 of the human reviewer's comments. #1775: the reviewer's P2, plus 2 issues fixed in later
+  commits. Reports: `eval/results/demo-17{59,75}.md`.
+- Self-review of the whole repo (`eval/results/self-review/`): about 545 raw findings. Six Opus fixers (one per area)
+  validated and fixed them; their reports are `fix-*-report.md`. The cross-area hand-offs were then applied on main.
+- A second self-review after the fixes was started but not finished. OCR hit the API TPM limit, now fixed in code.
+  Rerun it:
+  `node src/cli.ts review local/bumblebee#1 --dry-run --local <snapshot repo> --state <file.sqlite> --out <report.md>`.
+  Build the snapshot repo with `main` = an empty commit and `refs/pull/1/head` = the repo minus eval/, spikes/,
+  vendor/, plans/, rules/osv-probe/ and the lockfile.
+
+## Open items
+1. **Run scanners and OCR as the low-privilege `bbtool` user (approved, not built).** Use a uid/gid on spawn, or a
+   small helper. Make `/data/auth` 0700 and owned by the app user. bbtool gets read-only access to mirrors and
+   worktrees. This stops repo symlinks from reaching credentials.
+2. **Shared head commit across two PRs (decision pending).** Proposal: detect another open PR at the same head with a
+   different base, report the strictest result, and explain why in the summary.
+3. Rerun the self-review (see above) to confirm the fixes and see what's left.
+4. Lower-value leftovers from the fixer reports:
+   - redact secrets in reviewer *inputs*;
+   - persist rate-limit cooldowns across restarts;
+   - router snapshot ordering fence;
+   - fallow noise (complexity findings flood the summary list).
+5. Then: create the GitHub App, deploy (4 vCPU / 8 GB / 80 GB), pilot advisory-only on 1–2 monorepo services for
+   about 2 weeks, measure fixed vs dismissed comments, then step 13.
+
+## Gotchas
+- Dev tools read `~/.pi/agent/auth.json` in place (`BB_CREDENTIALS`). Never copy credentials.
+- `.tools/` holds the macOS scanner binaries for local runs (`BB_TOOLS_DIR=$PWD/.tools`).
+- The osv offline DB is not in the repo. A fresh dry run needs `refresh-osv`, or a DB under `BB_DATA_DIR/osv-db`.
+- `vendor/pi-claude-code/dist` is gitignored. Build it with `pnpm build:vendor`, or Opus falls back to the API route.
+- Orca workers running pi stop at "Dangerous Command Detected" on `rm -rf`. Tell them to keep scratch in /tmp
+  without cleanup.
+- Your ChatGPT Plus quota can't cover whole-repo reviews. Use the API key, or a Pro plan with the session-id fix.
