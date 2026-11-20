@@ -3,8 +3,10 @@
  *
  * - One JSON file `{ [providerId]: Credential }`, mode 0600.
  * - Writes are atomic (write temp + fsync + rename).
- * - `modify`/`delete` are mutually exclusive per file across processes via an O_EXCL lock file with stale-lock
- *   takeover, and per provider within the process via a promise chain (pi-ai requires both).
+ * - `modify`/`delete` are mutually exclusive per file across processes via an O_EXCL lock file, and within the process
+ *   via a promise chain (pi-ai requires both). The holder refreshes the lock's mtime while it works, so only a lock
+ *   whose owner died goes stale; takeover renames the stale lock aside first, so it can never remove a successor's.
+ * - An existing file readable or writable by group/others, or owned by another user, is refused.
  */
 import { randomUUID } from "node:crypto";
 import { constants, promises as fs } from "node:fs";
@@ -14,6 +16,7 @@ import type { AuthOperationOptions, Credential, CredentialInfo, CredentialStore 
 type Data = Record<string, Credential>;
 
 const LOCK_STALE_MS = 30_000;
+const LOCK_HEARTBEAT_MS = 5_000;
 const LOCK_RETRY_MS = 25;
 
 export class FileCredentialStore implements CredentialStore {
@@ -60,11 +63,24 @@ export class FileCredentialStore implements CredentialStore {
 	}
 
 	async #load(): Promise<Data> {
+		let handle: fs.FileHandle;
 		try {
-			return JSON.parse(await fs.readFile(this.#path, "utf8")) as Data;
+			handle = await fs.open(this.#path, "r");
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
 			throw error;
+		}
+		try {
+			// checked on the opened file, so a swap between check and read can't slip past it
+			const st = await handle.stat();
+			const uid = process.getuid?.();
+			if ((st.mode & 0o077) !== 0 || (uid !== undefined && st.uid !== uid))
+				throw new Error(
+					`refusing credential file ${this.#path}: it must be owned by this user with mode 0600 (chmod 600 it)`,
+				);
+			return JSON.parse(await handle.readFile("utf8")) as Data;
+		} finally {
+			await handle.close();
 		}
 	}
 
@@ -73,12 +89,18 @@ export class FileCredentialStore implements CredentialStore {
 		const tmp = `${this.#path}.${randomUUID()}.tmp`;
 		const handle = await fs.open(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
 		try {
-			await handle.writeFile(`${JSON.stringify(data, null, 2)}\n`);
-			await handle.sync();
-		} finally {
-			await handle.close();
+			try {
+				await handle.writeFile(`${JSON.stringify(data, null, 2)}\n`);
+				await handle.sync();
+			} finally {
+				await handle.close();
+			}
+			await fs.rename(tmp, this.#path);
+		} catch (error) {
+			// never leave a plaintext copy of the store behind
+			await fs.rm(tmp, { force: true }).catch(() => undefined);
+			throw error;
 		}
-		await fs.rename(tmp, this.#path);
 	}
 
 	/** In-process serialization, then the cross-process file lock. */
@@ -100,24 +122,66 @@ export class FileCredentialStore implements CredentialStore {
 		const token = `${process.pid}:${randomUUID()}`;
 		for (;;) {
 			signal?.throwIfAborted();
+			let handle: fs.FileHandle | undefined;
 			try {
-				const handle = await fs.open(this.#lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
-				await handle.writeFile(token);
-				await handle.close();
-				return async () => {
-					// only remove our own lock
-					const owner = await fs.readFile(this.#lockPath, "utf8").catch(() => "");
-					if (owner === token) await fs.rm(this.#lockPath, { force: true });
-				};
+				handle = await fs.open(this.#lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 				const stat = await fs.stat(this.#lockPath).catch(() => undefined);
-				if (stat && Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
-					await fs.rm(this.#lockPath, { force: true });
-					continue;
-				}
-				await new Promise((r) => setTimeout(r, LOCK_RETRY_MS));
+				if (stat && Date.now() - stat.mtimeMs > LOCK_STALE_MS) await this.#breakStale(stat.ino);
+				else await new Promise((r) => setTimeout(r, LOCK_RETRY_MS));
+				continue;
 			}
+			try {
+				await handle.writeFile(token);
+			} catch (error) {
+				// a lock we created but couldn't claim would stall every writer until it went stale
+				await handle.close().catch(() => undefined);
+				await fs.rm(this.#lockPath, { force: true }).catch(() => undefined);
+				throw error;
+			}
+			await handle.close();
+			// keep the lock fresh while the (possibly slow) credential callback runs
+			const heartbeat = setInterval(() => {
+				const now = new Date();
+				void fs.utimes(this.#lockPath, now, now).catch(() => undefined);
+			}, LOCK_HEARTBEAT_MS);
+			heartbeat.unref();
+			return async () => {
+				clearInterval(heartbeat);
+				// only remove our own lock: move it aside atomically, then check it was ours
+				const aside = `${this.#lockPath}.${randomUUID()}.release`;
+				if (
+					!(await fs.rename(this.#lockPath, aside).then(
+						() => true,
+						() => false,
+					))
+				)
+					return;
+				const owner = await fs.readFile(aside, "utf8").catch(() => "");
+				// not ours: put it back unless a new lock already exists (link never overwrites)
+				if (owner !== token) await fs.link(aside, this.#lockPath).catch(() => undefined);
+				await fs.rm(aside, { force: true });
+			};
 		}
+	}
+
+	/**
+	 * Remove a stale lock without racing a contender: rename it to a unique name (atomic, only one contender wins),
+	 * then confirm it is still the same stale file. A fresh lock moved by mistake is put back.
+	 */
+	async #breakStale(ino: number): Promise<void> {
+		const aside = `${this.#lockPath}.${randomUUID()}.stale`;
+		if (
+			!(await fs.rename(this.#lockPath, aside).then(
+				() => true,
+				() => false,
+			))
+		)
+			return;
+		const st = await fs.stat(aside).catch(() => undefined);
+		if (st && (st.ino !== ino || Date.now() - st.mtimeMs <= LOCK_STALE_MS))
+			await fs.link(aside, this.#lockPath).catch(() => undefined);
+		await fs.rm(aside, { force: true });
 	}
 }

@@ -7,9 +7,9 @@
  * ~/.pi/agent/auth.json used IN PLACE (never copied; OAuth refreshes are written back with a file lock).
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -28,7 +28,10 @@ import { openHarness, ROOT, scannerSettings } from "./server.ts";
 /** Dev tools use the operator's existing pi login in place. */
 /** Dry run against a local git repo: `main` is the base, `refs/pull/1/head` the change. Nothing touches GitHub. */
 function localPort(l: { dir: string; title: string; body: string }): GitHubPort {
-	const rev = (r: string) => execFileSync("git", ["-C", l.dir, "rev-parse", r], { encoding: "utf8" }).trim();
+	// absolute: the same path is the mirror's remote, and git fetches from inside the mirror
+	const dir = resolve(l.dir);
+	const rev = (r: string) =>
+		execFileSync("git", ["-C", dir, "rev-parse", "--verify", `${r}^{commit}`], { encoding: "utf8" }).trim();
 	const pull: PullInfo = {
 		number: 1,
 		state: "open",
@@ -42,7 +45,7 @@ function localPort(l: { dir: string; title: string; body: string }): GitHubPort 
 		authorType: "User",
 		title: l.title,
 		body: l.body,
-		cloneUrl: l.dir,
+		cloneUrl: dir,
 		defaultBranch: "main",
 	};
 	return new Proxy({} as GitHubPort, {
@@ -58,6 +61,18 @@ function localPort(l: { dir: string; title: string; body: string }): GitHubPort 
 		},
 	});
 }
+
+/** GitHub methods a dry run may call on the real client: reads only (writes go through the capturing port). */
+const READ_ONLY = new Set([
+	"pull",
+	"listOpenPulls",
+	"permission",
+	"listReviewComments",
+	"listReviews",
+	"listIssueComments",
+	"reviewThreads",
+	"findCheckRun",
+]);
 
 export function devCredentials(): string {
 	return process.env.BB_CREDENTIALS ?? join(homedir(), ".pi/agent/auth.json");
@@ -85,18 +100,25 @@ export async function dryRun(
 	},
 ): Promise<{ capture: DryRunCapture; result: unknown }> {
 	const { owner, repo, number } = parsePrKey(prArg);
-	const dataDir = process.env.BB_DATA_DIR ?? mkdtempSync(join(tmpdir(), "bb-dry-"));
-	process.env.BB_DATA_DIR = dataDir;
+	if (opts.local && opts.at) throw new Error("--at is not supported with --local (it reviews refs/pull/1/head)");
+	if (opts.at && !/^[0-9a-f]{7,40}$/i.test(opts.at)) throw new Error(`--at must be a commit SHA: ${opts.at}`);
+	// a per-run data dir (mirrors, worktrees) unless one is configured; ours is removed when the run ends
+	const ownDir = process.env.BB_DATA_DIR ? undefined : mkdtempSync(join(tmpdir(), "bb-dry-"));
+	const dataDir = process.env.BB_DATA_DIR ?? ownDir!;
 	const config = loadConfig({ ...process.env, BB_DATA_DIR: dataDir, BB_CREDENTIALS: devCredentials() });
 	const real = opts.local
 		? undefined
 		: tokenPort(process.env.GH_TOKEN ?? execFileSync("gh", ["auth", "token"], { encoding: "utf8" }).trim());
-	// --at / --cloneUrl: override what pull() reports; every other method goes to the real client (bound, so its
-	// private fields work)
+	// --at / --cloneUrl: override what pull() reports. Only read methods reach the real client (bound, so its private
+	// fields work); anything else (writes, the raw octokit) is refused, so nothing outside the outbox can touch the PR.
 	const gh: GitHubPort = opts.local
 		? localPort(opts.local)
 		: new Proxy(real!, {
 				get(target, prop) {
+					if (prop === "then") return undefined;
+					if (prop === "token")
+						// the gh token is for github.com only: a custom clone URL is fetched without it
+						return opts.cloneUrl ? async () => "" : target.token.bind(target);
 					if (prop === "pull")
 						return async (o: string, r: string, n: number) => {
 							const p = await target.pull(o, r, n);
@@ -106,20 +128,29 @@ export async function dryRun(
 								...(opts.cloneUrl ? { cloneUrl: opts.cloneUrl } : {}),
 							};
 						};
-					const v = Reflect.get(target, prop, target);
-					return typeof v === "function" ? v.bind(target) : v;
+					if (typeof prop === "string" && READ_ONLY.has(prop)) {
+						const v = Reflect.get(target, prop, target);
+						return typeof v === "function" ? v.bind(target) : v;
+					}
+					return async () => {
+						throw new Error(`dry run: GitHub ${String(prop)} is not allowed`);
+					};
 				},
 			});
 	const models = await createBumblebeeModels(config);
 	const capture: DryRunCapture = [];
 	const settings = { maxReviews: 1, paused: false, debounceMs: 0 };
+	// worktrees per run: a configured BB_DATA_DIR must not hand this run an earlier run's checkout of another head
+	// (kept with --state, whose resume reuses them)
+	mkdirSync(config.paths.worktrees, { recursive: true });
+	const worktrees = mkdtempSync(join(config.paths.worktrees, "dry-"));
 	const toolsDir = process.env.BB_TOOLS_DIR ?? (existsSync(join(ROOT, ".tools")) ? join(ROOT, ".tools") : undefined);
 	setServices({
 		config,
 		log,
 		models,
 		admission: new Admission(models),
-		workspace: new Workspace(config.paths.mirrors, config.paths.worktrees),
+		workspace: new Workspace(config.paths.mirrors, worktrees),
 		scanners: scannerSettings(config, toolsDir),
 		github: () => gh,
 		botLogin: "*",
@@ -128,44 +159,65 @@ export async function dryRun(
 	});
 	const storage = opts.state ? await openNodeSqliteStorage(opts.state) : new MemoryStorage();
 	const harness = await openHarness(storage, models);
-	harness.resume();
-	const { PrStateDoc } = await import("./durable/docs.ts");
-	const unfinished = opts.state ? (await harness.snapshot(PrStateDoc, prArg, ctx))?.active?.taskId : undefined;
-	if (unfinished) {
-		if (!opts.quiet) console.error(`resuming unfinished review task ${unfinished} from ${opts.state}`);
-		const settled = await harness.waitForTask(unfinished as never, ctx);
-		await harness.close(ctx);
-		return { capture, result: settled.state.outcome };
+	try {
+		harness.resume();
+		const { PrStateDoc } = await import("./durable/docs.ts");
+		const unfinished = opts.state ? (await harness.snapshot(PrStateDoc, prArg, ctx))?.active?.taskId : undefined;
+		if (unfinished) {
+			if (!opts.quiet) console.error(`resuming unfinished review task ${unfinished} from ${opts.state}`);
+			const settled = await harness.waitForTask(unfinished as never, ctx);
+			return { capture, result: settled.state.outcome };
+		}
+		return { capture, result: await review() };
+	} finally {
+		await harness.close(ctx).catch(() => undefined);
+		if (!opts.state) {
+			await new Workspace(config.paths.mirrors, worktrees).prune(-1).catch(() => undefined);
+			rmSync(ownDir ?? worktrees, { recursive: true, force: true });
+		}
 	}
-	const p = await gh.pull(owner, repo, number);
-	const out = await route(
-		harness,
-		`dry-${Date.now()}`,
-		{
-			type: "pr",
-			action: "opened",
-			snap: {
-				installationId: 0,
-				pr: prArg,
-				owner,
-				repo,
-				number,
-				headSha: p.headSha,
-				baseSha: p.baseSha,
-				baseRef: p.baseRef,
-				author: p.author,
-				authorIsBot: isBotUser({ login: p.author, type: p.authorType }) || opts.noAi,
-				draft: false,
-				title: p.title,
-				body: p.body,
+
+	async function review(): Promise<unknown> {
+		const p = await gh.pull(owner, repo, number);
+		if (opts.at && !opts.local) {
+			// --at must be a commit of the PR: an ancestor of (or equal to) the PR head
+			const { isAncestor } = await import("./git/workspace.ts");
+			const ws = new Workspace(config.paths.mirrors, worktrees);
+			const real_ = await real!.pull(owner, repo, number);
+			const mirror = await ws.fetch(`${owner}/${repo}`, p.cloneUrl, await gh.token().catch(() => undefined), [
+				`+refs/pull/${number}/head:refs/bb/pr/${number}`,
+			]);
+			if (!(await isAncestor(mirror, opts.at, real_.headSha)))
+				throw new Error(`--at ${opts.at} is not a commit of ${prArg} (not reachable from its head)`);
+		}
+		const out = await route(
+			harness,
+			`dry-${Date.now()}`,
+			{
+				type: "pr",
+				action: "opened",
+				snap: {
+					installationId: 0,
+					pr: prArg,
+					owner,
+					repo,
+					number,
+					headSha: p.headSha,
+					baseSha: p.baseSha,
+					baseRef: p.baseRef,
+					author: p.author,
+					authorIsBot: isBotUser({ login: p.author, type: p.authorType }) || opts.noAi,
+					draft: false,
+					title: p.title,
+					body: p.body,
+				},
 			},
-		},
-		settings,
-		ctx,
-	);
-	const taskId = (await harness.snapshot((await import("./durable/docs.ts")).PrStateDoc, prArg, ctx))?.active?.taskId;
-	if (!taskId) throw new Error(`no review started: ${JSON.stringify(out)}`);
-	const settled = await harness.waitForTask(taskId as never, ctx);
-	await harness.close(ctx);
-	return { capture, result: settled.state.outcome };
+			settings,
+			ctx,
+		);
+		const taskId = (await harness.snapshot((await import("./durable/docs.ts")).PrStateDoc, prArg, ctx))?.active?.taskId;
+		if (!taskId) throw new Error(`no review started: ${JSON.stringify(out)}`);
+		const settled = await harness.waitForTask(taskId as never, ctx);
+		return settled.state.outcome;
+	}
 }

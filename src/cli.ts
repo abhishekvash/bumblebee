@@ -8,16 +8,45 @@
 import { createInterface } from "node:readline/promises";
 import { runLogin } from "./admin/login.ts";
 import { callAdmin } from "./admin/socket.ts";
-import { loadConfig } from "./config/env.ts";
 
-const config = loadConfig();
 const [command, ...args] = process.argv.slice(2);
-const loginSocket = config.paths.adminSocket.replace(/admin\.sock$/, "login.sock");
+/**
+ * Socket paths only need BB_DATA_DIR (same layout as config/env.ts `paths.adminSocket`): status and login must not
+ * read the server's secret files or validate unrelated settings.
+ */
+const runDir = () => `${process.env.BB_DATA_DIR || "/data"}/run`;
+const adminSocket = () => `${runDir()}/admin.sock`;
+const loginSocket = () => `${runDir()}/login.sock`;
+
+const REVIEW_USAGE =
+	"usage: bumblebee review <owner/repo#n> --dry-run [--at <sha>] [--local <git dir> --title <t> --body-file <f>] [--state <file.sqlite>] [--out <file.md>] [--show-prompt] [--no-ai] [--json]";
+const VALUE_FLAGS = new Set(["--at", "--local", "--title", "--body-file", "--state", "--out"]);
+const BOOL_FLAGS = new Set(["--dry-run", "--show-prompt", "--no-ai", "--json"]);
+
+/** Options and positionals parsed together: a flag's value is never taken for the PR, and a missing value is an error. */
+function parseReviewArgs(argv: readonly string[]): { pr: string; values: Map<string, string>; bools: Set<string> } {
+	const values = new Map<string, string>();
+	const bools = new Set<string>();
+	const positional: string[] = [];
+	for (let i = 0; i < argv.length; i++) {
+		const a = argv[i]!;
+		if (VALUE_FLAGS.has(a)) {
+			const v = argv[i + 1];
+			if (v === undefined || v.startsWith("--")) throw new Error(`${a} needs a value\n${REVIEW_USAGE}`);
+			values.set(a, v);
+			i++;
+		} else if (BOOL_FLAGS.has(a)) bools.add(a);
+		else if (a.startsWith("--")) throw new Error(`unknown option ${a}\n${REVIEW_USAGE}`);
+		else positional.push(a);
+	}
+	if (positional.length !== 1 || !bools.has("--dry-run")) throw new Error(REVIEW_USAGE);
+	return { pr: positional[0]!, values, bools };
+}
 
 async function main(): Promise<void> {
 	switch (command) {
 		case "status": {
-			console.log(JSON.stringify(await callAdmin(config.paths.adminSocket, "status"), null, 2));
+			console.log(JSON.stringify(await callAdmin(adminSocket(), "status"), null, 2));
 			return;
 		}
 		case "login": {
@@ -25,7 +54,7 @@ async function main(): Promise<void> {
 			if (!provider) throw new Error("usage: bumblebee login <provider>   (e.g. openai-codex)");
 			const rl = createInterface({ input: process.stdin, output: process.stdout });
 			try {
-				await runLogin(loginSocket, provider, {
+				await runLogin(loginSocket(), provider, {
 					print: (e) => {
 						if (e.type === "auth_url") console.log(`\nOpen this URL to sign in:\n  ${e.url}\n${e.instructions ?? ""}`);
 						else if (e.type === "device_code")
@@ -49,25 +78,27 @@ async function main(): Promise<void> {
 			return;
 		}
 		case "review": {
-			const pr = args.find((a) => !a.startsWith("--"));
-			if (!pr || !args.includes("--dry-run"))
-				throw new Error(
-					"usage: bumblebee review <owner/repo#n> --dry-run [--at <sha>] [--local <git dir> --title <t> --body-file <f>] [--state <file.sqlite>] [--out <file.md>] [--show-prompt] [--no-ai] [--json]",
-				);
-			const { dryRun } = await import("./dryrun.ts");
-			const flag = (k: string) => (args.includes(k) ? args[args.indexOf(k) + 1] : undefined);
+			const { pr, values, bools } = parseReviewArgs(args);
+			const flag = (k: string) => values.get(k);
 			const at = flag("--at");
+			const outFile = flag("--out");
+			if (outFile && !/\.md$/i.test(outFile))
+				throw new Error(`--out must name a .md file (the JSON goes next to it): ${outFile}`);
+			if (at && flag("--local")) throw new Error("--at is not supported with --local");
+			// --json: stdout carries only the JSON document. The logger (loaded with dryrun.ts) writes to stdout, so it is
+			// silenced here; errors still reach stderr below.
+			if (bools.has("--json")) process.env.BB_LOG_LEVEL = "silent";
+			const { dryRun } = await import("./dryrun.ts");
 			const local = flag("--local");
 			const bodyFile = flag("--body-file");
 			const body = bodyFile ? (await import("node:fs")).readFileSync(bodyFile, "utf8") : "";
 			const { capture, result } = await dryRun(pr, {
-				showPrompt: args.includes("--show-prompt"),
-				noAi: args.includes("--no-ai"),
+				showPrompt: bools.has("--show-prompt"),
+				noAi: bools.has("--no-ai"),
 				...(at ? { at } : {}),
 				...(local ? { local: { dir: local, title: flag("--title") ?? "Local review", body } } : {}),
 				...(flag("--state") ? { state: flag("--state")! } : {}),
 			});
-			const outFile = flag("--out");
 			if (outFile) {
 				const { writeFileSync } = await import("node:fs");
 				const md: string[] = [`# Bumblebee dry run: ${pr}${at ? ` at \`${at.slice(0, 10)}\`` : ""}`, ""];
@@ -81,9 +112,9 @@ async function main(): Promise<void> {
 				}
 				for (const c of capture) if (c.event === "summary") md.push("## Sticky summary comment", "", String(c.data));
 				writeFileSync(outFile, md.join("\n"));
-				writeFileSync(outFile.replace(/\.md$/, ".json"), JSON.stringify({ result, capture }, null, 2));
+				writeFileSync(outFile.replace(/\.md$/i, ".json"), JSON.stringify({ result, capture }, null, 2));
 			}
-			if (args.includes("--json")) {
+			if (bools.has("--json")) {
 				console.log(JSON.stringify({ result, capture }, null, 2));
 				return;
 			}
