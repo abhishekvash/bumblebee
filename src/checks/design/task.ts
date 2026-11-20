@@ -256,87 +256,154 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 			);
 		}
 	}
-	// 3. design reviewer subagent
+	// 3. design reviewer subagent(s): one per review area on big PRs, so a large change gets focused structural review
 	const pick = await s.admission.pick("design");
 	if ("unavailable" in pick) {
 		if (pick.retryAt !== undefined) throw new RetryLater(pick.retryAt, pick.unavailable);
 		return { status: "failed", detail: pick.unavailable, findings: [] };
 	}
-	const scratch = join(p.worktree, "..", `${p.worktree.split("/").pop()}.design`);
-	await fs.mkdir(scratch, { recursive: true });
+	const model = pick.model;
+	const thinking = pick.thinking;
+	const isSource = (f: string) => /\.(ts|tsx|js|jsx|mjs|py|go)$/.test(f);
+	const files = p.deltaPaths.filter(isSource);
+	if (files.length === 0) return { status: "skipped", detail: "no source files changed", findings: [] };
+	const areas = (
+		p.areas && p.areas.areas.length > 1 ? p.areas.areas : [{ name: "the whole change", paths: files, lines: 0 }]
+	)
+		.map((a) => ({ name: a.name, paths: a.paths.filter(isSource) }))
+		.filter((a) => a.paths.length > 0);
 	const persona = await fs.readFile(join(DIR, "persona.md"), "utf8");
 	const principles = await fs.readFile(join(DIR, "principles.md"), "utf8");
-	const conversationId =
-		(await runtime.memo("design:conv", context)) ??
-		(await runtime.memo(
-			"design:conv",
-			await commitValue(
-				runtime,
-				async (tx: Tx) => {
-					const c = await tx.createConversation({ ownership: { kind: "task", taskId: runtime.taskId } });
-					await configure(tx, c.id, {
-						model: pick.model,
-						thinkingLevel: pick.thinking,
-						extensions: codemodeEnabled() ? [DesignTools, REVIEWER_CODEMODE] : [DesignTools],
-						...(codemodeEnabled() ? { modelTools: DESIGN_MODEL_TOOLS } : {}),
-						instructions: `${persona}\n\n## Principles\n${principles}${codemodeEnabled() ? DESIGN_CODEMODE_HINT : ""}`,
-						cwd: p.worktree,
-						maxTurns: 40,
-					});
-					return c.id as number;
-				},
-				context,
-			),
-			context,
-		));
-	const binding: Binding = { worktree: p.worktree, snapshotDir, degraded, scratch };
-	designBindings.set(conversationId as number, binding);
-	bindReviewer(conversationId as number, p.worktree);
-	try {
-		const files = p.deltaPaths.filter((f) => /\.(ts|tsx|js|jsx|mjs|py|go)$/.test(f));
-		if (files.length === 0) return { status: "skipped", detail: "no source files changed", findings: [] };
-		const diff = await git(p.mirror, ["diff", "--no-color", "-M", `${p.deltaFrom}..${p.headSha}`, "--", ...files]);
-		await s.admission.with(
-			pick.model.provider,
-			async () => {
-				const conv = await runtime.conversation(conversationId as ConversationId, context);
-				const sub = await conv.submit(
-					{
-						type: "input",
-						requestId: `design:${p.headSha}`,
-						content: `Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files: ${files.map((f) => `\`${f}\``).join(", ")}\n\n${untrusted("diff", fitDiff(diff, 150_000).text)}`,
+	const results: { name: string; result?: { report: string; findings: DesignFinding[] }; error?: string }[] = [];
+	const queue = areas.map((area, i) => ({ area, i }));
+	await Promise.all(
+		Array.from({ length: Math.min(Number(process.env.BB_DESIGN_PARALLEL ?? 3), queue.length) }, async () => {
+			for (let job = queue.shift(); job; job = queue.shift()) results.push(await designArea(job.area, job.i));
+		}),
+	);
+	async function designArea(area: { name: string; paths: string[] }, i: number): Promise<(typeof results)[number]> {
+		const scratch = join(p.worktree, "..", `${p.worktree.split("/").pop()}.design-${i}`);
+		await fs.mkdir(scratch, { recursive: true });
+		const memoKey = areas.length > 1 ? `design:conv:${i}` : "design:conv";
+		const conversationId =
+			(await runtime.memo(memoKey, context)) ??
+			(await runtime.memo(
+				memoKey,
+				await commitValue(
+					runtime,
+					async (tx: Tx) => {
+						const c = await tx.createConversation({ ownership: { kind: "task", taskId: runtime.taskId } });
+						await configure(tx, c.id, {
+							model,
+							thinkingLevel: thinking,
+							extensions: codemodeEnabled() ? [DesignTools, REVIEWER_CODEMODE] : [DesignTools],
+							...(codemodeEnabled() ? { modelTools: DESIGN_MODEL_TOOLS } : {}),
+							instructions: `${persona}\n\n## Principles\n${principles}${codemodeEnabled() ? DESIGN_CODEMODE_HINT : ""}`,
+							cwd: p.worktree,
+							maxTurns: 40,
+						});
+						return c.id as number;
 					},
 					context,
-				);
-				await sub.wait(context);
-			},
-			runtime.signal,
-		);
-		const r = binding.result;
-		if (!r) return { status: "failed", detail: "design reviewer ended without submit_design", findings: [] };
-		const findings: Finding[] = r.findings.map((f) => ({
-			origin: { kind: "design" },
+				),
+				context,
+			));
+		const binding: Binding = { worktree: p.worktree, snapshotDir, degraded, scratch };
+		designBindings.set(conversationId as number, binding);
+		bindReviewer(conversationId as number, p.worktree);
+		try {
+			const diff = await git(p.mirror, [
+				"diff",
+				"--no-color",
+				"-M",
+				`${p.deltaFrom}..${p.headSha}`,
+				"--",
+				...area.paths,
+			]);
+			const others = areas
+				.filter((_, j) => j !== i)
+				.map(
+					(o) =>
+						`- ${o.name}: ${o.paths
+							.slice(0, 10)
+							.map((x) => `\`${x}\``)
+							.join(", ")}${o.paths.length > 10 ? `, … (${o.paths.length - 10} more)` : ""}`,
+				)
+				.join("\n");
+			const scope =
+				areas.length > 1
+					? `This change is large, so its design review is split into ${areas.length} areas. Yours is area ${i + 1}: **${area.name}**. Review the structure of these files in depth; other reviewers cover the other areas, but do look across the boundary for duplication and misplaced responsibilities.\n\nOther areas:\n${others}\n\n`
+					: "";
+			await s.admission.with(
+				model.provider,
+				async () => {
+					const conv = await runtime.conversation(conversationId as ConversationId, context);
+					const sub = await conv.submit(
+						{
+							type: "input",
+							requestId: `design:${p.headSha}:${i}`,
+							content: `${scope}Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files: ${area.paths.map((f) => `\`${f}\``).join(", ")}\n\n${untrusted("diff", fitDiff(diff, 150_000).text)}`,
+						},
+						context,
+					);
+					await sub.wait(context);
+				},
+				runtime.signal,
+			);
+			return binding.result
+				? { name: area.name, result: binding.result }
+				: { name: area.name, error: "ended without submit_design" };
+		} catch (e) {
+			if (runtime.signal.aborted || e instanceof RetryLater) throw e;
+			return { name: area.name, error: (e as Error).message.slice(0, 200) };
+		} finally {
+			designBindings.delete(conversationId as number);
+			unbindReviewer(conversationId as number);
+			await fs.rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+		}
+	}
+	const ok = results.filter((r) => r.result);
+	if (ok.length === 0)
+		return {
+			status: "failed",
+			detail: results
+				.map((r) => `${r.name}: ${r.error}`)
+				.join("; ")
+				.slice(0, 400),
+			findings: [],
+		};
+	const findings: Finding[] = ok.flatMap((r) =>
+		r.result!.findings.map((f) => ({
+			origin: { kind: "design" as const },
 			rule: `design.${f.lens.toLowerCase()}`,
 			path: f.path,
 			startLine: f.line,
 			endLine: f.line,
-			severity: "low",
+			severity: "low" as const,
 			category: "design",
 			title: f.title,
 			body: `${f.principle} → ${f.refactoring} (${f.cost})`,
 			blocking: false,
-		}));
-		return {
-			status: degraded ? "degraded" : "done",
-			markdown: r.report.slice(0, 20_000),
-			...(degraded ? { detail: degraded } : {}),
-			findings,
-		};
-	} finally {
-		designBindings.delete(conversationId as number);
-		unbindReviewer(conversationId as number);
-		await fs.rm(scratch, { recursive: true, force: true }).catch(() => undefined);
-	}
+			meta: areas.length > 1 ? { area: r.name } : {},
+		})),
+	);
+	const markdown =
+		areas.length > 1
+			? ok.map((r) => `#### Area: ${r.name}\n\n${r.result!.report.trim()}`).join("\n\n")
+			: ok[0]!.result!.report;
+	const failed = results.filter((r) => !r.result);
+	const notes = [
+		degraded,
+		failed.length ? `${failed.length}/${results.length} area(s) failed: ${failed.map((f) => f.name).join(", ")}` : null,
+	]
+		.filter(Boolean)
+		.join("; ");
+	return {
+		status: notes ? "degraded" : "done",
+		markdown: markdown.slice(0, 20_000),
+		...(notes ? { detail: notes } : {}),
+		findings,
+	};
 }
 
 async function baseRefName(p: Prepared): Promise<string> {
