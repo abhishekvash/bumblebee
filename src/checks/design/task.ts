@@ -21,7 +21,7 @@ import { type ConversationId, configure, defineExtension, defineTool, type Tx } 
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
 import { codemodeEnabled, REVIEWER_CODEMODE } from "../../agents/codemode.ts";
 import { untrusted } from "../../agents/prompts.ts";
-import { RetryLater, settleAll } from "../../agents/subagent.ts";
+import { RetryLater, reportedTurn, settleAll } from "../../agents/subagent.ts";
 import { bindReviewer, grepTool, listFilesTool, readFileTool, unbindReviewer } from "../../agents/tools.ts";
 import { matchesAny } from "../../config/repo-config.ts";
 import { commitValue } from "../../durable/util.ts";
@@ -425,18 +425,19 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 					: "";
 			await s.admission.with(
 				model.provider,
-				async () => {
-					const conv = await runtime.conversation(conversationId as ConversationId, context);
-					const sub = await conv.submit(
-						{
-							type: "input",
-							requestId: `design:${p.headSha}:${i}`,
-							content: `${scope}Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files (one per line):\n${untrusted("files", area.paths.join("\n"))}\n\n${untrusted("diff", fitDiff(diff, 150_000).text)}`,
-						},
-						context,
-					);
-					await sub.wait(context);
-				},
+				() =>
+					reportedTurn(runtime, model.provider, conversationId as number, context, async () => {
+						const conv = await runtime.conversation(conversationId as ConversationId, context);
+						const sub = await conv.submit(
+							{
+								type: "input",
+								requestId: `design:${p.headSha}:${i}`,
+								content: `${scope}Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files (one per line):\n${untrusted("files", area.paths.join("\n"))}\n\n${untrusted("diff", fitDiff(diff, 150_000).text)}`,
+							},
+							context,
+						);
+						return sub.wait(context);
+					}),
 				runtime.signal,
 			);
 			// a rerun after a restart finds the request already answered: the submission was saved before it was acked

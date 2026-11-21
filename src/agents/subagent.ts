@@ -243,6 +243,55 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 	};
 }
 
+/** Tokens and list-price USD a conversation has used so far (cumulative). */
+export async function conversationUsage(
+	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
+	runtime: any,
+	conversationId: number,
+	context: Context,
+): Promise<{ tokens: number; usd: number }> {
+	const usage = await runtime.snapshot(UsageDoc, conversationId as ConversationId, context);
+	const models = Object.values(
+		(usage?.models ?? {}) as Record<string, { totalTokens: number; cost: { total: number } }>,
+	);
+	return { tokens: models.reduce((s, m) => s + m.totalTokens, 0), usd: models.reduce((s, m) => s + m.cost.total, 0) };
+}
+
+/**
+ * Run one conversation turn and report its outcome to admission, as `runSubagent` does: spend counts toward the daily
+ * API budget, and a rate-limit, billing or auth failure opens the provider's circuit. Errors are reported, then
+ * rethrown. Call it inside `admission.with`, so a queued call sees a circuit this one opened.
+ */
+export async function reportedTurn<T extends { status: string }>(
+	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
+	runtime: any,
+	provider: string,
+	conversationId: number,
+	context: Context,
+	turn: () => Promise<T>,
+): Promise<T> {
+	const { admission } = services();
+	let result: T;
+	try {
+		result = await turn();
+	} catch (e) {
+		if (!runtime.signal?.aborted)
+			admission.report(provider, { ok: false, message: e instanceof Error ? e.message : String(e) });
+		throw e;
+	}
+	const { usd } = await conversationUsage(runtime, conversationId, context);
+	if (result.status === "done") admission.report(provider, { ok: true, usd });
+	else {
+		const r = result as { reason?: string; detail?: unknown };
+		admission.report(provider, {
+			ok: false,
+			message: `${r.reason ?? "unanswered"} ${JSON.stringify(r.detail ?? "").slice(0, 400)}`,
+			usd,
+		});
+	}
+	return result;
+}
+
 /**
  * Like `Promise.all`, but waits for every branch to settle before rethrowing the first error, so no sibling is still
  * using the worktree (or a model slot) when the phase ends, fails or goes to a durable sleep.
