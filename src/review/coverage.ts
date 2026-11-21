@@ -32,8 +32,9 @@ export type OcrCoverage = {
 };
 
 /**
- * OCR's coverage of the plan's code paths. `inRange`: OCR reviewed `deltaFrom..head`, so a carried path (diffed from
- * the merge base) that isn't in OCR's preview is not expected of it. `hunterRead(path)`: the hunter read the file.
+ * OCR's coverage of the plan's code paths. OCR reviewed `deltaFrom..head`, so a carried path (read whole by the hunter)
+ * is neither expected of it nor counted; every other code path is in its range, and one OCR doesn't account for is a
+ * gap ("coverage unknown"), never silently out of scope. `hunterRead(path)`: the hunter read the file.
  */
 export function ocrCoverage(
 	o: OcrReviewOutcome | null | undefined,
@@ -71,7 +72,11 @@ export function ocrCoverage(
 		if (carried.has(path)) continue;
 		const pv = o.preview?.[path];
 		if (o.preview) {
-			if (!pv) continue; // not in OCR's range (a carried path): not expected of OCR
+			// every non-carried code path is in OCR's range: one the preview doesn't list is unknown, not out of scope
+			if (!pv) {
+				out.gaps.push({ path, reason: "OCR coverage unknown (not in its preview)" });
+				continue;
+			}
 			if (!pv.willReview) {
 				exclusion(path, pv.reason ?? "unknown");
 				continue;
@@ -90,8 +95,7 @@ export function ocrCoverage(
 			const ex = manifestExcluded.get(path);
 			if (ex) exclusion(path, ex);
 			else if (selected.has(path)) completion(path);
-			else if (!m.excluded) out.gaps.push({ path, reason: "OCR coverage unknown (no preview)" });
-			// with an `excluded` list, a path in neither list is outside OCR's range (a carried path)
+			else out.gaps.push({ path, reason: "OCR coverage unknown (no preview)" });
 			continue;
 		}
 		out.gaps.push({ path, reason: "OCR coverage unknown (no preview, no manifest)" });
