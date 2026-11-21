@@ -41,7 +41,12 @@ export async function git(
 				timeout: TIMEOUT_MS,
 				...(opts.signal ? { signal: opts.signal } : {}),
 				env: {
-					PATH: process.env.PATH ?? "/usr/bin:/bin",
+					// absolute entries only (git runs with a checkout or mirror as cwd)
+					PATH:
+						(process.env.PATH ?? "")
+							.split(":")
+							.filter((d) => d.startsWith("/"))
+							.join(":") || "/usr/bin:/bin",
 					HOME: process.env.HOME ?? "/tmp",
 					GIT_TERMINAL_PROMPT: "0",
 					GIT_CONFIG_NOSYSTEM: "1",

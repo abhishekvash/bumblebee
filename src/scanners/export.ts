@@ -9,11 +9,17 @@ import { promises as fs } from "node:fs";
 import { join, sep } from "node:path";
 import { git } from "../git/workspace.ts";
 
-/** Changed paths that are regular files inside `root` (lstat, and the real path stays inside the checkout). */
+/**
+ * Changed paths that are regular files inside `root` (lstat, and the real path stays inside the checkout). Checkouts
+ * use `core.symlinks=false`, so a symlink committed in the PR is a plain file holding the link text on disk: those
+ * are recognised from the worktree's index (mode 120000) and skipped, so a link's target text is never scanned.
+ */
 export async function regularFiles(root: string, files: readonly string[]): Promise<string[]> {
 	const realRoot = await fs.realpath(root).catch(() => root);
+	const links = await committedSymlinks(root, files);
 	const out: string[] = [];
 	for (const f of files) {
+		if (links.has(f)) continue;
 		if (f.startsWith("/") || f.split("/").includes("..")) continue;
 		const abs = join(root, f);
 		const st = await fs.lstat(abs).catch(() => undefined);
@@ -22,6 +28,18 @@ export async function regularFiles(root: string, files: readonly string[]): Prom
 		if (real?.startsWith(realRoot + sep)) out.push(f);
 	}
 	return out;
+}
+
+/** Paths among `files` that the checkout's index records as symlinks (mode 120000). */
+async function committedSymlinks(root: string, files: readonly string[]): Promise<Set<string>> {
+	if (files.length === 0) return new Set();
+	const out = await git(root, ["--literal-pathspecs", "ls-files", "-s", "-z", "--", ...files]).catch(() => "");
+	const links = new Set<string>();
+	for (const entry of out.split("\0")) {
+		const tab = entry.indexOf("\t");
+		if (tab > 0 && entry.startsWith("120000 ")) links.add(entry.slice(tab + 1));
+	}
+	return links;
 }
 
 /** new path → old path for renames between `from` and `to` (same `-M` detection as the PR diff). */

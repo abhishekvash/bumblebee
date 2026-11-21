@@ -8,6 +8,7 @@
 import { createInterface } from "node:readline/promises";
 import { runLogin } from "./admin/login.ts";
 import { callAdmin } from "./admin/socket.ts";
+import { redactSecrets } from "./review/redact.ts";
 
 const [command, ...args] = process.argv.slice(2);
 /**
@@ -123,26 +124,29 @@ async function main(): Promise<void> {
 				writeFileSync(outFile, md.join("\n"));
 				writeFileSync(outFile.replace(/\.md$/i, ".json"), JSON.stringify({ result, capture }, null, 2));
 			}
+			// a review that didn't complete is a failed command (scripts and CI see it)
+			const outcome = result as { status?: string } | undefined;
+			if (outcome?.status !== "completed") process.exitCode = 1;
 			if (bools.has("--json")) {
 				console.log(JSON.stringify({ result, capture }, null, 2));
 				return;
 			}
+			// PR and model text reach the terminal: strip control characters so escape sequences can't take effect
+			const out = (t: string) => console.log(t.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, ""));
 			for (const c of capture) {
-				if (c.event === "summary") console.log(`\n━━━━ sticky summary ━━━━\n${c.data}`);
+				if (c.event === "summary") out(`\n━━━━ sticky summary ━━━━\n${c.data}`);
 				else if (c.event === "review") {
 					const r = c.data as { comments: { path: string; line: number; side: string; body: string }[] };
-					console.log(`\n━━━━ review (${r.comments.length} inline comment(s)) ━━━━`);
+					out(`\n━━━━ review (${r.comments.length} inline comment(s)) ━━━━`);
 					for (const cm of r.comments)
-						console.log(`\n▸ ${cm.path}:${cm.line} (${cm.side})\n${cm.body.replace(/<!--.*?-->/g, "").trim()}`);
+						out(`\n▸ ${cm.path}:${cm.line} (${cm.side})\n${cm.body.replace(/<!--.*?-->/g, "").trim()}`);
 				} else if (c.event === "prompts") {
 					for (const p of c.data as { key: string; instructions: string; input: string }[])
-						console.log(
-							`\n━━━━ prompt ${p.key} ━━━━\n[system]\n${p.instructions}\n\n[user]\n${p.input.slice(0, 4000)}`,
-						);
+						out(`\n━━━━ prompt ${p.key} ━━━━\n[system]\n${p.instructions}\n\n[user]\n${p.input.slice(0, 4000)}`);
 				} else if (c.event.startsWith("check"))
-					console.log(`\n━━━━ ${c.event} ━━━━\n${JSON.stringify(c.data, null, 2).slice(0, 2000)}`);
+					out(`\n━━━━ ${c.event} ━━━━\n${JSON.stringify(c.data, null, 2).slice(0, 2000)}`);
 			}
-			console.log(`\n━━━━ result ━━━━\n${JSON.stringify(result)}`);
+			out(`\n━━━━ result ━━━━\n${JSON.stringify(result)}`);
 			return;
 		}
 		default:
@@ -152,6 +156,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((e: unknown) => {
-	console.error(e instanceof Error ? e.message : e);
+	console.error(redactSecrets(e instanceof Error ? e.message : String(e)));
 	process.exit(1);
 });

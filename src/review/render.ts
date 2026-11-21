@@ -22,8 +22,14 @@ export const parseFps = (body: string): string[] =>
 
 /** Neutralize marker look-alikes in model/source-controlled text so only our footer parses as a marker. */
 const unmark = (text: string) => text.replace(/<!--\s*bb:/g, "<!-- bb\u200b:");
-/** Published text from models, quotes or tools: redact credentials and neutralize markers. */
-const clean = (text: string) => unmark(redactSecrets(text));
+/**
+ * A ```suggestion fence in model prose would render as a one-click change that bypasses `suggestionApplies` (it
+ * replaces whatever range the comment anchors). Only the suggestion block we add ourselves may be one; any other
+ * becomes a plain code block.
+ */
+const unsuggest = (text: string) => text.replace(/^(\s*(?:`{3,}|~{3,}))\s*suggestion\b/gim, "$1diff");
+/** Published text from models, quotes or tools: redact credentials and neutralize markers and suggestion fences. */
+const clean = (text: string) => unsuggest(unmark(redactSecrets(text)));
 
 const ICON: Record<string, string> = { critical: "🔴", high: "🟠", medium: "🟡", low: "🔵", info: "⚪" };
 const MAX_SUMMARY = 60_000;
@@ -76,7 +82,9 @@ export function renderComment(group: CommentGroup, runId: string): string {
 	lines.push(`${ICON[f.severity] ?? ""} **${clean(f.title)}**${blocking ? " · ⛔ blocking" : ""}`);
 	lines.push("");
 	lines.push(clean(f.body));
-	if (f.suggestion && suggestionApplies(group, f)) lines.push("", "```suggestion", clean(f.suggestion), "```");
+	// a suggestion containing a fence line would close ours early; it isn't offered as a one-click change then
+	if (f.suggestion && suggestionApplies(group, f) && !/^\s*(`{3,}|~{3,})/m.test(f.suggestion))
+		lines.push("", "```suggestion", redactSecrets(f.suggestion), "```");
 	if (rest.length > 0) {
 		lines.push("", `Also in this hunk (${rest.length}):`);
 		for (const m of rest) lines.push(`- L${m.finding.startLine}: ${clean(m.finding.title)}`);

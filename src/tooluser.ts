@@ -34,7 +34,13 @@ export function asTool(cmd: string, args: readonly string[]): [string, string[]]
  */
 export function toolEnv(extra: Record<string, string> = {}): Record<string, string> {
 	const env: Record<string, string> = {
-		PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+		// absolute entries only: an empty or relative PATH entry would resolve a bare tool name from the tool's cwd,
+		// which is the PR checkout
+		PATH:
+			(process.env.PATH ?? "")
+				.split(":")
+				.filter((d) => d.startsWith("/"))
+				.join(":") || "/usr/local/bin:/usr/bin:/bin",
 		HOME: process.env.HOME ?? "/tmp",
 		LC_ALL: "C",
 	};

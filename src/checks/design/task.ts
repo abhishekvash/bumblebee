@@ -409,15 +409,12 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 				.filter((_, j) => j !== i)
 				.map(
 					(o) =>
-						`- ${o.name}: ${o.paths
-							.slice(0, 10)
-							.map((x) => `\`${x}\``)
-							.join(", ")}${o.paths.length > 10 ? `, … (${o.paths.length - 10} more)` : ""}`,
+						`- ${o.name}: ${o.paths.slice(0, 10).join(", ")}${o.paths.length > 10 ? `, … (${o.paths.length - 10} more)` : ""}`,
 				)
 				.join("\n");
 			const scope =
 				areas.length > 1
-					? `This change is large, so its design review is split into ${areas.length} areas. Yours is area ${i + 1}: **${area.name}**. Review the structure of these files in depth; other reviewers cover the other areas, but do look across the boundary for duplication and misplaced responsibilities.\n\nOther areas:\n${others}\n\n`
+					? `This change is large, so its design review is split into ${areas.length} areas. Yours is area ${i + 1} (named in the block below). Review the structure of these files in depth; other reviewers cover the other areas, but do look across the boundary for duplication and misplaced responsibilities.\n\n${untrusted("area", area.name)}\n\nOther areas:\n${untrusted("other-areas", others)}\n\n`
 					: "";
 			await s.admission.with(
 				model.provider,
@@ -427,7 +424,7 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 						{
 							type: "input",
 							requestId: `design:${p.headSha}:${i}`,
-							content: `${scope}Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files: ${area.paths.map((f) => `\`${f}\``).join(", ")}\n\n${untrusted("diff", fitDiff(diff, 150_000).text)}`,
+							content: `${scope}Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files (one per line):\n${untrusted("files", area.paths.join("\n"))}\n\n${untrusted("diff", fitDiff(diff, 150_000).text)}`,
 						},
 						context,
 					);

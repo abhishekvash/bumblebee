@@ -198,21 +198,19 @@ export async function hunt(
 			// always the delta diff of this area's (filtered) paths, also for a single area
 			const fitted = fitDiff(await a.diffFor(paths), DIFF_BUDGET);
 			out.omitted!.push(...fitted.omitted);
+			// area names are built from PR paths: both are data, so they go inside untrusted blocks
 			const others = parts
 				.filter((_, j) => j !== i)
 				.map(
 					(p) =>
-						`- ${p.name}: ${p.paths
-							.slice(0, 12)
-							.map((x) => `\`${x}\``)
-							.join(", ")}${p.paths.length > 12 ? `, … (${p.paths.length - 12} more)` : ""}`,
+						`- ${p.name}: ${p.paths.slice(0, 12).join(", ")}${p.paths.length > 12 ? `, … (${p.paths.length - 12} more)` : ""}`,
 				)
 				.join("\n");
 			const input = [
 				parts.length > 1
-					? `This pull request is large, so it is reviewed in ${parts.length} areas by separate reviewers. Yours is area ${i + 1}: **${area.name}**. Review these files in depth. Other reviewers cover the other areas, so don't review their files, but DO check how your area's changes interact with them (callers, contracts, shared state): grep and read their files whenever a contract crosses the boundary.\n\nOther areas in this PR:\n${others}`
+					? `This pull request is large, so it is reviewed in ${parts.length} areas by separate reviewers. Yours is area ${i + 1} (named in the block below). Review these files in depth. Other reviewers cover the other areas, so don't review their files, but DO check how your area's changes interact with them (callers, contracts, shared state): grep and read their files whenever a contract crosses the boundary.\n\n${untrusted("area", area.name)}\n\nOther areas in this PR:\n${untrusted("other-areas", others)}`
 					: "",
-				`Changed files in your area: ${paths.map((p) => `\`${p}\``).join(", ")}`,
+				`Changed files in your area (one per line):\n${untrusted("files", paths.join("\n"))}`,
 				untrusted("pr.title", a.title),
 				untrusted("pr.body", a.body.slice(0, 8000)),
 				untrusted("diff", fitted.text),
