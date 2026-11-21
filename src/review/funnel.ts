@@ -11,7 +11,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { applyConsolidation, type ConsolidateOutcome, consolidate } from "../agents/consolidate.ts";
 import { type HuntOutcome, hunt } from "../agents/hunt.ts";
 import { type VerifyOutcome, verifyClaims } from "../agents/verify.ts";
-import { prDiff } from "../git/workspace.ts";
+import { commitMessages, prDiff } from "../git/workspace.ts";
 import { AnchorMap } from "../github/diff.ts";
 import { RetryLater } from "../models/admission.ts";
 import { ROLES } from "../models/index.ts";
@@ -83,6 +83,7 @@ export function huntStage(runtime: RT, p: Prepared, pr: { title: string; body: s
 			// the area plan is filtered of excluded and generated files; honour it for one area too (no plan: all paths)
 			...(p.areas ? { areas: p.areas.areas.map((x) => ({ name: x.name, paths: x.paths })) } : {}),
 			diffFor: diffFor(p),
+			commits: () => commitMessages(p.mirror, p.deltaFrom, p.headSha),
 			title: pr.title,
 			body: pr.body,
 			worktree: p.worktree,

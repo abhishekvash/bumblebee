@@ -228,3 +228,31 @@ export async function isAncestor(mirror: string, ancestor: string, descendant: s
 		return false;
 	}
 }
+
+/**
+ * The author's commit messages in `from..to` (merge commits left out), newest first, for reviewer prompts. Bounded to
+ * `maxChars`, cut between messages; empty when git fails (the messages are context, not required).
+ */
+export async function commitMessages(mirror: string, from: string, to: string, maxChars = 4000): Promise<string> {
+	const out = await git(mirror, [
+		"log",
+		"--no-merges",
+		"--max-count=50",
+		"--format=%s%n%n%b%x1e",
+		`${from}..${to}`,
+	]).catch(() => "");
+	const msgs = out
+		.split("\x1e")
+		.map((m) => m.trim())
+		.filter(Boolean);
+	const kept: string[] = [];
+	let size = 0;
+	for (const m of msgs) {
+		const text = m.length > maxChars ? `${m.slice(0, maxChars - 1)}…` : m;
+		if (kept.length && size + text.length + 5 > maxChars) break;
+		kept.push(text);
+		size += text.length + 5;
+	}
+	const more = msgs.length - kept.length;
+	return kept.join("\n---\n") + (more > 0 ? `\n--- … (${more} more commit(s) not shown)` : "");
+}

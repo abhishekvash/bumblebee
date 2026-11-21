@@ -162,6 +162,8 @@ export async function hunt(
 		/** Unused: every area's prompt diff comes from `diffFor` (kept so older callers still type-check). */
 		diff?: string;
 		diffFor: (paths: readonly string[]) => Promise<string>;
+		/** The commit messages of the reviewed range (intent the hunter checks against the code). */
+		commits?: () => Promise<string>;
 		title: string;
 		body: string;
 		worktree: string;
@@ -191,6 +193,7 @@ export async function hunt(
 	out.omitted = [];
 	const instructions =
 		INSTRUCTIONS + (a.reviewMd ? `\n\n## Repository review notes (maintained by the team)\n${a.reviewMd.trim()}` : "");
+	const commits = a.commits ? await a.commits().catch(() => "") : "";
 	await pool(parts, HUNT_PARALLEL, runArea);
 	async function runArea(area: HuntArea, i: number): Promise<void> {
 		{
@@ -213,6 +216,7 @@ export async function hunt(
 				`Changed files in your area (one per line):\n${untrusted("files", paths.join("\n"))}`,
 				untrusted("pr.title", a.title),
 				untrusted("pr.body", a.body.slice(0, 8000)),
+				commits ? `Commit messages of the reviewed commits:\n${untrusted("commits", commits)}` : "",
 				untrusted("diff", fitted.text),
 			]
 				.filter(Boolean)
