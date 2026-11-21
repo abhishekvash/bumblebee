@@ -311,11 +311,12 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 	if (triage.tier === "skip")
 		return { status: "skipped", detail: `skipped by triage (structure ${triage.structure ?? "?"})`, findings: [] };
 	// 2. ensure the index is of the current default branch (built lazily; incremental thanks to the vector cache).
-	// For a non-stacked PR the base branch is the default branch and `baseSha` its tip; a stacked PR keeps whatever
-	// default-branch snapshot exists (Prepared does not carry the default branch's SHA).
+	// `defaultSha` is the default branch's tip for every PR. Never seed from a stacked PR's merge base: that commit is on
+	// the parent PR's branch, and the forward-only rule would then refuse every later refresh. A checkpoint from an
+	// older version (no defaultSha) of a stacked PR keeps whatever snapshot exists.
 	let degraded: string | null = null;
 	const current = (await fs.readFile(join(snapshotDir, "current"), "utf8").catch(() => "")).trim();
-	const want = p.stackedOn ? (current ? undefined : p.mergeBase) : p.baseSha;
+	const want = p.defaultSha ?? (p.stackedOn ? undefined : p.baseSha);
 	// only move forward: a review of a PR on an older base must not roll the shared index back
 	const target =
 		want && want !== current && (!current || (await isAncestor(p.mirror, current, want).catch(() => false)))

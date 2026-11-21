@@ -61,6 +61,8 @@ export type Prepared = {
 	areas?: import("./areas.ts").AreaPlan;
 	/** Set when the PR targets a non-default branch (config was read from the default branch). */
 	stackedOn?: string;
+	/** Tip of the default branch, freshly fetched (the trusted config commit). Absent in checkpoints from older versions. */
+	defaultSha?: string;
 };
 
 export type PrepareInput = {
@@ -103,7 +105,14 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 	let revertedPaths: string[] = [];
 	if (!i.full && i.lastReviewedSha && i.lastReviewedSha !== i.headSha) {
 		const { isAncestor } = await import("../git/workspace.ts");
-		if (await isAncestor(co.mirror, i.lastReviewedSha, i.headSha)) {
+		// a merge in the range (the author merged the base branch in, "Update branch") brings upstream commits into
+		// lastReviewed..head: an incremental review would review code the author didn't write. Review in full instead.
+		const ancestor = await isAncestor(co.mirror, i.lastReviewedSha, i.headSha);
+		const merged =
+			ancestor &&
+			(await git(co.mirror, ["rev-list", "--merges", "--max-count=1", `${i.lastReviewedSha}..${i.headSha}`])).trim() !==
+				"";
+		if (ancestor && !merged) {
 			const delta = await changedPathsOf(co.mirror, i.lastReviewedSha, i.headSha);
 			// fall back to full when the delta is most of the PR
 			if (delta.length > 0 && delta.length <= Math.max(1, changedPaths.length * 0.5)) {
@@ -166,6 +175,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		base,
 		areas,
 		...(stacked ? { stackedOn: i.baseRef } : {}),
+		defaultSha: configSha,
 	};
 }
 
