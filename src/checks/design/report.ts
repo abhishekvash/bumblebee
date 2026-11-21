@@ -58,18 +58,35 @@ const fallbackSection = (f: DesignFinding) =>
 
 /** Pair each structured finding with its report section: by position when the counts match, else by its heading. */
 function pairSections(findings: readonly DesignFinding[], sections: readonly string[]): (string | undefined)[] {
-	if (findings.length === sections.length) return [...sections];
+	const heads = sections.map((s) => s.split("\n", 1)[0]!);
+	const lineOf = (h: string) => Number(/:L(\d+)/.exec(h)?.[1] ?? Number.NaN);
 	const used = new Set<number>();
-	const heading = (s: string) => s.split("\n", 1)[0]!;
-	const take = (pred: (h: string) => boolean) => {
-		const j = sections.findIndex((s, k) => !used.has(k) && pred(heading(s)));
-		if (j < 0) return undefined;
+	const out: (string | undefined)[] = findings.map(() => undefined);
+	const pair = (fi: number, j: number) => {
+		out[fi] = sections[j];
 		used.add(j);
-		return sections[j];
 	};
-	return findings.map(
-		(f) => take((h) => h.includes(f.path) && new RegExp(`L${f.line}\\b`).test(h)) ?? take((h) => h.includes(f.path)),
-	);
+	// 1. by position, when the counts match and the heading names the finding's file
+	if (findings.length === sections.length)
+		for (const [fi, f] of findings.entries()) if (heads[fi]!.includes(f.path)) pair(fi, fi);
+	// 2. the heading names the finding's file and line
+	for (const [fi, f] of findings.entries()) {
+		if (out[fi] !== undefined) continue;
+		const j = heads.findIndex((h, k) => !used.has(k) && h.includes(f.path) && lineOf(h) === f.line);
+		if (j >= 0) pair(fi, j);
+	}
+	// 3. the heading names the finding's file: the unused one whose line is closest
+	for (const [fi, f] of findings.entries()) {
+		if (out[fi] !== undefined) continue;
+		let best = -1;
+		for (const [k, h] of heads.entries()) {
+			if (used.has(k) || !h.includes(f.path)) continue;
+			const d = Math.abs((lineOf(h) || 0) - f.line);
+			if (best < 0 || d < Math.abs((lineOf(heads[best]!) || 0) - f.line)) best = k;
+		}
+		if (best >= 0) pair(fi, best);
+	}
+	return out;
 }
 
 export function composeDesign(
