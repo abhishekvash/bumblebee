@@ -93,6 +93,33 @@ function nameFor(paths: readonly string[]): string {
 	return tops.length <= 3 ? tops.join(" + ") : `${tops.slice(0, 3).join(" + ")} + ${tops.length - 3} more`;
 }
 
+/**
+ * Areas split from one big directory share its name ("src" four times). Give each a readable, unique name: the shared
+ * name plus the subdirectories (or files) it holds most lines of, e.g. "src (review, agents)"; a numeric suffix only
+ * when that still collides.
+ */
+function nameUniquely(areas: Area[]): void {
+	const count = new Map<string, number>();
+	for (const a of areas) count.set(a.name, (count.get(a.name) ?? 0) + 1);
+	for (const a of areas) {
+		if ((count.get(a.name) ?? 0) < 2) continue;
+		const prefix = a.paths.every((p) => p.startsWith(`${a.name}/`)) ? `${a.name}/` : "";
+		const segs = new Map<string, number>();
+		for (const p of a.paths) {
+			const seg = p.slice(prefix.length).split("/")[0]!;
+			segs.set(seg, (segs.get(seg) ?? 0) + 1);
+		}
+		const top = [...segs.entries()].sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0])).map(([k]) => k);
+		a.name = `${a.name} (${top.slice(0, 2).join(", ")}${top.length > 2 ? `, +${top.length - 2}` : ""})`;
+	}
+	const seen = new Map<string, number>();
+	for (const a of areas) {
+		const n = (seen.get(a.name) ?? 0) + 1;
+		seen.set(a.name, n);
+		if (n > 1) a.name = `${a.name} #${n}`;
+	}
+}
+
 export function planAreas(
 	weights: readonly FileWeight[],
 	edges: ReadonlyMap<string, readonly string[]>,
@@ -182,6 +209,8 @@ export function planAreas(
 			fit.name = nameFor(fit.paths);
 		} else areas.push({ name: p.name, paths: [...p.paths], lines: p.lines });
 	}
+
+	nameUniquely(areas);
 
 	// several substantial, independent concerns → suggest stacking (advisory only)
 	const big = concerns.filter((c) => c.lines >= 300);
