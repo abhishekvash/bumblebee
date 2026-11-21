@@ -97,6 +97,11 @@ ranked product recommendations, a validated fix list of 17 items).
   `review/suggestion.ts` says it fits the lines; otherwise it shows as a plain "Possible fix" block.
 - Verifier/hunter: vendored, unused, legacy, off-by-default and dev-only code is `unusual` reach; a gate bypass is
   `security`; `degraded × specific` is low. Hunter evidence reaches the consolidator like verified OCR.
+- Input coverage: no reviewer's diff is cut any more. `splitDiff` (review/diff-budget.ts) splits a diff that doesn't
+  fit a prompt at files, hunks, then lines, and the hunter, design, LLM focused checks (also every ast-grep match, in
+  batches of 200) and legacy aiReview run one conversation per part. Anything still not read (a failed stage, part
+  or chunk, unanswered claims) is named in the summary's "Not fully reviewed" warning. At this repo's size (~17k
+  lines, 8 areas) the hunter and design need no extra conversations; a focused check covering every file needs 7.
 - `exclude` (docs/setup.md) is the way to mark vendored or reference code; betterleaks still scans it. This repo has
   no `.bumblebee/config.yml`; listing `src/checks/design/jev.py` there would remove the vendored-jev noise.
 
