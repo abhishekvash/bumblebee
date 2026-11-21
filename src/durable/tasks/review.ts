@@ -37,6 +37,7 @@ import {
 import { redactSecrets } from "../../review/redact.ts";
 import { renderCheck, renderComment, renderSummary } from "../../review/render.ts";
 import { ROOT, services } from "../../runtime.ts";
+import { reviewedFindings } from "../../scanners/policy.ts";
 import type { ScanResult } from "../../scanners/types.ts";
 import {
 	LeadDoc,
@@ -455,10 +456,10 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				const fw: FunnelWork = { verify: verified, hunt: hunted };
 				// stage 3: the zoom-out pass over everything that survived, from every source
 				if (aiOn) {
-					const nonSecurity = ((w.scans ?? []) as ScanResult[])
-						.filter((s) => !s.security)
-						.flatMap((s) => s.findings)
-						.filter((f) => f.meta?.preexisting !== true);
+					// list-only scanners (fallow metrics) stay out of the review: counted and listed in the Check Run only
+					const nonSecurity = reviewedFindings(((w.scans ?? []) as ScanResult[]).filter((s) => !s.security)).filter(
+						(f) => f.meta?.preexisting !== true,
+					);
 					const pool = finalizeFunnel(
 						[...(ocr?.findings ?? []), ...(checks?.findings ?? []), ...(design?.findings ?? []), ...nonSecurity],
 						fw,
@@ -520,7 +521,8 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			const anchors = AnchorMap.fromDiff(p.diff);
 			const allFindings = finalizeFunnel(
 				[
-					...scans.flatMap((x) => x.findings),
+					// list-only scanners (fallow) never reach the ledger, comments or summary lists; the gate above saw them
+					...reviewedFindings(scans),
 					...(w.ai?.findings ?? []),
 					...(w.checks?.findings ?? []),
 					...(w.design?.findings ?? []),
