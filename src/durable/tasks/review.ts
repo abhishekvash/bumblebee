@@ -305,7 +305,12 @@ function guarded<P extends Phase>(
 						const ext = checkExternalId(runKeyFor(runtime, task.input), runIdFor(runtime, task.input));
 						if (!(await gh.findCheckRun(owner, repo, task.input.headSha, ext, "Bumblebee").catch(() => undefined)))
 							await gh
-								.createCheckRun(owner, repo, { headSha: task.input.headSha, externalId: ext, name: "Bumblebee", ...failed })
+								.createCheckRun(owner, repo, {
+									headSha: task.input.headSha,
+									externalId: ext,
+									name: "Bumblebee",
+									...failed,
+								})
 								.catch(() => undefined);
 					}
 					// the worktree path is deterministic: remove it even when `prepared` was never saved
