@@ -46,6 +46,11 @@ export type AggregateInput = {
 	checkCoverage?: ReadonlyMap<string, ReadonlySet<string>>;
 	/** Paths changed in the whole PR (merge base → head); a scanner finding on a path no longer in it is gone. */
 	prPaths?: ReadonlySet<string>;
+	/**
+	 * The review plan's coverage: per AI or LLM-check origin, the paths it actually re-read this run. When given, an
+	 * open AI/LLM finding turns "possibly fixed" only on a path its origin re-read (a path in no unit never does).
+	 */
+	reread?: Readonly<Record<string, readonly string[]>>;
 };
 
 /**
@@ -166,6 +171,9 @@ export function aggregate(input: AggregateInput): Aggregated {
 	}
 
 	const currentFps = new Set(all.map((p) => p.fp));
+	const rereadBy = input.reread
+		? new Map(Object.entries(input.reread).map(([o, ps]) => [o, new Set(ps)] as const))
+		: undefined;
 	const fixed: string[] = [];
 	const possiblyFixed: string[] = [];
 	for (const e of Object.values(input.ledger)) {
@@ -185,9 +193,10 @@ export function aggregate(input: AggregateInput): Aggregated {
 			fixed.push(e.fp);
 		} else if (
 			!e.deterministic &&
-			input.deltaPaths.has(e.path) &&
-			input.reranOrigins.has(e.origin) &&
-			!TOLD_NOT_TO_REPEAT.has(e.origin)
+			!TOLD_NOT_TO_REPEAT.has(e.origin) &&
+			(rereadBy
+				? (rereadBy.get(e.origin)?.has(e.path) ?? false)
+				: input.deltaPaths.has(e.path) && input.reranOrigins.has(e.origin))
 		)
 			possiblyFixed.push(e.fp);
 	}

@@ -5,23 +5,26 @@
  *   stage 2: the Opus verifier checks OCR, check and linter claims against the code (facts, quotes, reach × impact).
  * Placement: confirmed at or above minSeverity → inline; confirmed below it or unverified → the summary's review list;
  * refuted with checked quotes → filtered, listed with the quote. Security and blocking findings bypass stage 2.
- * `pipeline: legacy` keeps the older Opus main + Sol batches review.
+ * (`pipeline: legacy` was retired in round 4; the funnel is the only pipeline.)
  */
 import type { Context } from "@earendil-works/chord/context";
 import { applyConsolidation, type ConsolidateOutcome, consolidate } from "../agents/consolidate.ts";
-import { type HuntOutcome, hunt } from "../agents/hunt.ts";
+import { type HuntOutcome, type HuntUnit, hunt } from "../agents/hunt.ts";
 import { type VerifyOutcome, verifyClaims } from "../agents/verify.ts";
 import { matchesAny } from "../config/repo-config.ts";
 import { commitMessages, prDiff } from "../git/workspace.ts";
 import { AnchorMap } from "../github/diff.ts";
 import { RetryLater } from "../models/admission.ts";
 import { ROLES } from "../models/index.ts";
+import { services } from "../runtime.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import type { ChecksOutcome } from "./checks.ts";
 import { type Finding, fingerprint, SEVERITY_RANK, type Severity } from "./finding.ts";
-import { type OcrReviewOutcome, ocrReview } from "./ocr-review.ts";
+import { interfaceSlices } from "./interfaces.ts";
+import { type OcrPreview, type OcrReviewOutcome, ocrPreview, ocrReview } from "./ocr-review.ts";
 import type { AiOutcome, Prepared } from "./pipeline.ts";
 import { scratchFor } from "./pipeline.ts";
+import { unitDiff } from "./plan.ts";
 import { type FunnelRow, type FunnelSummary, sourceLabel } from "./render.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: runtime generics
@@ -35,6 +38,16 @@ export type FunnelWork = {
 
 const diffFor = (p: Prepared) => (paths: readonly string[]) => prDiff(p.mirror, p.deltaFrom, p.headSha, paths);
 
+/**
+ * OCR's task budget: 30 min plus 3 per unit, at most 180 (plan §3.6; big4's measured OCR stage took 26 min).
+ * BB_OCR_TIMEOUT_MIN overrides it; 0 means unlimited.
+ */
+export function ocrTimeoutMin(units: number): number {
+	const env = process.env.BB_OCR_TIMEOUT_MIN;
+	if (env !== undefined && env.trim() !== "" && Number.isInteger(Number(env)) && Number(env) >= 0) return Number(env);
+	return Math.min(180, Math.max(30, 30 + 3 * units));
+}
+
 const OCR_QUOTA_RETRIES = 6;
 const OCR_QUOTA_WAIT_MS = 30 * 60_000;
 
@@ -45,8 +58,34 @@ export async function ocrStage(runtime: RT, p: Prepared, context: Context): Prom
 	const exclude = p.base.config.exclude;
 	const kept = (r: OcrReviewOutcome): OcrReviewOutcome =>
 		exclude.length ? { ...r, findings: r.findings.filter((f) => !matchesAny(f.path, exclude)) } : r;
+	// the preview (no LLM) says which files OCR will review and why it excludes the rest: the expected set for coverage
+	const previewKey = `ocr-preview:${p.deltaFrom.slice(0, 12)}..${p.headSha.slice(0, 12)}`;
+	let preview = ((await runtime.memo(previewKey, context)) as { files: OcrPreview } | undefined)?.files;
+	let previewError: string | undefined;
+	if (!preview)
+		try {
+			preview = await ocrPreview({
+				bin: "ocr",
+				worktree: p.worktree,
+				from: p.deltaFrom,
+				to: p.headSha,
+				...(p.base.ocrRuleJson !== undefined ? { baseRuleJson: p.base.ocrRuleJson } : {}),
+				exclude: p.base.config.exclude,
+				scratch: scratchFor(p.worktree, "ocr"),
+				signal: runtime.signal,
+			});
+			await runtime.memo(previewKey, { files: preview }, context);
+		} catch (e) {
+			if (runtime.signal?.aborted) throw e;
+			previewError = (e as Error).message.slice(0, 200);
+		}
+	const withPreview = (r: OcrReviewOutcome): OcrReviewOutcome => ({
+		...r,
+		...(preview ? { preview } : {}),
+		...(previewError ? { previewError } : {}),
+	});
 	const memo = (await runtime.memo(key, context)) as OcrReviewOutcome | undefined;
-	if (memo) return kept(memo);
+	if (memo) return kept(withPreview(memo));
 	const r = await ocrReview({
 		bin: "ocr",
 		worktree: p.worktree,
@@ -56,8 +95,8 @@ export async function ocrStage(runtime: RT, p: Prepared, context: Context): Prom
 		effort: ROLES.ocr.thinking,
 		// the API route (an API key for OCR) shares a per-minute token limit: fewer groups at a time
 		concurrency: Number(process.env.BB_OCR_CONCURRENCY ?? (process.env.OPENAI_RESPONSES_API_KEY ? 2 : 4)),
-		/** OCR's task budget in minutes; 0 = unlimited (very large changes). */
-		timeoutMin: Number(process.env.BB_OCR_TIMEOUT_MIN ?? 25),
+		/** OCR's task budget in minutes (scaled with the plan; BB_OCR_TIMEOUT_MIN overrides, 0 = unlimited). */
+		timeoutMin: ocrTimeoutMin(p.plan.units.filter((u) => !u.aux).length),
 		...(p.base.ocrRuleJson !== undefined ? { baseRuleJson: p.base.ocrRuleJson } : {}),
 		exclude: p.base.config.exclude,
 		scratch: scratchFor(p.worktree, "ocr"),
@@ -74,25 +113,88 @@ export async function ocrStage(runtime: RT, p: Prepared, context: Context): Prom
 			throw new RetryLater(Date.now() + OCR_QUOTA_WAIT_MS, r.detail ?? "OCR usage limit reached");
 		}
 	}
+	// pilot logging: the envelope's keys and coverage counts confirm OCR's output shape (no comment text)
+	services().log.info(
+		{
+			repo: p.repo,
+			ocr: {
+				keys: r.envelopeKeys,
+				terminal: r.manifest?.terminal,
+				counts: r.manifest
+					? {
+							selected: r.manifest.selected.length,
+							completed: r.manifest.completed.length,
+							reused: r.manifest.reused.length,
+							failed: r.manifest.failed.length,
+							waived: r.manifest.waived.length,
+							excluded: r.manifest.excluded?.length ?? null,
+						}
+					: null,
+				preview: preview ? Object.keys(preview).length : previewError,
+			},
+		},
+		"ocr envelope",
+	);
 	if (r.status !== "failed" && !r.quota) await runtime.memo(key, r, context);
-	return kept(r);
+	return kept(withPreview(r));
 }
 
-export function huntStage(runtime: RT, p: Prepared, pr: { title: string; body: string }, context: Context) {
+/** The hunter over the plan's code units: one conversation per unit, each with its interface slice. */
+export async function huntStage(runtime: RT, p: Prepared, pr: { title: string; body: string }, context: Context) {
+	const plan = p.plan;
+	const codeAreas = plan.areas.map((x, k) => ({ x, k })).filter(({ x }) => !x.aux);
+	const areaIndex = new Map(codeAreas.map(({ k }, i) => [k, i]));
+	// interface slices need the import graph (built in prepare for a PR bigger than one unit; cached on disk)
+	let slices = new Map<number, string>();
+	let slicesCut = 0;
+	if (plan.graph === "built") {
+		const graph = await (await import("../atlas/context.ts"))
+			.graphFor(p.mirror, p.headSha, p.repo)
+			.catch(() => undefined);
+		if (graph) {
+			const r = await interfaceSlices({
+				plan,
+				mirror: p.mirror,
+				head: p.headSha,
+				prPaths: p.changedPaths,
+				deltaDiff: await prDiff(p.mirror, p.deltaFrom, p.headSha, [], p.plan.bigNonCode),
+				graph,
+			}).catch(() => undefined);
+			if (r) {
+				slices = r.slices;
+				slicesCut = r.cut;
+			}
+		}
+	}
+	const units: HuntUnit[] = plan.units.flatMap((u, index) => {
+		const area = areaIndex.get(u.area);
+		if (u.aux || area === undefined) return [];
+		const slice = slices.get(index);
+		return [
+			{
+				index,
+				area,
+				areaName: plan.areas[u.area]!.name,
+				part: u.part,
+				of: u.of,
+				paths: u.paths,
+				diff: async () => (await unitDiff(p, u)).text,
+				...(slice ? { slice } : {}),
+			},
+		];
+	});
 	return hunt(
 		runtime,
 		{
-			key: `hunt-${p.deltaFrom.slice(0, 8)}-${p.headSha.slice(0, 8)}`,
-			changedPaths: p.deltaPaths,
-			// the area plan is filtered of excluded and generated files; honour it for one area too (no plan: all paths)
-			...(p.areas ? { areas: p.areas.areas.map((x) => ({ name: x.name, paths: x.paths })) } : {}),
-			diffFor: diffFor(p),
+			units,
+			areas: codeAreas.map(({ x }) => ({ name: x.name, paths: x.paths })),
 			commits: () => commitMessages(p.mirror, p.deltaFrom, p.headSha),
 			title: pr.title,
 			body: pr.body,
 			worktree: p.worktree,
 			...(p.base.reviewMd ? { reviewMd: p.base.reviewMd } : {}),
 			exclude: p.base.config.exclude,
+			...(slicesCut ? { slicesCut } : {}),
 		},
 		context,
 	);
@@ -171,7 +273,7 @@ const HUNT_CAP_PER_AREA = { confirmed: 16, unverified: 8 };
  * Apply verifier checks to stage-1 findings (rewrites keep the original fingerprint via meta.fpTitle) and add the
  * hunter's findings that OCR didn't already report (an overlap marks the OCR finding as found by both).
  */
-export function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null | undefined): Finding[] {
+function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null | undefined): Finding[] {
 	if (!fw) return [...findings];
 	const out = findings.map((f): Finding => {
 		const c = fw.verify?.checks[fingerprint(f)];
@@ -270,6 +372,7 @@ export function consolidateStage(
 			title: pr.title,
 			minSeverity: p.base.config.minSeverity,
 			...(p.base.config.maxInline !== undefined ? { maxInline: p.base.config.maxInline } : {}),
+			areaOf: areaOfPath(p.plan),
 			anchorable: (() => {
 				const anchors = AnchorMap.fromDiff(p.diff);
 				return (f: Finding) => anchors.anchor(f.path, f.startLine, f.endLine, f.side ?? "RIGHT") !== undefined;
@@ -277,6 +380,22 @@ export function consolidateStage(
 		},
 		context,
 	);
+}
+
+/**
+ * The plan area a finding's path belongs to (consolidator grouping above its budget): its own area, else the area
+ * holding its directory, else "other".
+ */
+function areaOfPath(plan: Prepared["plan"]): (path: string) => string {
+	const byPath = new Map<string, string>();
+	const byDir = new Map<string, string>();
+	for (const a of plan.areas)
+		for (const f of a.paths) {
+			byPath.set(f, a.name);
+			const d = f.split("/").slice(0, -1).join("/");
+			if (!byDir.has(d)) byDir.set(d, a.name);
+		}
+	return (path) => byPath.get(path) ?? byDir.get(path.split("/").slice(0, -1).join("/")) ?? "other";
 }
 
 /** Verifier + hunter + consolidator applied to the raw findings, in that order. */
@@ -396,7 +515,8 @@ export function funnelSummary(
 		unanswered: checks.filter((c) => c.unanswered).length,
 		hunted: fw.hunt?.findings.length ?? 0,
 		...(fw.hunt?.areas && fw.hunt.areas > 1 ? { huntAreas: fw.hunt.areas } : {}),
-		...(fw.hunt?.omitted?.length ? { notInPrompt: fw.hunt.omitted.length } : {}),
+		...(fw.hunt?.units && fw.hunt.areas && fw.hunt.units > fw.hunt.areas ? { huntUnits: fw.hunt.units } : {}),
+		...(fw.hunt?.slicesCut ? { slicesCut: fw.hunt.slicesCut } : {}),
 		huntOverlap: findings.filter((f) => f.meta?.alsoFoundBy === "opus").length,
 		merged: findings.filter((f) => f.meta?.placement === "merged").length,
 		...(fw.consolidate && fw.consolidate.status === "failed"

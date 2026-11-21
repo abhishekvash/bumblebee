@@ -20,8 +20,11 @@ export type PrSnapshot = {
 	readonly body: string;
 };
 
+/** A writer adds this label to force a full AI review of a PR above the size ceiling; it lasts while the label stays. */
+export const FORCE_LABEL = "bumblebee:force-review";
+
 export type Command =
-	| { readonly kind: "review"; readonly full: boolean }
+	| { readonly kind: "review"; readonly full: boolean; readonly force?: boolean }
 	| { readonly kind: "waive"; readonly fp: string; readonly reason: string }
 	| { readonly kind: "atlas"; readonly feature: string }
 	| { readonly kind: "forget"; readonly id: string }
@@ -56,6 +59,14 @@ export type BbEvent =
 			readonly body: string;
 	  }
 	| { readonly type: "rerequested"; readonly installationId: number; readonly pr: PrKey; readonly headSha: string }
+	| {
+			/** The force-review label was added (`on`) or removed; `by` is the sender (permission checked in the webhook). */
+			readonly type: "force_label";
+			readonly installationId: number;
+			readonly pr: PrKey;
+			readonly on: boolean;
+			readonly by: string;
+	  }
 	| { readonly type: "push_default"; readonly installationId: number; readonly repo: string; readonly sha: string }
 	| { readonly type: "ignore"; readonly reason: string };
 
@@ -121,7 +132,10 @@ export function parseCommand(body: string, mention: string): Command | undefined
 	const [verb = "", ...args] = rest.split(/\s+/);
 	switch (verb.toLowerCase()) {
 		case "review":
-			return { kind: "review", full: true }; // explicit command = full review (plan §7)
+			// explicit command = full review (plan §7); `--force` also lifts the size ceiling, for this head only
+			return args.some((a) => a.toLowerCase() === "--force")
+				? { kind: "review", full: true, force: true }
+				: { kind: "review", full: true };
 		case "waive": {
 			const [fp, ...reason] = args;
 			return fp ? { kind: "waive", fp, reason: reason.join(" ") } : { kind: "ask", text: rest };
@@ -160,6 +174,16 @@ export function normalize(
 					return payload.changes?.base
 						? { type: "pr", action: "base_changed", snap }
 						: { type: "pr", action: "edited_meta", snap };
+				case "labeled":
+				case "unlabeled":
+					if (payload.label?.name !== FORCE_LABEL) return { type: "ignore", reason: `pull_request.${payload.action}` };
+					return {
+						type: "force_label",
+						installationId,
+						pr: snap.pr,
+						on: payload.action === "labeled",
+						by: payload.sender?.login ?? "",
+					};
 				case "closed":
 					return {
 						type: "closed",

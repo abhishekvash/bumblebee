@@ -12,6 +12,7 @@ import { type ConversationId, configure, type TaskRuntime, UsageDoc } from "@ear
 import { commitValue } from "../durable/util.ts";
 import { ProviderCooling, RetryLater } from "../models/admission.ts";
 import type { ModelRef, Role } from "../models/index.ts";
+import { withTaskLimit } from "../models/task-limit.ts";
 import { services } from "../runtime.ts";
 import { CODEMODE_HINT, CODEMODE_MODEL_TOOLS, codemodeEnabled, REVIEWER_CODEMODE } from "./codemode.ts";
 import {
@@ -158,32 +159,38 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 		// a rerun that reuses a finished request doesn't run the tools again: restore what they recorded
 		const requestId = `${spec.key}:${tag}:${route}`;
 		await restoreBinding(runtime, conversationId, binding, requestId, context);
-		// --show-prompt: every subagent's prompt, in both pipelines
+		// --show-prompt: every subagent's prompt
 		if (dryRun?.showPrompt)
 			dryRun.sink("prompts", [{ key: spec.key, instructions: spec.instructions, input: spec.input }]);
 		try {
 			// the outcome is reported while the slot is still held, so a queued call sees a circuit this one opened
-			const { result, tokens, usd, kind, reason, detail } = await admission.with(
-				model.provider,
-				async () => {
-					const conv = await runtime.conversation(conversationId as ConversationId, context);
-					if (!conv) throw new Error(`subagent conversation ${conversationId} missing`);
-					const sub = await conv.submit({ type: "input", content: spec.input, requestId }, context);
-					const result = await sub.wait(context);
-					const usage = await runtime.snapshot(UsageDoc, conversationId as ConversationId, context);
-					const models = Object.values(usage?.models ?? {});
-					const tokens = models.reduce((s, u) => s + u.totalTokens, 0);
-					const usd = models.reduce((s, u) => s + u.cost.total, 0);
-					if (result.status === "done") {
-						admission.report(model.provider, { ok: true, usd });
-						return { result, tokens, usd, kind: undefined, reason: "", detail: "" };
-					}
-					const reason = (result as { reason?: string; detail?: unknown }).reason ?? "unanswered";
-					const detail = JSON.stringify((result as { detail?: unknown }).detail ?? "").slice(0, 400);
-					const kind = admission.report(model.provider, { ok: false, message: `${reason} ${detail}`, usd });
-					return { result, tokens, usd, kind, reason, detail };
-				},
-				runtime.signal,
+			// a forced review's task limit is taken first (one Opus conversation at a time), then the provider slot
+			const { result, tokens, usd, kind, reason, detail } = await withTaskLimit(
+				runtime.taskId as number,
+				spec.tier,
+				() =>
+					admission.with(
+						model.provider,
+						async () => {
+							const conv = await runtime.conversation(conversationId as ConversationId, context);
+							if (!conv) throw new Error(`subagent conversation ${conversationId} missing`);
+							const sub = await conv.submit({ type: "input", content: spec.input, requestId }, context);
+							const result = await sub.wait(context);
+							const usage = await runtime.snapshot(UsageDoc, conversationId as ConversationId, context);
+							const models = Object.values(usage?.models ?? {});
+							const tokens = models.reduce((s, u) => s + u.totalTokens, 0);
+							const usd = models.reduce((s, u) => s + u.cost.total, 0);
+							if (result.status === "done") {
+								admission.report(model.provider, { ok: true, usd });
+								return { result, tokens, usd, kind: undefined, reason: "", detail: "" };
+							}
+							const reason = (result as { reason?: string; detail?: unknown }).reason ?? "unanswered";
+							const detail = JSON.stringify((result as { detail?: unknown }).detail ?? "").slice(0, 400);
+							const kind = admission.report(model.provider, { ok: false, message: `${reason} ${detail}`, usd });
+							return { result, tokens, usd, kind, reason, detail };
+						},
+						runtime.signal,
+					),
 			);
 			// a clean exit without the structured report is not a review: it counts as a failed attempt
 			if (result.status === "done" && binding.reported) {

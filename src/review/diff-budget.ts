@@ -6,7 +6,7 @@
 export type FittedDiff = { text: string; omitted: string[] };
 
 /** Unquote a Git C-quoted path ("a/x\tb" with octal escapes), else return it as is. */
-function unquote(p: string): string {
+export function unquote(p: string): string {
 	if (!p.startsWith('"') || !p.endsWith('"')) return p;
 	const bytes: number[] = [];
 	const body = p.slice(1, -1);
@@ -41,7 +41,7 @@ function pathOf(part: string): string {
 }
 
 /** Per-file sections; a header counts only at the start of the diff or right after a LF (Git's record separator). */
-function sections(diff: string): { path: string; text: string }[] {
+export function sections(diff: string): { path: string; text: string }[] {
 	const out: { path: string; text: string }[] = [];
 	const starts: number[] = [];
 	if (diff.startsWith("diff --git ")) starts.push(0);
@@ -100,7 +100,7 @@ export type DiffPart = { text: string; paths: string[]; ranges: Record<string, [
 const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
 
 /** New-file line ranges of the hunks in `text`. */
-function newRanges(text: string): [number, number][] {
+export function newRanges(text: string): [number, number][] {
 	const out: [number, number][] = [];
 	for (const line of text.split("\n")) {
 		const m = HUNK.exec(line);

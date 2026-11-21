@@ -22,9 +22,9 @@ const RepoConfigSchema = z
 			.default({}),
 		background: z.string().optional(),
 		ai: z.boolean().default(true),
-		/** Lead conversation (cross-file pass). Off by default: eval/RESULTS.md, +1/20 recall for +70% cost. */
+		/** Retired in round 4 (the lead pass); parsed only to warn. */
 		lead: z.boolean().default(false),
-		/** funnel: OCR + scanners + checks + design, then one Opus pass (default). legacy: Opus main + Sol batches. */
+		/** Retired in round 4: the funnel is the only pipeline. `legacy` still parses, only to warn. */
 		pipeline: z.enum(["funnel", "legacy"]).default("funnel"),
 	})
 	.passthrough();
@@ -141,6 +141,10 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 		if (yaml && typeof yaml === "object" && !Array.isArray(yaml)) {
 			const y = yaml as Record<string, unknown>;
 			if ("models" in y) errors.push(".bumblebee/config.yml: models is not supported (it had no effect); remove it");
+			if (y.pipeline === "legacy")
+				errors.push(".bumblebee/config.yml: pipeline: legacy was retired; the funnel ran instead. Remove it");
+			if (y.lead === true)
+				errors.push(".bumblebee/config.yml: lead was retired (the lead pass no longer exists); remove it");
 			const sc = y.scanners;
 			if (sc && typeof sc === "object" && !Array.isArray(sc))
 				for (const name of REMOVED_SCANNERS)

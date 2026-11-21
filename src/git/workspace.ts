@@ -185,6 +185,8 @@ export function prDiff(
 	mergeBase: string,
 	head: string,
 	paths: readonly string[] = [],
+	/** Paths to leave out (e.g. huge generated or lock files no reviewer reads). */
+	exclude: readonly string[] = [],
 ): Promise<string> {
 	return git(mirror, [
 		"diff",
@@ -196,7 +198,9 @@ export function prDiff(
 		"--src-prefix=a/",
 		"--dst-prefix=b/",
 		`${mergeBase}..${head}`,
-		...(paths.length ? ["--", ...paths.map(literal)] : []),
+		...(paths.length || exclude.length
+			? ["--", ...paths.map(literal), ...exclude.map((p) => `:(exclude,literal)${p}`)]
+			: []),
 	]);
 }
 

@@ -5,11 +5,13 @@
  * cheap answer. Findings carry evidence quotes (checked against what it read) and reach/impact facts; the harness
  * computes severity. Findings without a checked quote are shown only as unverified.
  */
+
+import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
-import { splitDiff } from "../review/diff-budget.ts";
 import type { Finding } from "../review/finding.ts";
+import { envInt } from "../review/plan.ts";
 import {
 	checkQuotes,
 	type Evidence,
@@ -135,36 +137,49 @@ export type HuntOutcome = {
 	usd: number;
 	model?: string;
 	conversations: number[];
-	/** Number of review areas (hunter conversations). */
+	/** Review areas the units belong to. */
 	areas?: number;
-	/** Changed files whose diff didn't fit a hunter's prompt (it was told to read them). */
-	omitted?: string[];
+	/** Plan units read (one conversation each). */
+	units?: number;
+	/** Per plan unit index: read, or the failure (after one retry). */
+	unitReads?: Record<number, { done: true } | { failed: string }>;
+	/** Interface slices that hit their size cap (telemetry). */
+	slicesCut?: number;
 };
 
-/** One review area: a slice of the change the hunter reviews as a unit (see review/areas.ts). */
+/** One plan unit as the hunter reads it (see review/plan.ts). */
+export type HuntUnit = {
+	/** Index in the plan's units. */
+	index: number;
+	area: number;
+	areaName: string;
+	part: number;
+	of: number;
+	paths: string[];
+	diff: () => Promise<string>;
+	/** The unit's interface slice (review/interfaces.ts), if anything crosses its boundary. */
+	slice?: string;
+};
+/** A review area (other areas are listed so the hunter knows what is someone else's). */
 export type HuntArea = { name: string; paths: string[] };
 
 /** Hunter conversations at a time (BB_HUNT_PARALLEL); an invalid value falls back to the default instead of 0 workers. */
-const HUNT_PARALLEL = (() => {
-	const n = Number(process.env.BB_HUNT_PARALLEL ?? 4);
-	return Number.isInteger(n) && n >= 1 ? n : 4;
-})();
-const DIFF_BUDGET = 180_000;
+const HUNT_PARALLEL = envInt("BB_HUNT_PARALLEL", 4);
+
+const sha16 = (...xs: string[]) => {
+	const h = createHash("sha256");
+	for (const x of xs) h.update(x).update("\0");
+	return h.digest("hex").slice(0, 16);
+};
 
 export async function hunt(
 	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
 	runtime: any,
 	a: {
-		key: string;
-		changedPaths: readonly string[];
-		/**
-		 * Review areas (already filtered of excluded and generated files); one area means one conversation. Omitted: one
-		 * conversation over every changed path.
-		 */
-		areas?: readonly HuntArea[];
-		/** Unused: every area's prompt diff comes from `diffFor` (kept so older callers still type-check). */
-		diff?: string;
-		diffFor: (paths: readonly string[]) => Promise<string>;
+		/** The plan's code units (every changed line of the reviewed range, in prompt-sized slices). */
+		units: readonly HuntUnit[];
+		/** The plan's code areas, by index (`HuntUnit.area`). */
+		areas: readonly HuntArea[];
 		/** The commit messages of the reviewed range (intent the hunter checks against the code). */
 		commits?: () => Promise<string>;
 		title: string;
@@ -173,6 +188,7 @@ export async function hunt(
 		reviewMd?: string;
 		/** The repo's `exclude` globs (a reach hint). */
 		exclude?: readonly string[];
+		slicesCut?: number;
 	},
 	context: Context,
 ): Promise<HuntOutcome> {
@@ -187,133 +203,127 @@ export async function hunt(
 		tokens: 0,
 		usd: 0,
 		conversations: [],
+		unitReads: {},
+		...(a.slicesCut ? { slicesCut: a.slicesCut } : {}),
 	};
-	const areas: HuntArea[] = a.areas
-		? a.areas.filter((x) => x.paths.length > 0)
-		: [{ name: "the whole change", paths: [...a.changedPaths] }];
-	if (areas.length === 0) return { ...out, status: "skipped", detail: "no reviewable changed files" };
-	const changed = new Set(areas.flatMap((x) => x.paths));
-	// every changed line is read: an area whose diff doesn't fit one prompt is reviewed in several parts (split at
-	// files, then hunks), one conversation each, instead of leaving files to "read them with the tools"
-	type Part = HuntArea & { diff: string; areaId: number; areaName: string; of: number };
-	const parts: Part[] = [];
-	for (const [ai, area] of areas.entries()) {
-		const split = splitDiff(await a.diffFor(area.paths), DIFF_BUDGET);
-		for (const [k, d] of split.entries())
-			parts.push({
-				name: split.length > 1 ? `${area.name} (part ${k + 1} of ${split.length})` : area.name,
-				paths: d.paths.length ? d.paths : area.paths,
-				diff: d.text,
-				areaId: ai,
-				areaName: area.name,
-				of: split.length,
-			});
-	}
-	const failures: string[] = [];
-	out.areas = parts.length;
-	out.omitted = [];
+	const units = a.units.filter((u) => u.paths.length > 0);
+	if (units.length === 0) return { ...out, status: "skipped", detail: "no reviewable changed files" };
+	const changed = new Set(units.flatMap((u) => u.paths));
+	out.areas = new Set(units.map((u) => u.area)).size;
+	out.units = units.length;
 	const instructions =
 		INSTRUCTIONS + (a.reviewMd ? `\n\n## Repository review notes (maintained by the team)\n${a.reviewMd.trim()}` : "");
 	const commits = a.commits ? await a.commits().catch(() => "") : "";
-	await pool(parts, HUNT_PARALLEL, runArea);
-	async function runArea(area: Part, i: number): Promise<void> {
-		{
-			const paths = area.paths;
-			// area names are built from PR paths: both are data, so they go inside untrusted blocks
-			const list = (xs: readonly { name: string; paths: string[] }[]) =>
-				xs
-					.map(
-						(p) =>
-							`- ${p.name}: ${p.paths.slice(0, 12).join(", ")}${p.paths.length > 12 ? `, … (${p.paths.length - 12} more)` : ""}`,
-					)
-					.join("\n");
-			// other areas (other files) and the other parts of this area (the same files, other hunks) are different
-			// things: only the former's files are someone else's
-			const otherAreas = areas.filter((_, ai) => ai !== area.areaId);
-			const siblings = parts.filter((x, j) => j !== i && x.areaId === area.areaId);
-			const input = [
-				otherAreas.length > 0
-					? `This pull request is large, so it is reviewed in ${areas.length} areas by separate reviewers. Yours is area ${area.areaId + 1} (named in the block below). Review your area's files in depth. Other reviewers cover the other areas, so don't review their files, but DO check how your area's changes interact with them (callers, contracts, shared state): grep and read their files whenever a contract crosses the boundary.\n\n${untrusted("area", area.areaName)}\n\nOther areas in this PR:\n${untrusted("other-areas", list(otherAreas))}`
-					: "",
-				siblings.length > 0
-					? `Your area's diff is too large for one prompt, so it is split into ${area.of} parts reviewed separately; yours is the part below (${untrusted("part", area.name)}). Review every line of your part, including files that also appear in other parts: those parts hold other hunks of the same files. Read the other parts' code whenever your part depends on it.\n\nThe other parts of your area:\n${untrusted("other-parts", list(siblings))}`
-					: "",
-				`Changed files in your area (one per line):\n${untrusted("files", paths.join("\n"))}`,
-				untrusted("pr.title", a.title),
-				untrusted("pr.body", a.body.slice(0, 8000)),
-				commits ? `Commit messages of the reviewed commits:\n${untrusted("commits", commits)}` : "",
-				excludeHint(a.exclude),
-				untrusted("diff", area.diff),
-			]
-				.filter(Boolean)
-				.join("\n\n");
-			const r = await runSubagent(
-				runtime,
-				{
-					key: `${a.key}-a${i}`,
-					tier: "hunt",
-					instructions,
-					input,
-					worktree: a.worktree,
-					extension: HuntTools,
-					maxTurns: 30,
+	const failures = new Map<number, string>();
+	const list = (xs: readonly { name: string; paths: string[] }[]) =>
+		xs
+			.map(
+				(p) =>
+					`- ${p.name}: ${p.paths.slice(0, 12).join(", ")}${p.paths.length > 12 ? `, … (${p.paths.length - 12} more)` : ""}`,
+			)
+			.join("\n");
+	const areaCount = new Set(units.map((u) => u.area)).size;
+	async function runUnit(unit: HuntUnit): Promise<void> {
+		const diff = await unit.diff();
+		// other areas (other files) and the other parts of this area (the same files, other hunks) are different
+		// things: only the former's files are someone else's. Area names come from PR paths: data, untrusted blocks
+		const otherAreas = a.areas.filter((_, ai) => ai !== unit.area);
+		const siblings = units.filter((x) => x.area === unit.area && x.index !== unit.index);
+		const partName = (x: HuntUnit) => (x.of > 1 ? `${x.areaName} (part ${x.part + 1} of ${x.of})` : x.areaName);
+		const input = [
+			areaCount > 1 || otherAreas.length > 0
+				? `This pull request is large, so it is reviewed in ${a.areas.length} areas by separate reviewers. Yours is area ${unit.area + 1} (named in the block below). Review your area's files in depth. Other reviewers cover the other areas, so don't review their files, but DO check how your area's changes interact with them (callers, contracts, shared state): grep and read their files whenever a contract crosses the boundary.\n\n${untrusted("area", unit.areaName)}\n\nOther areas in this PR:\n${untrusted("other-areas", list(otherAreas))}`
+				: "",
+			siblings.length > 0
+				? `Your area's diff is too large for one prompt, so it is split into ${unit.of} parts reviewed separately; yours is the part below (${untrusted("part", partName(unit))}). Review every line of your part, including files that also appear in other parts: those parts hold other hunks of the same files. Read the other parts' code whenever your part depends on it.\n\nThe other parts of your area:\n${untrusted("other-parts", list(siblings.map((x) => ({ name: partName(x), paths: x.paths }))))}`
+				: "",
+			`Changed files in your area (one per line):\n${untrusted("files", unit.paths.join("\n"))}`,
+			untrusted("pr.title", a.title),
+			untrusted("pr.body", a.body.slice(0, 8000)),
+			commits ? `Commit messages of the reviewed commits:\n${untrusted("commits", commits)}` : "",
+			excludeHint(a.exclude),
+			unit.slice
+				? `Interfaces that cross your area's boundary (approximate: static imports only; read both sides before concluding):\n${untrusted("interfaces", unit.slice)}`
+				: "",
+			untrusted("diff", diff),
+		]
+			.filter(Boolean)
+			.join("\n\n");
+		const r = await runSubagent(
+			runtime,
+			{
+				// keyed by everything the conversation reads: a rerun that built a different prompt never gets this answer
+				key: `hunt-${sha16("hunt", instructions, input)}`,
+				tier: "hunt",
+				instructions,
+				input,
+				worktree: a.worktree,
+				extension: HuntTools,
+				maxTurns: 30,
+			},
+			context,
+		);
+		if (r.status !== "done") {
+			failures.set(unit.index, `${partName(unit)}: ${r.detail}`);
+			return;
+		}
+		const note = r.notes.at(-1) as { ledger: RawRow[]; findings: RawFinding[] } | undefined;
+		if (!note) {
+			failures.set(unit.index, `${partName(unit)}: ended without submit_hunt`);
+			return;
+		}
+		failures.delete(unit.index);
+		out.unitReads![unit.index] = { done: true };
+		out.tokens += r.usage.tokens;
+		out.usd += r.usage.usd;
+		out.reads += r.calls;
+		out.model = `${r.model.provider}/${r.model.modelId}`;
+		out.conversations.push(r.conversationId);
+		out.ledgerRows += note.ledger.length;
+		out.failingRows += note.ledger.filter((x) => x.holds !== "yes").length;
+		out.raw += note.findings.length;
+		for (const f of note.findings) {
+			const path = f.path.replace(/^\.?\/+/, "");
+			if (!changed.has(path)) continue;
+			const { valid } = await checkQuotes(a.worktree, r.reads, f.evidence ?? []);
+			// confirmed only with a checked quote from the finding's file or a file connected to it
+			let quoted: Evidence | undefined;
+			for (const ev of valid) if (!quoted && (await related(a.worktree, path, ev.path))) quoted = ev;
+			const verified = !!quoted;
+			if (!verified) out.unverified++;
+			out.findings.push({
+				origin: { kind: "ai", reviewer: "hunt" },
+				rule: f.category || "general",
+				path,
+				startLine: f.startLine,
+				endLine: Math.max(f.startLine, f.endLine),
+				severity: severityOf(f.reach, f.impact) ?? "medium",
+				category: f.category,
+				title: f.title,
+				body: f.body,
+				...(f.suggestion ? { suggestion: f.suggestion } : {}),
+				blocking: false,
+				meta: {
+					verify: verified ? "confirmed" : "unverified",
+					reach: f.reach,
+					impact: f.impact,
+					trigger: f.trigger,
+					// the checked quote, in the verifier's format: the consolidator weighs it like verified OCR evidence
+					...(quoted ? { quote: `${quoted.path}:${quoted.startLine} ${quoted.quote}` } : {}),
+					area: unit.areaName,
+					// the AREA index (not the part): the funnel's per-area cap must not multiply by parts
+					areaId: unit.area,
 				},
-				context,
-			);
-			if (r.status !== "done") {
-				failures.push(`${area.name}: ${r.detail}`);
-				return;
-			}
-			out.tokens += r.usage.tokens;
-			out.usd += r.usage.usd;
-			out.reads += r.calls;
-			out.model = `${r.model.provider}/${r.model.modelId}`;
-			out.conversations.push(r.conversationId);
-			const note = r.notes.at(-1) as { ledger: RawRow[]; findings: RawFinding[] } | undefined;
-			if (!note) {
-				failures.push(`${area.name}: ended without submit_hunt`);
-				return;
-			}
-			out.ledgerRows += note.ledger.length;
-			out.failingRows += note.ledger.filter((x) => x.holds !== "yes").length;
-			out.raw += note.findings.length;
-			for (const f of note.findings) {
-				const path = f.path.replace(/^\.?\/+/, "");
-				if (!changed.has(path)) continue;
-				const { valid } = await checkQuotes(a.worktree, r.reads, f.evidence ?? []);
-				// confirmed only with a checked quote from the finding's file or a file connected to it
-				let quoted: Evidence | undefined;
-				for (const ev of valid) if (!quoted && (await related(a.worktree, path, ev.path))) quoted = ev;
-				const verified = !!quoted;
-				if (!verified) out.unverified++;
-				out.findings.push({
-					origin: { kind: "ai", reviewer: "hunt" },
-					rule: f.category || "general",
-					path,
-					startLine: f.startLine,
-					endLine: Math.max(f.startLine, f.endLine),
-					severity: severityOf(f.reach, f.impact) ?? "medium",
-					category: f.category,
-					title: f.title,
-					body: f.body,
-					...(f.suggestion ? { suggestion: f.suggestion } : {}),
-					blocking: false,
-					meta: {
-						verify: verified ? "confirmed" : "unverified",
-						reach: f.reach,
-						impact: f.impact,
-						trigger: f.trigger,
-						// the checked quote, in the verifier's format: the consolidator weighs it like verified OCR evidence
-						...(quoted ? { quote: `${quoted.path}:${quoted.startLine} ${quoted.quote}` } : {}),
-						area: area.areaName,
-						// unique per area (names repeat when a big directory is split): the funnel's per-area cap uses it
-						areaId: area.areaId,
-					},
-				});
-			}
+			});
 		}
 	}
-	if (failures.length === parts.length) return { ...out, status: "failed", detail: failures.join("; ").slice(0, 400) };
-	if (failures.length) return { ...out, status: "partial", detail: failures.join("; ").slice(0, 400) };
+	await pool(units, HUNT_PARALLEL, runUnit);
+	// a failed unit gets one more try in this task (runSubagent starts a fresh round for a settled failure)
+	const retry = units.filter((u) => failures.has(u.index));
+	if (retry.length) await pool(retry, HUNT_PARALLEL, runUnit);
+	for (const [k, why] of failures) out.unitReads![k] = { failed: why };
+	const failed = [...failures.values()];
+	if (failed.length === units.length) return { ...out, status: "failed", detail: failed.join("; ").slice(0, 400) };
+	if (failed.length) return { ...out, status: "partial", detail: failed.join("; ").slice(0, 400) };
 	return out;
 }

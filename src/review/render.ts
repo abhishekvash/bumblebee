@@ -39,11 +39,8 @@ function aiLabel(f: Finding, reviewer: string): string {
 	const meta = f.meta;
 	if ((meta?.agreedBy as string[] | undefined)?.length === 2) return "AI review (Opus + Sol agree)";
 	switch (reviewer) {
-		case "main":
 		case "hunt":
 			return "AI review (Opus)";
-		case "lead":
-			return "AI review (cross-file)";
 		case "ocr":
 			if (meta?.alsoFoundBy === "opus") return "AI review (Sol + Opus agree)";
 			if (meta?.verify === "confirmed") return "AI review (Sol, verified by Opus)";
@@ -137,7 +134,10 @@ export type FunnelSummary = {
 	hunted: number;
 	huntOverlap: number;
 	huntAreas?: number;
-	notInPrompt?: number;
+	/** Hunter conversations (plan units), when more than the areas (a huge file is read in parts). */
+	huntUnits?: number;
+	/** Interface slices cut at their size cap. */
+	slicesCut?: number;
 	merged: number;
 	consolidateFailed?: string;
 	/** Claims no verifier chunk answered (a failed chunk, or ids left out). */
@@ -172,6 +172,12 @@ export type SummaryInput = {
 	funnel?: FunnelSummary;
 	/** Advisory: the PR looks like several independent changes. */
 	stackNudge?: string;
+	/** The size policy (review plan): a large PR's note, a refused PR's headline, a forced review's cost. */
+	size?: SizeNote;
+	/** Coverage gaps: units a stage should have read and didn't (review plan §3.3). */
+	gaps?: readonly { stage: string; units: number[]; paths: string[]; reason: string }[];
+	/** OCR exclusions the Opus hunter read instead (telemetry). */
+	ocrNotes?: readonly { path: string; reason: string }[];
 	areas?: readonly { name: string; files: number; lines: number }[];
 	/** Generated/lock/build files the AI reviewers skipped. */
 	skippedFiles?: readonly string[];
@@ -317,6 +323,81 @@ function fitRows<T>(
 	return { text: render(rows.slice(0, n), rows.length - n), shown: n };
 }
 
+export type SizeNote = {
+	kind: "large" | "refused" | "forced";
+	units: number;
+	lines: number;
+	estimate: { opus: number; minutes: number; usd: number };
+	top?: { dir: string; share: number; units: number }[];
+	deletedShare?: number;
+	forcedBy?: { by: string; via: "label" | "command" };
+	actual?: { minutes: number; usd: number };
+};
+
+/** "45 min" or "3.1 h". */
+const duration = (min: number) => (min < 90 ? `${Math.max(1, Math.round(min))} min` : `${(min / 60).toFixed(1)} h`);
+
+/** The size policy's line at the top of the summary (plan §3.8). */
+export function renderSize(n: SizeNote): string {
+	const lines = `~${n.lines.toLocaleString("en-US")} lines`;
+	if (n.kind === "large")
+		return `> 💡 This PR is large (${n.units} units, ${lines}, about ${duration(n.estimate.minutes)}). Consider stacking.`;
+	if (n.kind === "forced") {
+		const by = n.forcedBy ? ` (by @${clean(n.forcedBy.by)}, ${n.forcedBy.via})` : "";
+		const actual = n.actual ? `; actual ${duration(n.actual.minutes)} / ~$${Math.round(n.actual.usd)}` : "";
+		return `> ⚠️ **Forced full review**${by}: ${n.units} units, ${lines}. Estimated ${duration(n.estimate.minutes)} / ~$${n.estimate.usd}${actual}.`;
+	}
+	const top = (n.top ?? [])
+		.map((t) => `${code(t.dir)} ~${t.units} unit${t.units === 1 ? "" : "s"} (${Math.round(t.share * 100)}%)`)
+		.join(", ");
+	const del =
+		n.deletedShare !== undefined && n.deletedShare >= 0.2
+			? ` ${Math.round(n.deletedShare * 100)}% of the changed lines are deletions.`
+			: "";
+	return [
+		`> ⚠️ **Not AI-reviewed:** this PR is too large for an automatic review (${n.units} units, ${lines}; a full review would take about ${duration(n.estimate.minutes)} and ~$${n.estimate.usd}).`,
+		top ? ` Most of it is in: ${top}.` : "",
+		del,
+		" To fix: stack the PR into smaller ones, or add generated or vendored paths to `exclude` in `.bumblebee/config.yml` on the default branch (config is never read from the PR).",
+		" A maintainer can force a full review with `@bumblebee review --force` (this commit) or the `bumblebee:force-review` label (while it stays).",
+		" Scanners and the merge gate ran as usual.",
+	].join("");
+}
+
+/**
+ * Coverage gaps in words. `short`: at most 5 stage entries, each with at most 3 names and "+N more" (the summary);
+ * `full`: every gap with every path (the check run).
+ */
+export function gapSummary(gaps: readonly { stage: string; paths: string[]; units: number[]; reason: string }[]): {
+	short: string[];
+	full: string[];
+} {
+	const byStage = new Map<string, typeof gaps>();
+	for (const g of gaps) byStage.set(g.stage, [...(byStage.get(g.stage) ?? []), g]);
+	const stages = [...byStage.entries()];
+	const short = stages.slice(0, 5).map(([stage, gs]) => {
+		const paths = [...new Set(gs.flatMap((g) => g.paths))];
+		const reasons = [...new Set(gs.map((g) => g.reason))];
+		const names = paths.slice(0, 3).map(code).join(", ");
+		return `${stage} didn't read ${paths.length} file(s) (${names}${paths.length > 3 ? `, +${paths.length - 3} more` : ""}): ${clean(reasons.slice(0, 2).join("; ").slice(0, 200))}${reasons.length > 2 ? "; …" : ""}`;
+	});
+	if (stages.length > 5) short.push(`+${stages.length - 5} more stage(s) (listed in the check run)`);
+	// one row per 20 paths, each with its stage and reason: the check run cuts only between rows, so a big gap
+	// (OCR failing on a forced review) still names its files up to the size limit
+	const full = gaps.flatMap((g) => {
+		const rows: string[] = [];
+		for (let k = 0; k < Math.max(1, g.paths.length); k += 20)
+			rows.push(
+				`- ${g.stage}: ${clean(g.reason)}${g.paths.length > 20 ? ` (${k + 1}–${Math.min(k + 20, g.paths.length)} of ${g.paths.length})` : ""}: ${g.paths
+					.slice(k, k + 20)
+					.map(code)
+					.join(", ")}`,
+			);
+		return rows;
+	});
+	return { short, full };
+}
+
 export function renderSummary(s: SummaryInput): { summary: string; checkText: string } {
 	const prUrl = `https://github.com/${s.pr.owner}/${s.pr.repo}/pull/${s.pr.number}`;
 	const d = s.funnel;
@@ -347,16 +428,21 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	// limit) is named here, never silent. Excluded and generated files are skipped on purpose (listed in the telemetry).
 	const coverage: string[] = [];
 	if (s.ai.status === "failed") coverage.push(`the AI review failed${s.ai.detail ? ` (${clean(s.ai.detail)})` : ""}`);
-	else if (s.ai.status === "done" && s.ai.detail) coverage.push(`AI review incomplete: ${clean(s.ai.detail)}`);
-	if (d && (d.verifyStatus === "failed" || d.verifyStatus === "partial") && !s.ai.detail?.includes("verifier"))
+	// what a stage should have read and didn't, from the review plan: grouped by stage, names capped (the full list
+	// is in the check run)
+	const gapLines = gapSummary(s.gaps ?? []);
+	coverage.push(...gapLines.short);
+	if (d && (d.verifyStatus === "failed" || d.verifyStatus === "partial"))
 		coverage.push(`Opus verifier ${d.verifyStatus}: ${clean(d.verifyDetail ?? "")}`);
 	if (d?.unanswered)
 		coverage.push(`${d.unanswered} claim(s) the Opus verifier didn't answer (listed in the check run)`);
 	if (s.checks?.failed.length)
 		coverage.push(`focused check(s) that didn't complete: ${s.checks.failed.map(clean).join(", ")}`);
-	if (s.design && (s.design.status === "failed" || s.design.status === "degraded"))
-		coverage.push(`design review ${s.design.status}${s.design.detail ? `: ${clean(s.design.detail)}` : ""}`);
+	if (s.design?.status === "failed" && !s.gaps?.some((g) => g.stage === "design review"))
+		coverage.push(`design review failed${s.design.detail ? `: ${clean(s.design.detail)}` : ""}`);
 	const warnings: string[] = [];
+	const sizeLine = s.size ? renderSize(s.size) : undefined;
+	if (sizeLine) warnings.push(sizeLine);
 	if (coverage.length) warnings.push(`> ⚠️ **Not fully reviewed:** ${coverage.join("; ")}`);
 	if (d?.consolidateFailed)
 		warnings.push(`> ⚠️ Opus consolidation failed; findings placed by severity: ${clean(d.consolidateFailed)}`);
@@ -413,14 +499,19 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 		);
 	if (d && (d.hunted || d.huntOverlap))
 		ran.push(
-			`- Opus independent review${d.huntAreas ? ` (${d.huntAreas} areas)` : ""}: ${d.hunted} finding(s), ${d.huntOverlap} also reported by OCR.`,
-		);
-	if (d?.notInPrompt)
-		ran.push(
-			`- ${d.notInPrompt} changed file(s) were too large to include in a reviewer's prompt; the reviewer was told to read them directly.`,
+			`- Opus independent review${d.huntAreas ? ` (${d.huntAreas} areas${d.huntUnits && d.huntUnits > d.huntAreas ? `, ${d.huntUnits} units` : ""})` : ""}: ${d.hunted} finding(s), ${d.huntOverlap} also reported by OCR.${d.slicesCut ? ` ${d.slicesCut} interface list(s) were cut at their size limit; the rest were named for the reviewer to grep.` : ""}`,
 		);
 	if (d?.merged) ran.push(`- ${d.merged} duplicate finding(s) merged across reviewers.`);
 	if (s.checks?.ran.length) ran.push(`- Focused checks: ${s.checks.ran.map((c) => `✅ ${clean(c)}`).join(", ")}`);
+	if (s.design?.status === "degraded" && s.design.detail)
+		ran.push(`- Design review degraded: ${clean(s.design.detail)}`);
+	if (s.ocrNotes?.length)
+		ran.push(
+			`- OCR skipped ${s.ocrNotes.length} file(s) the Opus hunter read: ${s.ocrNotes
+				.slice(0, 5)
+				.map((n) => `${code(n.path)} (${clean(n.reason)})`)
+				.join(", ")}${s.ocrNotes.length > 5 ? `, +${s.ocrNotes.length - 5} more` : ""}.`,
+		);
 	ran.push(
 		coverage.length
 			? `- Coverage: not fully reviewed:\n${coverage.map((c) => `  - ${c}`).join("\n")}`
@@ -441,6 +532,8 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	const fixedLen = [...head, ...warnings, ...scanners, ...telemetry, ...footer].join("\n").length;
 	let budget = MAX_SUMMARY - fixedLen - 1000; // the count line and section headings
 	const check: CheckSection[] = [];
+	if (gapLines.full.length)
+		check.push({ title: "Not fully reviewed", count: gapLines.full.length, units: gapLines.full, weight: 4 });
 
 	// fix before merge: findings with a live inline comment, would-be-inline ones that couldn't be anchored, and
 	// blocking ones (the summary is rebuilt every run, so this comes from the ledger)

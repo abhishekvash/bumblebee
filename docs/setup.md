@@ -73,6 +73,44 @@ docker compose exec bumblebee node src/cli.ts status                # shows whic
 - Kill switch: `BB_PAUSED=1` in `.env`, then `docker compose up -d`. Webhooks are still accepted, but no reviews start.
 - Backups: `/data` holds SQLite, credentials, and the atlas/index. Back it up nightly using `sqlite3 .backup` (not a file copy of a WAL DB).
 
+### Review size and cost
+Every PR is split once into a **review plan**: units of at most `BB_PLAN_CHARS` (100,000) characters of diff, grouped
+by import links and directories. OCR, the Opus hunter (one conversation per unit), design review and LLM focused checks
+all read through it, and the summary's "Not fully reviewed" line names any unit a stage should have read and didn't.
+Files the Opus hunter and OCR both missed are read whole (from the merge base, by the hunter) on the next incremental
+review, also when that push touches them again; until then the summary names them.
+
+| Units | What happens | Full review (Opus: hunter + verifier + consolidator) |
+|---|---|---|
+| ≤ `BB_NUDGE_UNITS` (3, ~6k changed lines) | Normal review. | ≤ ~36 min, ~$10 list price |
+| ≤ `BB_MAX_UNITS` (8, ~16k lines) | Full review, with "This PR is large (N units, about X min). Consider stacking." at the top. | ≤ ~75 min, ~$27 |
+| more | **No AI review** unless forced. The summary says why, which directories make it big, and how to fix it. Scanners, deterministic checks and the merge gate run as usual; size never fails the check. | e.g. a forced 40-unit review: ~12 h, ~$135 |
+
+- **Forcing a review above the limit**: a writer comments `@bumblebee review --force` (that commit only: a later push
+  is gated again), or adds the label `bumblebee:force-review` (every push while the label stays). Only a label added by
+  someone with write access counts (triage users can label too); a label added while Bumblebee missed the webhook
+  counts only once it is re-added. Each review checks that the label is still on the PR (a removal Bumblebee missed
+  stops forcing at the next review). The forced review's summary shows its estimated and actual time and cost.
+- **Fairness**: a forced review runs at most one Opus and one Sol conversation at a time, so the other `claude-code`
+  slot stays free for other PRs and replies. It still holds one review slot (of `BB_MAX_REVIEWS`, default 4) for its
+  whole run, about 12 h at 40 units. Reviews within the limit use both Opus slots.
+- **OCR coverage** is OCR's own per-file account: `ocr review --preview` (no model) lists what it will review and why it
+  excludes the rest, and its run manifest says which files it completed. OCR's scope (docs, binaries, deleted files,
+  `exclude`) is not a gap; a file OCR skips as too large is read by the Opus hunter and noted in the telemetry.
+- The estimates come from one calibration run (8 units: 74 min, ~$27); the telemetry shows actual cost per review.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BB_PLAN_CHARS` | 100000 | Characters of diff per unit (min 20000). |
+| `BB_NUDGE_UNITS` | 3 | Above this, the "large PR" note (0: no note). |
+| `BB_MAX_UNITS` | 8 | Above this, no AI review unless forced (0: no limit). |
+| `BB_HUNT_PARALLEL` | 4 | Hunter conversations at a time (admission caps Opus at 2). |
+| `BB_DESIGN_PARALLEL` | 3 | Design conversations at a time. |
+| `BB_CHECK_PARALLEL` | 2 | LLM focused-check jobs at a time, across checks. |
+| `BB_OCR_TIMEOUT_MIN` | 30 + 3 per unit, ≤ 180 | OCR's task budget in minutes (0: unlimited). |
+
+Invalid values (not a whole number, or below the minimum) fall back to the default.
+
 ## Pinned components (bump deliberately)
 | Component | Version | Verified by |
 |---|---|---|
@@ -96,7 +134,6 @@ minSeverity: medium        # AI findings below this go to the summary, not inlin
 maxInline: 15              # optional cap on inline AI comments (off by default)
 exclude: ["vendor/**", "**/generated/**"]   # never reviewed or reported on (see below)
 ai: true
-pipeline: funnel           # funnel (default) | legacy
 checks: { design: true }
 scanners: { zizmor: true, actionlint: false }  # security scanners can't be disabled
 background: "Payments service; money is integer cents."
@@ -120,6 +157,8 @@ and zizmor for workflow security. actionlint (workflow lint) is off unless a rep
 
 ## Commands (PR comments)
 - `@bumblebee review`: full re-review (write access required).
+- `@bumblebee review --force`: full review even above the size limit, for the current commit (write access required).
+  The label `bumblebee:force-review` does the same for every push while it stays.
 - `@bumblebee waive <fp> <reason>`: waive a blocking finding (write access, not the PR author).
 - `@bumblebee atlas <feature>`: show an atlas page (once product pages exist).
 - Replies in Bumblebee threads are answered. "False positive" on an AI finding suppresses it for this PR.
@@ -128,6 +167,5 @@ and zizmor for workflow security. actionlint (workflow lint) is off unless a rep
 ```sh
 pnpm install && pnpm build:vendor
 BB_TOOLS_DIR=$PWD/.tools node src/cli.ts review owner/repo#123 --dry-run [--show-prompt] [--no-ai]
-node eval/run.ts eval/cases/subset20.json --out eval/results/x.json      # quality eval
 ```
 Dev tools use `~/.pi/agent/auth.json` (or `BB_CREDENTIALS`) **in place** and the `gh` token for reads.

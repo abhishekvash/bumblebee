@@ -27,6 +27,8 @@ export type PendingReview = {
 	priority: boolean;
 	full: boolean;
 	aiEnabled: boolean;
+	/** `@bumblebee review --force` by this writer: review in full even above the size ceiling (this head only). */
+	force?: string;
 };
 export type PendingAsk = {
 	id: string;
@@ -60,7 +62,10 @@ export type PrState = {
 	active: { taskId: number; generation: number } | null;
 	activeReplies: number[];
 	lastReviewedSha: string | null;
-	leadConversationId: number | null;
+	/** Code paths no reviewer read in the last published review: the next incremental review reads them whole. */
+	unreadPaths?: string[];
+	/** The force-review label, recorded only when a writer added it; cleared when it is removed. */
+	forceLabel?: { by: string; at: number } | null;
 	updatedAt: number;
 };
 
@@ -89,7 +94,7 @@ export const PrStateDoc = defineDocFamily<PrState, { installationId: number }>({
 		active: null,
 		activeReplies: [],
 		lastReviewedSha: null,
-		leadConversationId: null,
+		forceLabel: null,
 		updatedAt: 0,
 	}),
 	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 20,
@@ -200,15 +205,4 @@ export const CatalogDoc = defineDoc<Catalog>({
 	scope: "session",
 	initial: () => ({ prs: {}, repos: {} }),
 	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 50,
-});
-
-/** Lead conversation metadata per PR (a projection; safe to drop). */
-export type LeadState = { json: string };
-export const LeadDoc = defineDocFamily<LeadState, null>({
-	kind: "bb.lead",
-	version: 1,
-	scope: "session",
-	family: true,
-	initial: () => ({ json: "" }),
-	checkpointWhen: () => true,
 });
