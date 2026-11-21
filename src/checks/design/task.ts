@@ -361,10 +361,18 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 		const memoKey = areas.length > 1 ? `design:conv:${i}` : "design:conv";
 		const done = (await runtime.memo(`${memoKey}:result`, context)) as Binding["result"] | undefined;
 		if (done) return { name: area.name, result: done };
+		// a turn that settled without a result must not be replayed: its requestId is idempotent, so a rerun would get the
+		// old failure back forever. Each failed round gets a write-once marker and a fresh conversation and request id.
+		const failedKey = (n: number) => `${memoKey}:failed:${n}`;
+		let round = 0;
+		while (await runtime.memo(failedKey(round), context)) round++;
+		const settledFailure = () => runtime.memo(failedKey(round), true, context);
+		const convKey = round ? `${memoKey}:r${round}` : memoKey;
+		const requestId = `design:${p.headSha}:${i}${round ? `:r${round}` : ""}`;
 		const conversationId =
-			(await runtime.memo(memoKey, context)) ??
+			(await runtime.memo(convKey, context)) ??
 			(await runtime.memo(
-				memoKey,
+				convKey,
 				await commitValue(
 					runtime,
 					async (tx: Tx) => {
@@ -418,12 +426,12 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 			await s.admission.with(
 				model.provider,
 				() =>
-					reportedTurn(runtime, model.provider, conversationId as number, context, async () => {
+					reportedTurn(runtime, model.provider, conversationId as number, requestId, context, async () => {
 						const conv = await runtime.conversation(conversationId as ConversationId, context);
 						const sub = await conv.submit(
 							{
 								type: "input",
-								requestId: `design:${p.headSha}:${i}`,
+								requestId,
 								content: `${scope}Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files (one per line):\n${untrusted("files", area.paths.join("\n"))}\n\n${untrusted("diff", fitDiff(diff, 150_000).text)}`,
 							},
 							context,
@@ -437,11 +445,15 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 				.readFile(join(scratch, "result.json"), "utf8")
 				.then((t) => JSON.parse(t) as Binding["result"])
 				.catch(() => undefined);
-			if (!binding.result) return { name: area.name, error: "ended without submit_design" };
+			if (!binding.result) {
+				await settledFailure();
+				return { name: area.name, error: "ended without submit_design" };
+			}
 			await runtime.memo(`${memoKey}:result`, binding.result, context);
 			return { name: area.name, result: binding.result, degraded: binding.degraded };
 		} catch (e) {
 			if (runtime.signal.aborted || e instanceof RetryLater) throw e;
+			await settledFailure();
 			return { name: area.name, error: (e as Error).message.slice(0, 200) };
 		} finally {
 			designBindings.delete(conversationId as number);

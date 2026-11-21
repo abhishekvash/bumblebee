@@ -261,24 +261,35 @@ export async function conversationUsage(
  * Run one conversation turn and report its outcome to admission, as `runSubagent` does: spend counts toward the daily
  * API budget, and a rate-limit, billing or auth failure opens the provider's circuit. Errors are reported, then
  * rethrown. Call it inside `admission.with`, so a queued call sees a circuit this one opened.
+ *
+ * `requestId` is the turn's idempotent request id. A rerun that submits it again gets the old settled result back
+ * without calling the model; reporting that again would re-open a stale cooldown (measured from now) and count the
+ * conversation's spend twice. So each request is reported at most once (a durable marker; a crash between the report
+ * and the marker reports it twice, once).
  */
 export async function reportedTurn<T extends { status: string }>(
 	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
 	runtime: any,
 	provider: string,
 	conversationId: number,
+	requestId: string,
 	context: Context,
 	turn: () => Promise<T>,
 ): Promise<T> {
 	const { admission } = services();
+	const marker = `reported:${requestId}`;
+	const replayed = !!(await runtime.memo(marker, context));
 	let result: T;
 	try {
 		result = await turn();
 	} catch (e) {
-		if (!runtime.signal?.aborted)
+		if (!runtime.signal?.aborted && !replayed) {
 			admission.report(provider, { ok: false, message: e instanceof Error ? e.message : String(e) });
+			await runtime.memo(marker, true, context);
+		}
 		throw e;
 	}
+	if (replayed) return result;
 	const { usd } = await conversationUsage(runtime, conversationId, context);
 	if (result.status === "done") admission.report(provider, { ok: true, usd });
 	else {
@@ -289,6 +300,7 @@ export async function reportedTurn<T extends { status: string }>(
 			usd,
 		});
 	}
+	await runtime.memo(marker, true, context);
 	return result;
 }
 

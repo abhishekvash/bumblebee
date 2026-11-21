@@ -245,7 +245,7 @@ If their point reflects a general team convention that future reviews should res
 				await s.admission.with(
 					pick.model.provider,
 					() =>
-						reportedTurn(runtime, pick.model.provider, convId as number, context, async () => {
+						reportedTurn(runtime, pick.model.provider, convId as number, `reply:${ask.id}`, context, async () => {
 							const conv = await runtime.conversation(convId as ConversationId, context);
 							const sub = await conv!.submit(
 								{
