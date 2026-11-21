@@ -70,6 +70,18 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 		round++;
 		await runtime.memo(roundKey, round, context);
 	};
+	// a rerun (phase rerun after a sleep or crash) of a subagent that already finished gets its result back as is:
+	// no admission pick (it could be cooling down now), no slot, no second charge to the daily budget
+	const doneKey = `sub:${spec.key}:result`;
+	type Done = Extract<SubagentResult, { status: "done" }>;
+	// biome-ignore lint/suspicious/noExplicitAny: a plain JSON object (findings, notes and reads are JSON already)
+	const finished = (await runtime.memo<any>(doneKey, context)) as Done | undefined;
+	if (finished) return finished;
+	const done = async (r: Done) => {
+		// biome-ignore lint/suspicious/noExplicitAny: see above
+		await runtime.memo(doneKey, JSON.parse(JSON.stringify(r)) as any, context);
+		return r;
+	};
 	for (let attempt = 0; attempt < 4; attempt++) {
 		const pick = await admission.pick(spec.tier, tried);
 		if ("unavailable" in pick) {
@@ -153,7 +165,7 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 			);
 			// a clean exit without the structured report is not a review: it counts as a failed attempt
 			if (result.status === "done" && binding.reported) {
-				return {
+				return done({
 					status: "done",
 					findings: binding.findings,
 					model,
@@ -164,7 +176,7 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 					calls: binding.calls,
 					reads: binding.reads,
 					conversationId,
-				};
+				});
 			}
 			if (result.status === "done") {
 				await settledFailure();
@@ -172,7 +184,7 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 			}
 			log.warn({ key: spec.key, provider: model.provider, reason, kind }, "subagent unanswered");
 			if (binding.reported)
-				return {
+				return done({
 					status: "done",
 					findings: binding.findings,
 					model,
@@ -183,7 +195,7 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 					calls: binding.calls,
 					reads: binding.reads,
 					conversationId,
-				};
+				});
 			await settledFailure();
 			if (kind === "rate_limit" || kind === "billing" || kind === "auth" || reason === "model_error") continue;
 			return { status: "failed", detail: `${model.provider}/${model.modelId}: ${reason} ${detail}` };
