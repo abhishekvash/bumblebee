@@ -7,7 +7,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDocFamily, defineTask, type Tx } from "@earendil-works/pi-durable";
-import { RetryLater } from "../../agents/subagent.ts";
+import { RetryLater, settleAll } from "../../agents/subagent.ts";
 import { matchesAny } from "../../config/repo-config.ts";
 import { AnchorMap, toReviewComment } from "../../github/diff.ts";
 import { checkExternalId, outboxKey, Publisher } from "../../github/outbox.ts";
@@ -441,7 +441,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				// scanners already ran in `scan`
 				const aiOn = task.input.aiEnabled && p.base.config.ai;
 				const pr = { title: st?.title ?? "", body: st?.body ?? "" };
-				const [ocr, checks, design, hunted] = await Promise.all([
+				const [ocr, checks, design, hunted] = await settleAll([
 					aiOn ? ocrStage(runtime, p, context) : Promise.resolve(null),
 					stage(runtime, "checks", context, () => runChecks(runtime, checksInput, context)),
 					stage(runtime, "design", context, () => runDesign(runtime, p, task.input, context)),
@@ -475,7 +475,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				});
 				return;
 			}
-			const [ai, checks] = await Promise.all([
+			const [ai, checks] = await settleAll([
 				stage(runtime, "ai", context, () =>
 					aiReview(
 						runtime,

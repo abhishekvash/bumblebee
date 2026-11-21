@@ -5,7 +5,7 @@
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { reviewerInput, reviewerInstructions } from "../agents/prompts.ts";
-import { runSubagent } from "../agents/subagent.ts";
+import { runSubagent, settleAll } from "../agents/subagent.ts";
 import { type BaseConfig, loadBaseConfig, matchesAny } from "../config/repo-config.ts";
 import type { LedgerEntry } from "../durable/docs.ts";
 import { git, prDiff } from "../git/workspace.ts";
@@ -328,7 +328,7 @@ export async function aiReview(
 			),
 		});
 	})();
-	await Promise.all([...workers, main]);
+	await settleAll([...workers, main]);
 	const findings: Finding[] = [];
 	let tokens = 0;
 	let usd = 0;

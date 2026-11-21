@@ -216,6 +216,19 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 }
 
 /**
+ * Like `Promise.all`, but waits for every branch to settle before rethrowing the first error, so no sibling is still
+ * using the worktree (or a model slot) when the phase ends, fails or goes to a durable sleep.
+ */
+export async function settleAll<T extends readonly unknown[]>(
+	ps: readonly [...{ [K in keyof T]: Promise<T[K]> }],
+): Promise<T> {
+	const rs = await Promise.allSettled(ps);
+	const bad = rs.find((r): r is PromiseRejectedResult => r.status === "rejected");
+	if (bad) throw bad.reason;
+	return rs.map((r) => (r as PromiseFulfilledResult<unknown>).value) as unknown as T;
+}
+
+/**
  * Run `fn` over `items` with at most `n` in flight. After the first error no new item starts, and every running one
  * settles before the error is rethrown, so nothing keeps using the worktree once the phase ends or sleeps.
  */

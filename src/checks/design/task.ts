@@ -21,7 +21,7 @@ import { type ConversationId, configure, defineExtension, defineTool, type Tx } 
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
 import { codemodeEnabled, REVIEWER_CODEMODE } from "../../agents/codemode.ts";
 import { untrusted } from "../../agents/prompts.ts";
-import { RetryLater } from "../../agents/subagent.ts";
+import { RetryLater, settleAll } from "../../agents/subagent.ts";
 import { bindReviewer, grepTool, listFilesTool, readFileTool, unbindReviewer } from "../../agents/tools.ts";
 import { matchesAny } from "../../config/repo-config.ts";
 import { commitValue } from "../../durable/util.ts";
@@ -355,7 +355,7 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 		degraded?: string | null;
 	}[] = [];
 	const queue = areas.map((area, i) => ({ area, i }));
-	await Promise.all(
+	await settleAll(
 		Array.from({ length: Math.min(Number(process.env.BB_DESIGN_PARALLEL ?? 3), queue.length) }, async () => {
 			for (let job = queue.shift(); job; job = queue.shift()) results.push(await designArea(job.area, job.i));
 		}),
