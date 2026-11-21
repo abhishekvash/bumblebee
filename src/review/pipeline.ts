@@ -136,10 +136,9 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		})
 	).trim();
 	const base = await loadBaseConfig(co.mirror, configSha);
-	// paths no reviewer read last time are reviewed whole (from the merge base); a full review reads everything anyway
-	const carried = incremental
-		? [...new Set(i.unreadPaths ?? [])].filter((p) => changedPaths.includes(p) && !deltaPaths.includes(p))
-		: [];
+	// paths no reviewer read last time are reviewed whole (from the merge base), also when this push touches them again:
+	// their earlier changes were never read. A full review reads everything anyway
+	const carried = incremental ? [...new Set(i.unreadPaths ?? [])].filter((p) => changedPaths.includes(p)) : [];
 	const { buildPlan } = await import("./plan.ts");
 	const plan = await buildPlan({
 		mirror: co.mirror,
@@ -162,7 +161,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		headSha: i.headSha,
 		baseSha: i.baseSha,
 		changedPaths,
-		deltaPaths: [...deltaPaths, ...carried],
+		deltaPaths: [...new Set([...deltaPaths, ...carried])],
 		...(carried.length ? { carriedPaths: carried } : {}),
 		...(revertedPaths.length ? { revertedPaths } : {}),
 		deltaFrom,

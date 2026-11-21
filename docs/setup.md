@@ -77,7 +77,8 @@ docker compose exec bumblebee node src/cli.ts status                # shows whic
 Every PR is split once into a **review plan**: units of at most `BB_PLAN_CHARS` (100,000) characters of diff, grouped
 by import links and directories. OCR, the Opus hunter (one conversation per unit), design review and LLM focused checks
 all read through it, and the summary's "Not fully reviewed" line names any unit a stage should have read and didn't.
-Files no reviewer read are read whole on the next push.
+Files the Opus hunter and OCR both missed are read whole (from the merge base, by the hunter) on the next incremental
+review, also when that push touches them again; until then the summary names them.
 
 | Units | What happens | Full review (Opus: hunter + verifier + consolidator) |
 |---|---|---|

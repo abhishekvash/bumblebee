@@ -61,8 +61,9 @@ Plan and decisions: `plans/r4-review-plan.md` (reviewed by Fable and Muse; the u
   checks (both packing several units per conversation) read through it; verifier, consolidator, gate and render stay
   whole-PR.
 - Coverage is one check (`src/review/coverage.ts`): every unit read by every stage that should read it; OCR per file
-  from `ocr review --preview` and its run manifest. Files no reviewer read are carried into the next push
-  (`PrState.unreadPaths`), so `lastReviewedSha` always advances.
+  from `ocr review --preview` and its run manifest. Files no reviewer read are carried into the next incremental review
+  (`PrState.unreadPaths`) and read whole from the merge base by the hunter, even when that push touches them again
+  (OCR's delta-range read doesn't count for them), so `lastReviewedSha` always advances.
 - Size policy (user decision): note above 3 units, no AI review above 8 unless forced (`@bumblebee review --force` for
   that commit, or the `bumblebee:force-review` label while it stays; writers only). A forced review takes one Opus slot.
   Full cost: 3 units ~36 min / ~$10, 8 units ~75 min / ~$27, forced 40 units ~12 h / ~$135. This repo as one PR is

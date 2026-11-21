@@ -39,6 +39,8 @@ export function ocrCoverage(
 	o: OcrReviewOutcome | null | undefined,
 	codePaths: readonly string[],
 	hunterRead: (path: string) => boolean,
+	/** Carried paths: read whole from the merge base by the hunter; OCR (delta range only) is neither expected nor counted. */
+	carried: ReadonlySet<string> = new Set(),
 ): OcrCoverage {
 	const out: OcrCoverage = { read: new Set(), gaps: [], notes: [] };
 	if (!o) return out; // OCR didn't run (AI off, too large): nothing expected
@@ -66,6 +68,7 @@ export function ocrCoverage(
 		else out.gaps.push({ path, reason: `OCR ${o.status}${o.detail ? ` (${o.detail})` : ""}` });
 	};
 	for (const path of codePaths) {
+		if (carried.has(path)) continue;
 		const pv = o.preview?.[path];
 		if (o.preview) {
 			if (!pv) continue; // not in OCR's range (a carried path): not expected of OCR
@@ -186,7 +189,8 @@ export function planCoverage(i: CoverageInput): Coverage {
 		out.reread[`check:${c.name}`] = [...new Set([...read, ...scanned])];
 	}
 
-	const ocr = ocrCoverage(i.ocr, codePaths, (p) => hunterRead.has(p));
+	// OCR reviews only the delta's range: for a carried path (earlier changes never read) only the hunter counts
+	const ocr = ocrCoverage(i.ocr, codePaths, (p) => hunterRead.has(p), new Set(plan.carried));
 	out.ocrNotes = ocr.notes;
 	if (i.ocr) out.reread["ai:ocr"] = [...ocr.read];
 	const byReason = new Map<string, string[]>();

@@ -156,10 +156,12 @@ export type PlanInput = {
 export async function buildPlan(i: PlanInput): Promise<ReviewPlan> {
 	const settings = i.settings ?? planSettings();
 	const budget = settings.budget;
-	const delta = [...new Set(i.deltaPaths)];
-	const deltaSet = new Set(delta);
-	const carried = [...new Set(i.carried)].filter((p) => !deltaSet.has(p));
+	// a carried path wins over the delta: it is read whole from the merge base even when this push touched it again,
+	// or its earlier (never read) changes would be lost
+	const carried = [...new Set(i.carried)];
 	const carriedSet = new Set(carried);
+	const delta = [...new Set(i.deltaPaths)].filter((p) => !carriedSet.has(p));
+	const deltaSet = new Set(delta);
 	const universe = [...delta, ...carried];
 
 	// weights and sizes: a failure throws (prepare fails closed), never an empty plan
