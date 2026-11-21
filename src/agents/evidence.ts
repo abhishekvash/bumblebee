@@ -20,11 +20,14 @@ export const impactSchema = union([lit("security"), lit("data_loss"), lit("broke
 
 export const FACTS_GUIDE = `reach: normal = on a common user or caller path in the product's default configuration;
 specific = needs a particular but realistic sequence, timing or input (double click, slow network, reopening a dialog,
-an empty list); unusual = rare environment, misconfiguration or misuse, OR code the product doesn't run by default:
-vendored or third-party copies, code nothing calls, legacy or fallback paths kept for compatibility, features behind an
-off-by-default flag or config, and dev-only tooling (scripts, debug or dry-run commands only the repo's own developers
-run). Before choosing reach, grep for the callers of the code involved and check the flags or config that enable it;
-say what you found in the trigger.
+an empty list); unusual = rare environment, misconfiguration or misuse, OR existing code the product doesn't run by
+default that this PR isn't adding or changing as its purpose: vendored or third-party copies, existing code nothing
+calls, legacy paths kept for compatibility, and dev-only tooling (debug or dry-run commands only the repo's own
+developers run). The PR's own new or changed code is never unusual for that reason: exported or public API, entry
+points, CI, release and migration scripts, and code reached through framework dispatch (routes, handlers, decorators,
+registries, dependency injection) count as called even when grep finds no caller, and a feature this PR adds behind a
+flag is rated as if the flag were on. Before choosing reach, grep for the callers of the code involved and check the
+flags or config that enable it; say what you found in the trigger.
 impact: security = exposure or bypass, including anything that lets a merge gate, required check, permission or access
 control pass without actually running or checking; data_loss = data lost, corrupted or saved wrongly; broken = a feature
 doesn't work or gives wrong results; degraded = works, but wrongly timed, duplicated, confusing or slow; cosmetic =
