@@ -7,12 +7,13 @@
  * ~/.pi/agent/auth.json used IN PLACE (never copied; OAuth refreshes are written back with a file lock).
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { acquireInstanceLock } from "./admin/socket.ts";
 import { loadConfig } from "./config/env.ts";
 import { parsePrKey } from "./durable/docs.ts";
 import { route } from "./durable/router.ts";
@@ -80,6 +81,35 @@ export function devCredentials(): string {
 }
 
 export type DryRunCapture = { event: string; data: unknown }[];
+
+/**
+ * A `--state` file belongs to one review: the PR and the options that shape it (AI on/off, `--at`, local repo). Its
+ * unfinished task resumes with the options it was started with, so a rerun with different ones is refused instead of
+ * silently ignoring them (e.g. `--no-ai` on a resumed AI review would still send code to models). Also takes an
+ * exclusive lock on the state, so two runs never share it.
+ */
+function guardState(
+	state: string,
+	prArg: string,
+	opts: { noAi: boolean; at?: string; cloneUrl?: string; local?: { dir: string } },
+): void {
+	const meta = `${state}.run.json`;
+	const want = JSON.stringify({
+		pr: prArg,
+		noAi: opts.noAi,
+		at: opts.at ?? null,
+		cloneUrl: opts.cloneUrl ?? null,
+		local: opts.local ? resolve(opts.local.dir) : null,
+	});
+	if (existsSync(meta)) {
+		const have = readFileSync(meta, "utf8").trim();
+		if (have !== want)
+			throw new Error(
+				`${state} was started with different options (${have}); use a new --state file or the same options`,
+			);
+	} else writeFileSync(meta, `${want}\n`);
+	acquireInstanceLock(`${state}.lock`);
+}
 
 export async function dryRun(
 	prArg: string,
@@ -165,6 +195,7 @@ export async function dryRun(
 		settings,
 		dryRun: { showPrompt: opts.showPrompt, sink: (event, data) => capture.push({ event, data }) },
 	});
+	if (opts.state) guardState(opts.state, prArg, opts);
 	const storage = opts.state ? await openNodeSqliteStorage(opts.state) : new MemoryStorage();
 	const harness = await openHarness(storage, models);
 	try {

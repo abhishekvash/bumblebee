@@ -26,16 +26,25 @@ export function classifyFailure(message: string): FailureKind {
 
 /** A "retry after N seconds" hint in a provider error, as an absolute time (bounded to a day). */
 function retryAfterHint(message: string, now: number): number | undefined {
-	// "Retry-After: 30", or OpenAI's prose: "Please try again in 649ms" / "in 1.33s" / "in 2m10s"
-	const m =
-		/retry[-_ ]after["':\s]*(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds)?/i.exec(message) ??
-		/try again in\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds|m|min|minutes)?\b/i.exec(message);
-	if (!m) return undefined;
-	const n = Number(m[1]);
-	const unit = (m[2] ?? "s").toLowerCase();
-	const ms = unit === "ms" ? n : unit.startsWith("m") ? n * 60_000 : n * 1000;
+	// "Retry-After: 30", or OpenAI's prose: "Please try again in 649ms" / "in 1.33s" / "in 2m10s" / "in 3m"
+	const toMs = (n: number, unit = "s") => {
+		const u = unit.toLowerCase();
+		return u === "ms" ? n : u.startsWith("m") ? n * 60_000 : n * 1000;
+	};
+	let ms: number | undefined;
+	const header = /retry[-_ ]after["':\s]*(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds)?/i.exec(message);
+	if (header) ms = toMs(Number(header[1]), header[2]);
+	else {
+		const prose =
+			/try again in\s+(?:(\d+)\s*(?:m|min|minutes)\s*(?=\d))?(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds|m|min|minutes)?\b/i.exec(
+				message,
+			);
+		if (prose) ms = (prose[1] ? Number(prose[1]) * 60_000 : 0) + toMs(Number(prose[2]), prose[3]);
+	}
 	// a short pause (with a floor) beats the 5-minute default: per-minute token limits clear in seconds
-	return Number.isFinite(ms) && ms > 0 && ms <= 24 * 3600_000 ? now + Math.max(ms, 2_000) : undefined;
+	return ms !== undefined && Number.isFinite(ms) && ms > 0 && ms <= 24 * 3600_000
+		? now + Math.max(ms, 2_000)
+		: undefined;
 }
 
 /** Thrown when a role's model is cooling down for longer than an in-process wait; review phases turn it into a durable sleep. */
@@ -177,9 +186,13 @@ export class Admission {
 				signal?.addEventListener("abort", onAbort, { once: true });
 			});
 		}
-		signal?.throwIfAborted();
-		// the circuit may have opened while this call queued
-		if (s.coolUntil > Date.now()) throw new ProviderCooling(provider, s.coolUntil, s.reason ?? "cooling down");
+		// a woken waiter that won't take the slot passes its wakeup on, or the queue stalls with free slots
+		if (signal?.aborted || s.coolUntil > Date.now()) {
+			if (s.inFlight < cap) s.waiters.shift()?.();
+			signal?.throwIfAborted();
+			// the circuit may have opened while this call queued
+			throw new ProviderCooling(provider, s.coolUntil, s.reason ?? "cooling down");
+		}
 		s.inFlight++;
 		try {
 			return await fn();

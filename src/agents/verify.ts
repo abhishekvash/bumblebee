@@ -332,7 +332,13 @@ export async function verifyClaims(
 				...(raw.trigger ? { trigger: raw.trigger } : {}),
 				...(raw.title ? { title: raw.title } : {}),
 				...(raw.body ? { body: raw.body } : {}),
-				...(raw.suggestion !== undefined ? { suggestion: raw.suggestion } : {}),
+				// a confirmed claim keeps only the suggestion the verifier kept: leaving it out means "drop it", so the
+				// reporter's patch never comes back as an applyable suggestion
+				...(raw.suggestion !== undefined
+					? { suggestion: raw.suggestion }
+					: status === "confirmed"
+						? { suggestion: "" }
+						: {}),
 				...(raw.refutation ? { refutation: raw.refutation } : {}),
 				...(dup && dup !== item.fp ? { duplicateOf: dup } : {}),
 				// the quotes that justify the verdict come first (the summary shows the first one)

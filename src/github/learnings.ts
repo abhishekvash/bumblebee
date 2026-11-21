@@ -36,7 +36,29 @@ async function orNoDiff<T>(p: Promise<T>): Promise<T | undefined> {
 }
 const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
 
-export async function proposeLearning(
+/**
+ * Proposals for one repo run one at a time. The branch reset below can't be a compare-and-swap (GitHub's ref API
+ * has none), so two concurrent proposals could otherwise reset away each other's commit. One server per data dir
+ * (the instance lock) makes an in-process queue enough.
+ */
+const queues = new Map<string, Promise<unknown>>();
+export function proposeLearning(
+	gh: GitHubPort,
+	owner: string,
+	repo: string,
+	l: { lesson: string; author: string; source: string },
+): Promise<string> {
+	const key = `${owner}/${repo}`.toLowerCase();
+	const next = (queues.get(key) ?? Promise.resolve()).catch(() => undefined).then(() => propose(gh, owner, repo, l));
+	const tail = next.catch(() => undefined);
+	queues.set(key, tail);
+	void tail.then(() => {
+		if (queues.get(key) === tail) queues.delete(key);
+	});
+	return next;
+}
+
+async function propose(
 	gh: GitHubPort,
 	owner: string,
 	repo: string,
@@ -75,7 +97,9 @@ export async function proposeLearning(
 			})
 		).data as { state: string; head: { sha: string } }[];
 		const last = prs[0];
-		if (last && last.state === "closed" && last.head.sha === branch.data.object.sha)
+		// re-read right before resetting: only a branch still exactly at the closed PR's head is reset
+		const now = (await ref(BRANCH))?.data.object.sha as string | undefined;
+		if (last && last.state === "closed" && last.head.sha === branch.data.object.sha && now === last.head.sha)
 			await octo.request("PATCH /repos/{owner}/{repo}/git/refs/{ref}", {
 				owner,
 				repo,

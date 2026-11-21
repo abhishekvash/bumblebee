@@ -60,6 +60,16 @@ type AnyRuntime = TaskRuntime<any, any, any, any>;
 export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, context: Context): Promise<SubagentResult> {
 	const { admission, log, dryRun } = services();
 	const tried = new Set<string>();
+	// A request that SETTLED as a failure must not be replayed: its requestId is idempotent, so a rerun (after a
+	// RetryLater sleep or a crash) would get the old failure back without calling the model, report it again and open
+	// a fresh cooldown, forever. Each settled failure bumps a durable round, which is part of every key below; only
+	// an interrupted or successful request is ever reused.
+	const roundKey = `sub:${spec.key}:round`;
+	let round = (await runtime.memo<number>(roundKey, context)) ?? 0;
+	const settledFailure = async () => {
+		round++;
+		await runtime.memo(roundKey, round, context);
+	};
 	for (let attempt = 0; attempt < 4; attempt++) {
 		const pick = await admission.pick(spec.tier, tried);
 		if ("unavailable" in pick) {
@@ -83,7 +93,8 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 		// durable conversation id per (key, attempt, route): a rerun after a crash reuses it only when admission picked
 		// the same provider and model again, so the conversation always runs on the route that was admitted
 		const route = `${model.provider}/${model.modelId}`;
-		const memoKey = `sub:${spec.key}:${attempt}:${route}`;
+		const tag = round ? `${round}.${attempt}` : `${attempt}`;
+		const memoKey = `sub:${spec.key}:${tag}:${route}`;
 		const conversationId =
 			(await runtime.memo<number>(memoKey, context)) ??
 			(await runtime.memo<number>(
@@ -111,7 +122,7 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 			));
 		const binding = bindReviewer(conversationId, spec.worktree, spec.allowedPaths);
 		// a rerun that reuses a finished request doesn't run the tools again: restore what they recorded
-		const requestId = `${spec.key}:${attempt}:${route}`;
+		const requestId = `${spec.key}:${tag}:${route}`;
 		await restoreBinding(runtime, conversationId, binding, requestId, context);
 		// --show-prompt: every subagent's prompt, in both pipelines
 		if (dryRun?.showPrompt)
@@ -155,8 +166,10 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 					conversationId,
 				};
 			}
-			if (result.status === "done")
+			if (result.status === "done") {
+				await settledFailure();
 				return { status: "failed", detail: `${route}: ended without submitting its report` };
+			}
 			log.warn({ key: spec.key, provider: model.provider, reason, kind }, "subagent unanswered");
 			if (binding.reported)
 				return {
@@ -171,6 +184,7 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 					reads: binding.reads,
 					conversationId,
 				};
+			await settledFailure();
 			if (kind === "rate_limit" || kind === "billing" || kind === "auth" || reason === "model_error") continue;
 			return { status: "failed", detail: `${model.provider}/${model.modelId}: ${reason} ${detail}` };
 		} catch (e) {
