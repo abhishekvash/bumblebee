@@ -8,6 +8,9 @@ function secret(env: NodeJS.ProcessEnv, name: string): string | undefined {
 	return env[name];
 }
 
+const PAUSE_ON = new Set(["1", "true", "yes", "on"]);
+const PAUSE_OFF = new Set(["0", "false", "no", "off"]);
+
 const Env = z.object({
 	BB_DATA_DIR: z.string().default("/data"),
 	BB_PORT: z.coerce.number().int().default(3000),
@@ -20,10 +23,17 @@ const Env = z.object({
 		.int()
 		.min(60_000)
 		.default(15 * 60_000),
+	// the kill switch: a typo must fail startup, not silently leave reviews running
 	BB_PAUSED: z
 		.string()
 		.optional()
-		.transform((v) => v === "1" || v === "true"),
+		.transform((v, ctx) => {
+			const s = v?.trim().toLowerCase();
+			if (!s || PAUSE_OFF.has(s)) return false;
+			if (PAUSE_ON.has(s)) return true;
+			ctx.addIssue({ code: "custom", message: "BB_PAUSED must be 1/true/yes/on or 0/false/no/off" });
+			return z.NEVER;
+		}),
 	// "*" (treat every author as the bot) is a dry-run convenience; the server refuses it (see server.ts)
 	BB_BOT_LOGIN: z.string().default("bumblebee[bot]"),
 	BB_COMMAND: z.string().default("@bumblebee"),

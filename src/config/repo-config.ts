@@ -20,10 +20,6 @@ const RepoConfigSchema = z
 			.object({ design: z.boolean().default(true) })
 			.partial()
 			.default({}),
-		models: z
-			.object({ review: z.enum(["deep", "fast"]).default("deep") })
-			.partial()
-			.default({}),
 		background: z.string().optional(),
 		ai: z.boolean().default(true),
 		/** Lead conversation (cross-file pass). Off by default: eval/RESULTS.md, +1/20 recall for +70% cost. */
@@ -139,6 +135,10 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 				config = salvage(yaml);
 			}
 		} else config = { ...config, ai: false };
+		// removed option: the schema passes unknown keys through, so say it has no effect instead of ignoring it
+		// silently (a schema error would go through salvage() and could turn AI off)
+		if (yaml && typeof yaml === "object" && !Array.isArray(yaml) && "models" in yaml)
+			errors.push(".bumblebee/config.yml: models is not supported (it had no effect); remove it");
 	}
 	const checks: CheckDef[] = [];
 	const checkFiles = dev ? await devList(".bumblebee/checks") : await listTree(mirror, baseSha, ".bumblebee/checks");
