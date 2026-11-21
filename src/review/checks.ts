@@ -10,15 +10,15 @@ import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { checkInstructions, reviewerInput, untrusted } from "../agents/prompts.ts";
-import { runSubagent } from "../agents/subagent.ts";
+import { pool, runSubagent } from "../agents/subagent.ts";
 import { type CheckDef, matchesAny } from "../config/repo-config.ts";
 import { prDiff } from "../git/workspace.ts";
 import { exportBase, regularFiles } from "../scanners/export.ts";
 import { POLICIES } from "../scanners/policy.ts";
 import { exec } from "../scanners/types.ts";
 import { removeTree, toolDir } from "../tooluser.ts";
-import { splitDiff } from "./diff-budget.ts";
 import type { Finding, Severity } from "./finding.ts";
+import { envInt, homeUnit, packUnits, type ReviewPlan } from "./plan.ts";
 
 export type ChecksOutcome = {
 	findings: Finding[];
@@ -31,9 +31,33 @@ export type ChecksOutcome = {
 	ranOrigins: string[];
 	/** Deterministic checks: the paths each one actually scanned this run (only those can have hits marked fixed). */
 	coverage?: Record<string, string[]>;
+	/** `partial` when an LLM check job failed (after one retry); its units are named in the coverage line. */
+	status?: "done" | "partial";
+	/** LLM checks that ran but didn't read every unit they should have (detail for the coverage line). */
+	incomplete?: string[];
+	/** Per LLM check origin (`check:<name>`): per plan unit index, read or the failure. */
+	reads?: Record<string, Record<number, { done: true } | { failed: string }>>;
+	/** Rule-backed LLM checks: the files ast-grep scanned this run (a hitless file counts as re-read). */
+	scanned?: Record<string, string[]>;
 };
 
-type SgMatch = {
+export type CheckJob = {
+	units: number[];
+	paths: string[];
+	diff: string;
+	hits: SgMatch[];
+	result?: { tokens: number; usd: number; findings: Finding[] } | { failed: string };
+};
+export type CheckState = {
+	check: CheckDef;
+	files: string[];
+	expected: number[];
+	jobs: CheckJob[];
+	skippedFiles: number;
+	unplacedHits: number;
+};
+
+export type SgMatch = {
 	file: string;
 	range: { start: { line: number; column?: number }; end: { line: number } };
 	/** The matched node's own text (ast-grep `text`): the baseline key, so an edit elsewhere on the line doesn't count. */
@@ -82,22 +106,10 @@ async function astGrep(
 	});
 }
 
-/** A short digest of a check job's input, for its durable key. */
-const jobKey = (job: { diff: string; hits: readonly SgMatch[] }) =>
-	createHash("sha256")
-		.update(job.diff)
-		.update("\0")
-		.update(
-			job.hits.map((h) => `${h.ruleId ?? ""}|${h.file}|${h.range.start.line}|${h.range.start.column ?? 0}`).join("\n"),
-		)
-		.digest("hex")
-		.slice(0, 12);
-
-/** Structural matches listed in one prompt; more are examined in further prompts. */
-const HITS_PER_PROMPT = 200;
-/** One check prompt's diff; the room a full match list takes is set aside when there are matches. */
-const CHECK_DIFF_BUDGET = 120_000;
-const HIT_LIST_BUDGET = 50_000;
+/** One match as listed in a prompt (a long excerpt is cut; the path is data). */
+const hitLine = (h: SgMatch) => `- ${h.file}:${h.range.start.line + 1}: ${h.lines.trim().slice(0, 200)}`.slice(0, 300);
+/** Rendered matches per prompt; more are examined in further prompts over the same diff. */
+const HIT_LIST_CHARS = 40_000;
 
 export async function runChecks(
 	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
@@ -124,6 +136,8 @@ export async function runChecks(
 		aiEnabled: boolean;
 		/** Why LLM checks don't run although AI is on (e.g. the PR is above the size ceiling). */
 		aiSkip?: string;
+		/** The review plan: LLM checks read its units (packed), never their own diff. */
+		plan: ReviewPlan;
 	},
 	context: Context,
 ): Promise<ChecksOutcome> {
@@ -136,8 +150,20 @@ export async function runChecks(
 		usd: 0,
 		ranOrigins: [],
 		coverage: {},
+		status: "done",
+		incomplete: [],
+		reads: {},
+		scanned: {},
 	};
 	toolDir(a.scratch);
+	const checkStates: CheckState[] = [];
+	const planCtx = { mirror: a.mirror, headSha: a.head, plan: a.plan };
+	// aux units (generated/lock files) are for a check whose matching files in this PR are all skipped-by-kind
+	const auxPaths = new Set(a.plan.units.filter((u) => u.aux).flatMap((u) => u.paths));
+	const auxFor = (c: CheckDef) => {
+		const m = a.deltaPaths.filter((f) => matchesAny(f, c.paths));
+		return m.length > 0 && m.every((f) => auxPaths.has(f));
+	};
 	for (const check of a.checks) {
 		const deterministic = (!!check.rule || !!check.invalid) && !check.llm;
 		const scope = deterministic && check.blocking ? (a.prPaths ?? a.deltaPaths) : a.deltaPaths;
@@ -229,110 +255,166 @@ export async function runChecks(
 			out.ran.push(`${check.name} (skipped: ${a.aiSkip ?? "AI disabled"})`);
 			continue;
 		}
-		// a finished check's result is durable: a phase rerun (durable sleep, crash) must not re-read an empty binding
-		const memoKey = `check-result:${check.name}`;
-		const memo = await runtime.memo(memoKey, context);
-		if (memo) {
-			const m = memo as { findings: Finding[]; tokens: number; usd: number; ran: string };
-			out.tokens += m.tokens;
-			out.usd += m.usd;
-			out.ran.push(m.ran);
-			out.ranOrigins.push(`check:${check.name}`);
-			out.findings.push(...m.findings);
-			continue;
-		}
-		// every changed line and every structural match is examined: the diff is split into prompt-sized parts and
-		// the matches into batches, one conversation per (part, batch), instead of cutting either
-		const diff = await prDiff(a.mirror, a.from, a.head, files);
-		const parts = splitDiff(diff, hits.length ? CHECK_DIFF_BUDGET - HIT_LIST_BUDGET : CHECK_DIFF_BUDGET);
-		const jobs: { diff: string; hits: SgMatch[] }[] = [];
-		// each match once, with the part whose hunks show its line (else the first part holding its file, else part 1)
-		const homeOf = (h: SgMatch) => {
-			const line = h.range.start.line + 1;
-			const shows = parts.findIndex((x) => x.ranges[h.file]?.some(([a, b]) => line >= a && line <= b));
-			return shows >= 0
-				? shows
-				: Math.max(
-						0,
-						parts.findIndex((x) => x.paths.includes(h.file)),
-					);
-		};
-		const homes = hits.map(homeOf);
-		for (const [k, part] of parts.entries()) {
-			const own = hits.filter((_, i) => homes[i] === k);
-			for (let i = 0; i < Math.max(1, own.length); i += HITS_PER_PROMPT)
-				jobs.push({ diff: part.text, hits: own.slice(i, i + HITS_PER_PROMPT) });
-		}
-		const found: Finding[] = [];
-		const partFailures: string[] = [];
-		let tokens = 0;
-		let usd = 0;
-		for (const [j, job] of jobs.entries()) {
-			// PR-controlled excerpts go inside an <untrusted> block; the instruction stays outside it
-			const hitList = job.hits
-				.map((h) => `- ${h.file}:${h.range.start.line + 1}: ${h.lines.trim().slice(0, 200)}`)
-				.join("\n");
-			const hitNote = job.hits.length
-				? `\n\nStructural matches to examine (confirm or reject each):\n${untrusted("ast-grep matches", hitList)}`
+		const st = await checkJobs(planCtx, check, files, hits, auxFor(check));
+		if (check.ruleYaml) out.scanned![`check:${check.name}`] = st.scanned;
+		checkStates.push(st);
+	}
+	// every LLM check job in one pool (admission slots still cap provider concurrency); a failed job gets one more
+	// try in this task before its units count as not read
+	const jobs = checkStates.flatMap((st) => st.jobs.map((job, j) => ({ st, job, j })));
+	const runJob = async ({ st, job, j }: (typeof jobs)[number]) => {
+		const check = st.check;
+		const hitList = job.hits.map(hitLine).join("\n");
+		// PR-controlled excerpts go inside an <untrusted> block; the instruction stays outside it
+		const hitNote = job.hits.length
+			? `\n\nStructural matches to examine (confirm or reject each):\n${untrusted("ast-grep matches", hitList)}`
+			: "";
+		const partNote =
+			st.jobs.length > 1
+				? `\n\nThis check's input is too large for one prompt, so it runs in ${st.jobs.length} parts; this is part ${j + 1}. Examine all of it.`
 				: "";
-			const partNote =
-				jobs.length > 1
-					? `\n\nThis check's input is too large for one prompt, so it runs in ${jobs.length} parts; this is part ${j + 1}. Examine all of it.`
-					: "";
-			const r = await runSubagent(
-				runtime,
-				{
-					// keyed by the job's content (its diff and matches), not its position: a rerun that built different
-					// jobs must not get another job's memoized answer
-					key: `check-${check.name}-${jobKey(job)}`,
-					tier: check.model === "deep" ? "main" : "check",
-					instructions: checkInstructions(check),
-					input: reviewerInput({ title: a.title, body: a.body, files, diff: job.diff }) + hitNote + partNote,
-					worktree: a.worktree,
-					allowedPaths: new Set(files),
-					maxTurns: 20,
-				},
-				context,
-			);
-			if (r.status !== "done") {
-				partFailures.push(jobs.length > 1 ? `part ${j + 1}/${jobs.length}: ${r.detail}` : r.detail);
+		const tier = check.model === "deep" ? ("main" as const) : ("check" as const);
+		const instructions = checkInstructions(check);
+		const input =
+			reviewerInput({ title: a.title, body: a.body, files: job.paths, diff: job.diff }) + hitNote + partNote;
+		const r = await runSubagent(
+			runtime,
+			{
+				// keyed by everything the conversation reads: a rerun that built different jobs never gets this answer
+				key: `check-${check.name}-${createHash("sha256").update(`${tier}\0${instructions}\0${input}`).digest("hex").slice(0, 16)}`,
+				tier,
+				instructions,
+				input,
+				worktree: a.worktree,
+				allowedPaths: new Set(st.files),
+				maxTurns: 20,
+			},
+			context,
+		);
+		job.result =
+			r.status === "done"
+				? {
+						tokens: r.usage.tokens,
+						usd: r.usage.usd,
+						findings: r.findings.map(
+							(f): Finding => ({
+								origin: { kind: "check", check: check.name, deterministic: false },
+								rule: check.name,
+								path: f.path,
+								startLine: f.startLine,
+								endLine: f.endLine,
+								severity: check.severity as Severity,
+								category: "check",
+								title: f.title,
+								body: f.body,
+								...(f.suggestion ? { suggestion: f.suggestion } : {}),
+								blocking: false,
+							}),
+						),
+					}
+				: { failed: st.jobs.length > 1 ? `part ${j + 1}/${st.jobs.length}: ${r.detail}` : r.detail };
+	};
+	await pool(jobs, envInt("BB_CHECK_PARALLEL", 2), runJob);
+	const retry = jobs.filter((x) => !x.job.result || "failed" in x.job.result);
+	if (retry.length) await pool(retry, envInt("BB_CHECK_PARALLEL", 2), runJob);
+	for (const st of checkStates) {
+		const check = st.check;
+		const reads: Record<number, { done: true } | { failed: string }> = {};
+		const failures: string[] = [];
+		let found = 0;
+		for (const job of st.jobs) {
+			const r = job.result;
+			if (!r || "failed" in r) {
+				const why = r?.failed ?? "did not run";
+				failures.push(why);
+				for (const k of job.units) reads[k] = { failed: why };
 				continue;
 			}
-			tokens += r.usage.tokens;
-			usd += r.usage.usd;
-			for (const f of r.findings) {
-				found.push({
-					origin: { kind: "check", check: check.name, deterministic: false },
-					rule: check.name,
-					path: f.path,
-					startLine: f.startLine,
-					endLine: f.endLine,
-					severity: check.severity as Severity,
-					category: "check",
-					title: f.title,
-					body: f.body,
-					...(f.suggestion ? { suggestion: f.suggestion } : {}),
-					blocking: false,
-				});
-			}
+			out.tokens += r.tokens;
+			out.usd += r.usd;
+			out.findings.push(...r.findings);
+			found += r.findings.length;
+			for (const k of job.units) if (!reads[k] || "done" in reads[k]!) reads[k] = { done: true };
 		}
-		out.tokens += tokens;
-		out.usd += usd;
-		if (partFailures.length) {
-			// what the finished parts found still counts; the check is reported failed (not memoized, so it reruns)
-			fail(partFailures.join("; ").slice(0, 400));
-			out.findings.push(...found);
+		out.reads![`check:${check.name}`] = reads;
+		const notes = [
+			st.jobs.length > 1 ? `${st.jobs.length} parts` : "",
+			st.skippedFiles ? `${st.skippedFiles} generated/lock file(s) skipped on purpose` : "",
+			st.unplacedHits ? `${st.unplacedHits} match(es) in generated/lock files not examined` : "",
+		].filter(Boolean);
+		if (failures.length) {
+			// what the finished jobs found still counts; the unread units are named in the coverage line
+			out.status = "partial";
+			out.incomplete!.push(`${check.name}: ${failures.join("; ").slice(0, 300)}`);
 			continue;
 		}
-		const ran = `${check.name} (${found.length} finding(s)${jobs.length > 1 ? `, ${jobs.length} parts` : ""})`;
-		await runtime.memo(memoKey, { findings: found, tokens, usd, ran }, context);
-		out.ran.push(ran);
+		out.ran.push(`${check.name} (${found} finding(s)${notes.length ? `, ${notes.join(", ")}` : ""})`);
 		out.ranOrigins.push(`check:${check.name}`);
-		out.findings.push(...found);
 	}
 	// exported base copies and rule files are not needed after the run
 	await removeTree(a.scratch).catch(() => undefined);
 	return out;
+}
+
+/**
+ * One LLM check's jobs over the plan: the units holding its matching files (aux units only for a check aimed at
+ * generated/lock files), packed up to the plan budget. A rule-backed check reads only the units holding its matches;
+ * the matches go with their unit, in batches of at most HIT_LIST_CHARS rendered characters over the same diff.
+ */
+export async function checkJobs(
+	planCtx: { mirror: string; headSha: string; plan: ReviewPlan },
+	check: CheckDef,
+	files: string[],
+	hits: readonly SgMatch[],
+	aux: boolean,
+): Promise<CheckState & { scanned: string[] }> {
+	const plan = planCtx.plan;
+	const keep = (f: string) => matchesAny(f, check.paths);
+	const holding = plan.units.flatMap((u, k) => (u.paths.some(keep) && (!u.aux || aux) ? [k] : []));
+	const inUnits = new Set(holding.flatMap((k) => plan.units[k]!.paths));
+	let expected = holding;
+	const hitsByUnit = new Map<number, SgMatch[]>();
+	let unplaced = 0;
+	if (check.ruleYaml) {
+		for (const h of hits) {
+			const k = await homeUnit(planCtx, holding, h.file, h.range.start.line + 1);
+			if (k === undefined) {
+				unplaced++;
+				continue;
+			}
+			hitsByUnit.set(k, [...(hitsByUnit.get(k) ?? []), h]);
+		}
+		expected = holding.filter((k) => hitsByUnit.has(k));
+	}
+	const state: CheckState & { scanned: string[] } = {
+		check,
+		files,
+		expected,
+		jobs: [],
+		skippedFiles: files.filter((f) => !inUnits.has(f)).length,
+		unplacedHits: unplaced,
+		scanned: files.filter((f) => inUnits.has(f)),
+	};
+	for (const pack of await packUnits(planCtx, expected, keep)) {
+		const packHits = pack.units.flatMap((k) => hitsByUnit.get(k) ?? []);
+		const batches: SgMatch[][] = [];
+		let cur: SgMatch[] = [];
+		let size = 0;
+		for (const h of packHits) {
+			const len = hitLine(h).length + 1;
+			if (cur.length && size + len > HIT_LIST_CHARS) {
+				batches.push(cur);
+				cur = [];
+				size = 0;
+			}
+			cur.push(h);
+			size += len;
+		}
+		if (cur.length || batches.length === 0) batches.push(cur);
+		for (const batch of batches)
+			state.jobs.push({ units: pack.units, paths: pack.paths, diff: pack.text, hits: batch });
+	}
+	return state;
 }
 
 /** Baseline key of an ast-grep hit: rule + file + normalized matched node text (line-shift stable). */

@@ -13,6 +13,7 @@ import { AnchorMap, toReviewComment } from "../../github/diff.ts";
 import { checkExternalId, outboxKey, Publisher } from "../../github/outbox.ts";
 import { limitTask, unlimitTask } from "../../models/task-limit.ts";
 import { type Aggregated, aggregate } from "../../review/aggregate.ts";
+import type { ChecksOutcome } from "../../review/checks.ts";
 import { fingerprint, isDeterministic, originKey } from "../../review/finding.ts";
 import {
 	claimsFor,
@@ -68,17 +69,7 @@ type Work = {
 	checkRunId: number | null;
 	scans: ScanResult[] | null;
 	ai: AiOutcome | null;
-	checks: {
-		findings: AiOutcome["findings"];
-		ran: string[];
-		failed: string[];
-		/** Blocking checks that couldn't run: they fail the gate (fail closed). */
-		failedBlocking?: { name: string; detail: string }[];
-		tokens: number;
-		usd: number;
-		ranOrigins: string[];
-		coverage?: Record<string, string[]>;
-	} | null;
+	checks: ChecksOutcome | null;
 	design: {
 		status: "done" | "skipped" | "degraded" | "failed" | "disabled";
 		markdown?: string;
@@ -444,6 +435,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					title: st?.title ?? "",
 					body: st?.body ?? "",
 					scratch: scratchFor(p.worktree, "checks"),
+					plan: p.plan,
 					astGrepBin: astGrepBin(),
 					aiEnabled: task.input.aiEnabled && p.base.config.ai,
 					...(refused ? { aiSkip: "the PR is too large for an automatic review" } : {}),
