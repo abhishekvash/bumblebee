@@ -9,6 +9,7 @@ import type { CommentGroup, Placed } from "./aggregate.ts";
 import { isDeterministic } from "./finding.ts";
 import type { GateResult } from "./gate.ts";
 import { redactSecrets } from "./redact.ts";
+import { fenceFor, fitSuggestion } from "./suggestion.ts";
 
 export const SUMMARY_MARKER = "<!-- bb:summary -->";
 export const runMarker = (runId: string) => `<!-- bb:run=${runId} -->`;
@@ -74,7 +75,11 @@ function suggestionApplies(group: CommentGroup, f: Placed["finding"]): boolean {
 	return start === f.startLine && a.line === f.endLine;
 }
 
-export function renderComment(group: CommentGroup, runId: string): string {
+/**
+ * `original`: the head text of the first finding's lines, when known. A suggestion is offered as a one-click change
+ * only when it fits those lines (review/suggestion.ts); otherwise it is shown as a plain code block.
+ */
+export function renderComment(group: CommentGroup, runId: string, original?: readonly string[]): string {
 	const [first, ...rest] = group.members;
 	const f = first!.finding;
 	const lines: string[] = [];
@@ -82,9 +87,21 @@ export function renderComment(group: CommentGroup, runId: string): string {
 	lines.push(`${ICON[f.severity] ?? ""} **${clean(f.title)}**${blocking ? " · ⛔ blocking" : ""}`);
 	lines.push("");
 	lines.push(clean(f.body));
-	// a suggestion containing a fence line would close ours early; it isn't offered as a one-click change then
-	if (f.suggestion && suggestionApplies(group, f) && !/^\s*(`{3,}|~{3,})/m.test(f.suggestion))
-		lines.push("", "```suggestion", redactSecrets(f.suggestion), "```");
+	if (f.suggestion?.trim()) {
+		const fit = fitSuggestion(f.suggestion, {
+			path: f.path,
+			rangeLines: f.endLine - f.startLine + 1,
+			...(original ? { original } : {}),
+		});
+		// a suggestion containing a fence line would close ours early; it isn't offered as a one-click change then
+		if (fit.ok && suggestionApplies(group, f) && !/^\s*(`{3,}|~{3,})/m.test(fit.text))
+			lines.push("", "```suggestion", redactSecrets(fit.text), "```");
+		else {
+			const text = clean(f.suggestion);
+			const fence = fenceFor(text);
+			lines.push("", "Possible fix:", "", fence, text, fence);
+		}
+	}
 	if (rest.length > 0) {
 		lines.push("", `Also in this hunk (${rest.length}):`);
 		for (const m of rest) lines.push(`- L${m.finding.startLine}: ${clean(m.finding.title)}`);

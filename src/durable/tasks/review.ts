@@ -543,10 +543,30 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			// 3. publish: inline comments → threads → resolve fixed → summary → check
 			const pub = publisherFor(runtime, input, context);
 			const runId = `${input.generation}.${runtime.taskId}`;
-			const comments = agg.inline.map((g) => ({
-				fps: g.members.map((m) => m.fp),
-				comment: toReviewComment(g.anchor, renderComment(g, runId)),
-			}));
+			// the head text of each suggestion's lines, so a suggestion is offered only when it fits them
+			const { showFile } = await import("../../git/workspace.ts");
+			const blobs = new Map<string, Promise<string[] | undefined>>();
+			const headLines = (path: string) => {
+				if (!blobs.has(path))
+					blobs.set(
+						path,
+						showFile(p.mirror, p.headSha, path)
+							.then((t) => t?.split("\n"))
+							.catch(() => undefined),
+					);
+				return blobs.get(path)!;
+			};
+			const comments = await Promise.all(
+				agg.inline.map(async (g) => {
+					const f = g.members[0]!.finding;
+					const text = f.suggestion?.trim() && (f.side ?? "RIGHT") === "RIGHT" ? await headLines(f.path) : undefined;
+					const original = text?.slice(f.startLine - 1, f.endLine);
+					return {
+						fps: g.members.map((m) => m.fp),
+						comment: toReviewComment(g.anchor, renderComment(g, runId, original?.length ? original : undefined)),
+					};
+				}),
+			);
 			const { posted, rejected } = comments.length
 				? await pub.postComments(
 						input.headSha,
