@@ -5,6 +5,7 @@
  *   - otherwise the hits are handed to a fast-tier subagent that confirms/explains them (AI; never blocks).
  * Without `rule:` the subagent reviews the matching files against the check's instructions.
  */
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
@@ -34,7 +35,7 @@ export type ChecksOutcome = {
 
 type SgMatch = {
 	file: string;
-	range: { start: { line: number }; end: { line: number } };
+	range: { start: { line: number; column?: number }; end: { line: number } };
 	/** The matched node's own text (ast-grep `text`): the baseline key, so an edit elsewhere on the line doesn't count. */
 	text?: string;
 	lines: string;
@@ -72,8 +73,25 @@ async function astGrep(
 	for (const m of parsed as SgMatch[])
 		if (typeof m?.file !== "string" || typeof m.range?.start?.line !== "number" || typeof m.lines !== "string")
 			return { error: "ast-grep: unexpected match shape" };
-	return parsed as SgMatch[];
+	// ast-grep scans files in parallel, so its output order changes from run to run: sort, so batches and prompts are
+	// the same on a rerun
+	const at = (m: SgMatch) => [m.file, m.range.start.line, m.range.start.column ?? 0, m.ruleId ?? ""] as const;
+	return (parsed as SgMatch[]).sort((x, y) => {
+		const [a, b] = [at(x), at(y)];
+		return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1] || a[2] - b[2] || a[3].localeCompare(b[3]);
+	});
 }
+
+/** A short digest of a check job's input, for its durable key. */
+const jobKey = (job: { diff: string; hits: readonly SgMatch[] }) =>
+	createHash("sha256")
+		.update(job.diff)
+		.update("\0")
+		.update(
+			job.hits.map((h) => `${h.ruleId ?? ""}|${h.file}|${h.range.start.line}|${h.range.start.column ?? 0}`).join("\n"),
+		)
+		.digest("hex")
+		.slice(0, 12);
 
 /** Structural matches listed in one prompt; more are examined in further prompts. */
 const HITS_PER_PROMPT = 200;
@@ -226,15 +244,20 @@ export async function runChecks(
 		const diff = await prDiff(a.mirror, a.from, a.head, files);
 		const parts = splitDiff(diff, hits.length ? CHECK_DIFF_BUDGET - HIT_LIST_BUDGET : CHECK_DIFF_BUDGET);
 		const jobs: { diff: string; hits: SgMatch[] }[] = [];
-		for (const [k, part] of parts.entries()) {
-			// each match once: in the first part that holds its file (or the first part)
-			const own = hits.filter(
-				(h) =>
-					Math.max(
+		// each match once, with the part whose hunks show its line (else the first part holding its file, else part 1)
+		const homeOf = (h: SgMatch) => {
+			const line = h.range.start.line + 1;
+			const shows = parts.findIndex((x) => x.ranges[h.file]?.some(([a, b]) => line >= a && line <= b));
+			return shows >= 0
+				? shows
+				: Math.max(
 						0,
 						parts.findIndex((x) => x.paths.includes(h.file)),
-					) === k,
-			);
+					);
+		};
+		const homes = hits.map(homeOf);
+		for (const [k, part] of parts.entries()) {
+			const own = hits.filter((_, i) => homes[i] === k);
 			for (let i = 0; i < Math.max(1, own.length); i += HITS_PER_PROMPT)
 				jobs.push({ diff: part.text, hits: own.slice(i, i + HITS_PER_PROMPT) });
 		}
@@ -257,7 +280,9 @@ export async function runChecks(
 			const r = await runSubagent(
 				runtime,
 				{
-					key: j === 0 ? `check-${check.name}` : `check-${check.name}-p${j}`,
+					// keyed by the job's content (its diff and matches), not its position: a rerun that built different
+					// jobs must not get another job's memoized answer
+					key: `check-${check.name}-${jobKey(job)}`,
 					tier: check.model === "deep" ? "main" : "check",
 					instructions: checkInstructions(check),
 					input: reviewerInput({ title: a.title, body: a.body, files, diff: job.diff }) + hitNote + partNote,
