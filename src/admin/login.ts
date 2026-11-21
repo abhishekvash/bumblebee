@@ -30,7 +30,12 @@ const send = (s: Socket, f: Frame) => {
 /** Interactive OAuth can take a while, but a login connection must not stay open forever. */
 const LOGIN_DEADLINE_MS = 15 * 60_000;
 
-export function serveLogin(path: string, models: MutableModels, allowed: readonly string[]): Server {
+export function serveLogin(
+	path: string,
+	models: MutableModels,
+	allowed: readonly string[],
+	onLogin?: (provider: string) => void,
+): Server {
 	preparePrivateDir(dirname(path));
 	rmSync(path, { force: true });
 	const server = createServer((socket) => {
@@ -87,7 +92,10 @@ export function serveLogin(path: string, models: MutableModels, allowed: readonl
 							send(socket, { type: "prompt", id, prompt: plain });
 						}),
 				})
-				.then(() => send(socket, { type: "done", ok: true }))
+				.then(() => {
+					onLogin?.(provider);
+					send(socket, { type: "done", ok: true });
+				})
 				.catch((e: unknown) =>
 					send(socket, { type: "done", ok: false, error: e instanceof Error ? e.message : String(e) }),
 				)

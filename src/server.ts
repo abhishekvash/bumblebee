@@ -230,7 +230,12 @@ export async function startServer(config: Config): Promise<void> {
 		"refresh-osv": async () => refreshOsv(),
 		reconcile: async () => reconcilePass(harness, app, settings, (e) => runEffect(app, harness, e)),
 	});
-	const login = serveLogin(config.paths.adminSocket.replace(/admin\.sock$/, "login.sock"), models, LOGIN_PROVIDERS);
+	const login = serveLogin(
+		config.paths.adminSocket.replace(/admin\.sock$/, "login.sock"),
+		models,
+		LOGIN_PROVIDERS,
+		(p) => admission.authorized(p),
+	);
 
 	const http = new Hono();
 	http.get("/healthz", async (c) => {

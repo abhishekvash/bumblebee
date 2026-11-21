@@ -6,6 +6,8 @@
  * - `modify`/`delete` are mutually exclusive per file across processes via an O_EXCL lock file, and within the process
  *   via a promise chain (pi-ai requires both). The holder refreshes the lock's mtime while it works, so only a lock
  *   whose owner died goes stale; takeover renames the stale lock aside first, so it can never remove a successor's.
+ *   Release checks the token before removing. (In dev the file is pi's own auth.json, which pi locks with a
+ *   `auth.json.lock` directory: both mechanisms fail on an existing path, so they exclude each other.)
  * - An existing file readable or writable by group/others, or owned by another user, is refused.
  */
 import { randomUUID } from "node:crypto";
@@ -149,19 +151,11 @@ export class FileCredentialStore implements CredentialStore {
 			heartbeat.unref();
 			return async () => {
 				clearInterval(heartbeat);
-				// only remove our own lock: move it aside atomically, then check it was ours
-				const aside = `${this.#lockPath}.${randomUUID()}.release`;
-				if (
-					!(await fs.rename(this.#lockPath, aside).then(
-						() => true,
-						() => false,
-					))
-				)
-					return;
-				const owner = await fs.readFile(aside, "utf8").catch(() => "");
-				// not ours: put it back unless a new lock already exists (link never overwrites)
-				if (owner !== token) await fs.link(aside, this.#lockPath).catch(() => undefined);
-				await fs.rm(aside, { force: true });
+				// only remove our own lock: check the token first, then remove. Never move the lock away before knowing
+				// it's ours, which left a window with no lock at all. While we held it the heartbeat kept it fresh, so
+				// nobody could have taken it over as stale.
+				const owner = await fs.readFile(this.#lockPath, "utf8").catch(() => "");
+				if (owner === token) await fs.rm(this.#lockPath, { force: true });
 			};
 		}
 	}

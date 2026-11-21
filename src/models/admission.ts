@@ -165,6 +165,19 @@ export class Admission {
 		};
 	}
 
+	/**
+	 * A provider was (re)authorized (admin login): forget the cached auth check and lift an auth/billing stop, so the
+	 * next call uses the new credentials instead of waiting out the old cooldown. A rate-limit cooldown stays.
+	 */
+	authorized(provider: string): void {
+		this.#configured.delete(provider);
+		const s = this.#st(provider);
+		if (s.reason === "auth" || s.reason === "billing") {
+			s.coolUntil = 0;
+			s.reason = undefined;
+		}
+	}
+
 	/** Run `fn` holding a concurrency slot for `provider`. */
 	async with<T>(provider: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
 		const s = this.#st(provider);
