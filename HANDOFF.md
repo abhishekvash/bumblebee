@@ -6,6 +6,11 @@ Ops: `docs/setup.md`, `docs/scanners.md`, `docs/checks.md`.
 ## State
 - Everything is on `main`. There are no other branches or worktrees. Typecheck (`npx tsc --noEmit`) and lint
   (`npx biome check src`) are clean.
+- Scanners, OCR, ast-grep, rg and jev.py run as the low-privilege `bbtool` user in the container, through the setuid
+  helper `bb-runas` (`deploy/bb-runas.c`, `src/tooluser.ts`, docs/setup.md "Tool user"). The server checks at startup
+  that bbtool can't read secrets, and refuses to start otherwise. Unset `BB_TOOL_RUNAS` (dev/macOS) = tools run as you.
+  Verified in a Podman build: the six scanners run as bbtool and find the planted problems, the self-check catches a
+  readable key, a non-setuid helper and `no-new-privileges`, and timeouts/cancels leave no orphans.
 - Plan steps 1–19 are done except **step 13** (make the Bumblebee check required in branch protection). It waits on a
   GitHub App, a server, and a pilot showing good numbers.
 - The sandbox repo `abhishekvash/bumblebee-sandbox` still exists. The Podman VM may still be running
@@ -48,32 +53,36 @@ independent concerns get a nudge to stack. Stacked PRs read their config from th
   commits. Reports: `eval/results/demo-17{59,75}.md`.
 - Self-review of the whole repo (`eval/results/self-review/`): about 545 raw findings. Six Opus fixers (one per area)
   validated and fixed them; their reports are `fix-*-report.md`. The cross-area hand-offs were then applied on main.
-- A second self-review after the fixes was started but not finished. OCR hit the API TPM limit, now fixed in code.
-  Rerun it:
+- Second self-review after the fixes (`eval/results/self-review/run2-review.md`, 74 min, ~$27 list price): 24 inline
+  findings (17 high, 7 medium), 572 open in total, mostly low. Some highs are artefacts of the snapshot, which left
+  out the lockfile, vendor/, spikes/ and rules/osv-probe (findings 1, 2, 15). Fixed since: `--json` crash
+  (BB_LOG_LEVEL=silent), OCR login lost on container recreation (now `/data/ocr-home`), OSV refresh stamp read from the
+  wrong place. To rerun:
   `node src/cli.ts review local/bumblebee#1 --dry-run --local <snapshot repo> --state <file.sqlite> --out <report.md>`.
   Build the snapshot repo with `main` = an empty commit and `refs/pull/1/head` = the repo minus eval/, spikes/,
   vendor/, plans/, rules/osv-probe/ and the lockfile.
 
 ## Open items
-1. **Run scanners and OCR as the low-privilege `bbtool` user (approved, not built).** Use a uid/gid on spawn, or a
-   small helper. Make `/data/auth` 0700 and owned by the app user. bbtool gets read-only access to mirrors and
-   worktrees. This stops repo symlinks from reaching credentials.
-2. **Shared head commit across two PRs (decision pending).** Proposal: detect another open PR at the same head with a
-   different base, report the strictest result, and explain why in the summary.
-3. Rerun the self-review (see above) to confirm the fixes and see what's left.
-4. Lower-value leftovers from the fixer reports:
+1. **Triage the second self-review** (`eval/results/self-review/run2-review.md`): the remaining real highs include
+   redaction gaps (reply answers, token-only URLs, npm tokens), invalid config re-enabling AI, the PID-file instance
+   lock race, the draft neutral check sharing the gate's check name, learnings force-reset, RetryLater replay,
+   `@bumblebee atlas` stub.
+2. Lower-value leftovers from the fixer reports:
    - redact secrets in reviewer *inputs*;
    - persist rate-limit cooldowns across restarts;
    - router snapshot ordering fence;
    - fallow noise (complexity findings flood the summary list).
-5. Then: create the GitHub App, deploy (4 vCPU / 8 GB / 80 GB), pilot advisory-only on 1–2 monorepo services for
+3. Then: create the GitHub App, deploy (4 vCPU / 8 GB / 80 GB), pilot advisory-only on 1–2 monorepo services for
    about 2 weeks, measure fixed vs dismissed comments, then step 13.
+- Dropped: a fail-safe for two PRs sharing one head commit (decided not needed).
+- Later, maybe: network isolation for tools (bubblewrap/nsjail); scanners run offline already, OCR needs the network.
 
 ## Gotchas
 - Dev tools read `~/.pi/agent/auth.json` in place (`BB_CREDENTIALS`). Never copy credentials.
 - `.tools/` holds the macOS scanner binaries for local runs (`BB_TOOLS_DIR=$PWD/.tools`).
 - The osv offline DB is not in the repo. A fresh dry run needs `refresh-osv`, or a DB under `BB_DATA_DIR/osv-db`.
 - `vendor/pi-claude-code/dist` is gitignored. Build it with `pnpm build:vendor`, or Opus falls back to the API route.
+- Podman on macOS only mounts paths under your home folder; pass test files from `~/` (or via stdin), not `/tmp`.
 - Orca workers running pi stop at "Dangerous Command Detected" on `rm -rf`. Tell them to keep scratch in /tmp
   without cleanup.
 - Your ChatGPT Plus quota can't cover whole-repo reviews. Use the API key, or a Pro plan with the session-id fix.
