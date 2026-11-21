@@ -134,7 +134,10 @@ export type FunnelSummary = {
 	hunted: number;
 	huntOverlap: number;
 	huntAreas?: number;
-	notInPrompt?: number;
+	/** Hunter conversations (plan units), when more than the areas (a huge file is read in parts). */
+	huntUnits?: number;
+	/** Interface slices cut at their size cap. */
+	slicesCut?: number;
 	merged: number;
 	consolidateFailed?: string;
 	/** Claims no verifier chunk answered (a failed chunk, or ids left out). */
@@ -455,11 +458,7 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 		);
 	if (d && (d.hunted || d.huntOverlap))
 		ran.push(
-			`- Opus independent review${d.huntAreas ? ` (${d.huntAreas} areas)` : ""}: ${d.hunted} finding(s), ${d.huntOverlap} also reported by OCR.`,
-		);
-	if (d?.notInPrompt)
-		ran.push(
-			`- ${d.notInPrompt} changed file(s) were too large to include in a reviewer's prompt; the reviewer was told to read them directly.`,
+			`- Opus independent review${d.huntAreas ? ` (${d.huntAreas} areas${d.huntUnits && d.huntUnits > d.huntAreas ? `, ${d.huntUnits} units` : ""})` : ""}: ${d.hunted} finding(s), ${d.huntOverlap} also reported by OCR.${d.slicesCut ? ` ${d.slicesCut} interface list(s) were cut at their size limit; the rest were named for the reviewer to grep.` : ""}`,
 		);
 	if (d?.merged) ran.push(`- ${d.merged} duplicate finding(s) merged across reviewers.`);
 	if (s.checks?.ran.length) ran.push(`- Focused checks: ${s.checks.ran.map((c) => `✅ ${clean(c)}`).join(", ")}`);
