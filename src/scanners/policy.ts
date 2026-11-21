@@ -5,7 +5,7 @@
  */
 import type { Severity } from "../review/finding.ts";
 
-export const POLICY_VERSION = "2026-11-21.1";
+export const POLICY_VERSION = "2026-11-21.2";
 
 export type ScannerPolicy = {
 	readonly security: boolean;

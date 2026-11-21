@@ -49,11 +49,21 @@ rules:
     message: Shell command built from interpolated input. Use execFile/spawn with an argument array.
     metadata: { category: security, cwe: "CWE-78", confidence: HIGH }
     pattern-either:
-      - pattern: $CP.exec(`...${$X}...`, ...)
-      - pattern: $CP.exec(`...${$X}...`)
-      - pattern: $CP.execSync(`...${$X}...`, ...)
-      - pattern: $CP.execSync(`...${$X}...`)
+      # method calls only on a receiver that is child_process (or shelljs): `regex.exec(`${s}`)` and `db.exec(...)`
+      # are not shells
+      - patterns:
+          - pattern-either:
+              - pattern: $CP.exec(`...${$X}...`, ...)
+              - pattern: $CP.exec(`...${$X}...`)
+              - pattern: $CP.execSync(`...${$X}...`, ...)
+              - pattern: $CP.execSync(`...${$X}...`)
+          - metavariable-regex:
+              metavariable: $CP
+              regex: ^(cp|childProcess|child_process|childProc|proc|shell|require\(\s*["'](node:)?child_process["']\s*\))$
+      # bare calls stay unconstrained: `const exec = promisify(require("child_process").exec)` is the common idiom
       - pattern: exec(`...${$X}...`, ...)
+      - pattern: exec(`...${$X}...`)
+      - pattern: execSync(`...${$X}...`, ...)
       - pattern: execSync(`...${$X}...`)
   - id: bumblebee.blocking.ts.tls-verify-disabled
     languages: [typescript, javascript]
