@@ -220,25 +220,29 @@ export async function hunt(
 		{
 			const paths = area.paths;
 			// area names are built from PR paths: both are data, so they go inside untrusted blocks
-			const others = parts
-				.filter((_, j) => j !== i)
-				.map(
-					(p) =>
-						`- ${p.name}: ${p.paths.slice(0, 12).join(", ")}${p.paths.length > 12 ? `, … (${p.paths.length - 12} more)` : ""}`,
-				)
-				.join("\n");
+			const list = (xs: readonly { name: string; paths: string[] }[]) =>
+				xs
+					.map(
+						(p) =>
+							`- ${p.name}: ${p.paths.slice(0, 12).join(", ")}${p.paths.length > 12 ? `, … (${p.paths.length - 12} more)` : ""}`,
+					)
+					.join("\n");
+			// other areas (other files) and the other parts of this area (the same files, other hunks) are different
+			// things: only the former's files are someone else's
+			const otherAreas = areas.filter((_, ai) => ai !== area.areaId);
+			const siblings = parts.filter((x, j) => j !== i && x.areaId === area.areaId);
 			const input = [
-				parts.length > 1
-					? `This pull request is large, so it is reviewed in ${parts.length} areas by separate reviewers. Yours is area ${i + 1} (named in the block below). Review these files in depth. Other reviewers cover the other areas, so don't review their files, but DO check how your area's changes interact with them (callers, contracts, shared state): grep and read their files whenever a contract crosses the boundary.\n\n${untrusted("area", area.name)}\n\nOther areas in this PR:\n${untrusted("other-areas", others)}`
+				otherAreas.length > 0
+					? `This pull request is large, so it is reviewed in ${areas.length} areas by separate reviewers. Yours is area ${area.areaId + 1} (named in the block below). Review your area's files in depth. Other reviewers cover the other areas, so don't review their files, but DO check how your area's changes interact with them (callers, contracts, shared state): grep and read their files whenever a contract crosses the boundary.\n\n${untrusted("area", area.areaName)}\n\nOther areas in this PR:\n${untrusted("other-areas", list(otherAreas))}`
+					: "",
+				siblings.length > 0
+					? `Your area's diff is too large for one prompt, so it is split into ${area.of} parts reviewed separately; yours is the part below (${untrusted("part", area.name)}). Review every line of your part, including files that also appear in other parts: those parts hold other hunks of the same files. Read the other parts' code whenever your part depends on it.\n\nThe other parts of your area:\n${untrusted("other-parts", list(siblings))}`
 					: "",
 				`Changed files in your area (one per line):\n${untrusted("files", paths.join("\n"))}`,
 				untrusted("pr.title", a.title),
 				untrusted("pr.body", a.body.slice(0, 8000)),
 				commits ? `Commit messages of the reviewed commits:\n${untrusted("commits", commits)}` : "",
 				excludeHint(a.exclude),
-				area.of > 1
-					? "This area's diff is too large for one prompt, so it is split into parts reviewed separately; yours is the part below. Review every line of it; other parts of the same files are reviewed by others, but read them whenever your part depends on them."
-					: "",
 				untrusted("diff", area.diff),
 			]
 				.filter(Boolean)
