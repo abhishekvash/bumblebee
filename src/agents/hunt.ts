@@ -8,7 +8,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
-import { fitDiff } from "../review/diff-budget.ts";
+import { splitDiff } from "../review/diff-budget.ts";
 import type { Finding } from "../review/finding.ts";
 import {
 	checkQuotes,
@@ -22,7 +22,7 @@ import {
 	related,
 	severityOf,
 } from "./evidence.ts";
-import { untrusted } from "./prompts.ts";
+import { excludeHint, untrusted } from "./prompts.ts";
 import { pool, runSubagent } from "./subagent.ts";
 import { bindingOf, grepTool, listFilesTool, persistBinding, readFileTool } from "./tools.ts";
 
@@ -113,6 +113,9 @@ Each finding: the path and NEW-file lines of the changed code it is about, a tit
 defect), a body (what breaks, in which situation, and the fix; 2 to 5 sentences), the trigger, reach, impact, and
 evidence quotes copied exactly from lines you read with read_file in this conversation (without line-number prefixes).
 A finding with no matching quote is shown only as unverified.
+A suggestion (optional) is the complete replacement text for exactly the finding's lines, as it should appear in the
+file: valid code with its indentation, no placeholders ("...", "…", "// rest unchanged"), no prose. Leave it out
+otherwise and describe the fix in the body.
 
 Work in a few large batches of reads: list the changed files' exports and state, grep their callers and writers, read
 the ranges you need. Then call submit_hunt once.
@@ -168,6 +171,8 @@ export async function hunt(
 		body: string;
 		worktree: string;
 		reviewMd?: string;
+		/** The repo's `exclude` globs (a reach hint). */
+		exclude?: readonly string[];
 	},
 	context: Context,
 ): Promise<HuntOutcome> {
@@ -183,11 +188,27 @@ export async function hunt(
 		usd: 0,
 		conversations: [],
 	};
-	const parts: HuntArea[] = a.areas
+	const areas: HuntArea[] = a.areas
 		? a.areas.filter((x) => x.paths.length > 0)
 		: [{ name: "the whole change", paths: [...a.changedPaths] }];
-	if (parts.length === 0) return { ...out, status: "skipped", detail: "no reviewable changed files" };
-	const changed = new Set(parts.flatMap((x) => x.paths));
+	if (areas.length === 0) return { ...out, status: "skipped", detail: "no reviewable changed files" };
+	const changed = new Set(areas.flatMap((x) => x.paths));
+	// every changed line is read: an area whose diff doesn't fit one prompt is reviewed in several parts (split at
+	// files, then hunks), one conversation each, instead of leaving files to "read them with the tools"
+	type Part = HuntArea & { diff: string; areaId: number; areaName: string; of: number };
+	const parts: Part[] = [];
+	for (const [ai, area] of areas.entries()) {
+		const split = splitDiff(await a.diffFor(area.paths), DIFF_BUDGET);
+		for (const [k, d] of split.entries())
+			parts.push({
+				name: split.length > 1 ? `${area.name} (part ${k + 1} of ${split.length})` : area.name,
+				paths: d.paths.length ? d.paths : area.paths,
+				diff: d.text,
+				areaId: ai,
+				areaName: area.name,
+				of: split.length,
+			});
+	}
 	const failures: string[] = [];
 	out.areas = parts.length;
 	out.omitted = [];
@@ -195,29 +216,34 @@ export async function hunt(
 		INSTRUCTIONS + (a.reviewMd ? `\n\n## Repository review notes (maintained by the team)\n${a.reviewMd.trim()}` : "");
 	const commits = a.commits ? await a.commits().catch(() => "") : "";
 	await pool(parts, HUNT_PARALLEL, runArea);
-	async function runArea(area: HuntArea, i: number): Promise<void> {
+	async function runArea(area: Part, i: number): Promise<void> {
 		{
 			const paths = area.paths;
-			// always the delta diff of this area's (filtered) paths, also for a single area
-			const fitted = fitDiff(await a.diffFor(paths), DIFF_BUDGET);
-			out.omitted!.push(...fitted.omitted);
 			// area names are built from PR paths: both are data, so they go inside untrusted blocks
-			const others = parts
-				.filter((_, j) => j !== i)
-				.map(
-					(p) =>
-						`- ${p.name}: ${p.paths.slice(0, 12).join(", ")}${p.paths.length > 12 ? `, … (${p.paths.length - 12} more)` : ""}`,
-				)
-				.join("\n");
+			const list = (xs: readonly { name: string; paths: string[] }[]) =>
+				xs
+					.map(
+						(p) =>
+							`- ${p.name}: ${p.paths.slice(0, 12).join(", ")}${p.paths.length > 12 ? `, … (${p.paths.length - 12} more)` : ""}`,
+					)
+					.join("\n");
+			// other areas (other files) and the other parts of this area (the same files, other hunks) are different
+			// things: only the former's files are someone else's
+			const otherAreas = areas.filter((_, ai) => ai !== area.areaId);
+			const siblings = parts.filter((x, j) => j !== i && x.areaId === area.areaId);
 			const input = [
-				parts.length > 1
-					? `This pull request is large, so it is reviewed in ${parts.length} areas by separate reviewers. Yours is area ${i + 1} (named in the block below). Review these files in depth. Other reviewers cover the other areas, so don't review their files, but DO check how your area's changes interact with them (callers, contracts, shared state): grep and read their files whenever a contract crosses the boundary.\n\n${untrusted("area", area.name)}\n\nOther areas in this PR:\n${untrusted("other-areas", others)}`
+				otherAreas.length > 0
+					? `This pull request is large, so it is reviewed in ${areas.length} areas by separate reviewers. Yours is area ${area.areaId + 1} (named in the block below). Review your area's files in depth. Other reviewers cover the other areas, so don't review their files, but DO check how your area's changes interact with them (callers, contracts, shared state): grep and read their files whenever a contract crosses the boundary.\n\n${untrusted("area", area.areaName)}\n\nOther areas in this PR:\n${untrusted("other-areas", list(otherAreas))}`
+					: "",
+				siblings.length > 0
+					? `Your area's diff is too large for one prompt, so it is split into ${area.of} parts reviewed separately; yours is the part below (${untrusted("part", area.name)}). Review every line of your part, including files that also appear in other parts: those parts hold other hunks of the same files. Read the other parts' code whenever your part depends on it.\n\nThe other parts of your area:\n${untrusted("other-parts", list(siblings))}`
 					: "",
 				`Changed files in your area (one per line):\n${untrusted("files", paths.join("\n"))}`,
 				untrusted("pr.title", a.title),
 				untrusted("pr.body", a.body.slice(0, 8000)),
 				commits ? `Commit messages of the reviewed commits:\n${untrusted("commits", commits)}` : "",
-				untrusted("diff", fitted.text),
+				excludeHint(a.exclude),
+				untrusted("diff", area.diff),
 			]
 				.filter(Boolean)
 				.join("\n\n");
@@ -256,8 +282,9 @@ export async function hunt(
 				if (!changed.has(path)) continue;
 				const { valid } = await checkQuotes(a.worktree, r.reads, f.evidence ?? []);
 				// confirmed only with a checked quote from the finding's file or a file connected to it
-				let verified = false;
-				for (const ev of valid) if (!verified && (await related(a.worktree, path, ev.path))) verified = true;
+				let quoted: Evidence | undefined;
+				for (const ev of valid) if (!quoted && (await related(a.worktree, path, ev.path))) quoted = ev;
+				const verified = !!quoted;
 				if (!verified) out.unverified++;
 				out.findings.push({
 					origin: { kind: "ai", reviewer: "hunt" },
@@ -276,9 +303,11 @@ export async function hunt(
 						reach: f.reach,
 						impact: f.impact,
 						trigger: f.trigger,
-						area: area.name,
+						// the checked quote, in the verifier's format: the consolidator weighs it like verified OCR evidence
+						...(quoted ? { quote: `${quoted.path}:${quoted.startLine} ${quoted.quote}` } : {}),
+						area: area.areaName,
 						// unique per area (names repeat when a big directory is split): the funnel's per-area cap uses it
-						areaId: i,
+						areaId: area.areaId,
 					},
 				});
 			}

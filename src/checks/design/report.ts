@@ -26,6 +26,9 @@ export type ComposedDesign = {
 	omitted: number;
 };
 
+const escapeHtml = (t: string) =>
+	t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/\s+/g, " ");
+
 const COST_RANK: Record<DesignFinding["cost"], number> = { small: 0, medium: 1, large: 2 };
 const PREAMBLE_MAX = 600;
 
@@ -112,13 +115,18 @@ export function composeDesign(
 	let omitted = candidates.length - kept.length + unpaired;
 
 	const header = (ai: number, body: string) => (opts.multiArea ? `#### Area: ${areas[ai]!.name}\n\n${body}` : body);
+	// one line per finding, its full section folded (blank lines around the body so GitHub renders its markdown)
+	const fold = (summary: string, body: string) =>
+		`<details><summary>${escapeHtml(summary)}</summary>\n\n${body}\n\n</details>`;
+	const oneLine = (f: DesignFinding) => `[${f.lens}] ${f.title} · ${f.path}:L${f.line} · ${f.cost}`;
 	const build = (ks: readonly Candidate[]) => {
 		const parts: string[] = [];
 		for (const ai of areas.keys()) {
 			const mine = ks.filter((k) => k.ai === ai).sort((x, y) => x.fi - y.fi);
 			if (mine.length === 0) continue;
 			const pre = shorten(split[ai]!.preamble, PREAMBLE_MAX);
-			parts.push(header(ai, [pre, ...mine.map((k) => k.text)].filter(Boolean).join("\n\n")));
+			const body = [pre ? fold("Reviewer's overview", pre) : "", ...mine.map((k) => fold(oneLine(k.finding), k.text))];
+			parts.push(header(ai, body.filter(Boolean).join("\n")));
 		}
 		return parts.join("\n\n");
 	};

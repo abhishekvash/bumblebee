@@ -253,3 +253,24 @@ export function globToRegExp(glob: string): RegExp {
 }
 
 export const matchesAny = (path: string, globs: readonly string[]) => globs.some((g) => globToRegExp(g).test(path));
+
+/**
+ * `{a,b}` alternatives as separate globs (every brace group, not nested), for tools without brace support: OCR's
+ * `--exclude` takes a comma-separated list and no braces, so `{a/**,b/**}` would reach it as two broken patterns.
+ */
+export function expandBraces(glob: string): string[] {
+	const open = glob.indexOf("{");
+	const close = open < 0 ? -1 : glob.indexOf("}", open);
+	if (close < 0) return [glob];
+	const [pre, alts, post] = [glob.slice(0, open), glob.slice(open + 1, close), glob.slice(close + 1)];
+	return alts.split(",").flatMap((alt) => expandBraces(`${pre}${alt}${post}`));
+}
+
+/**
+ * The repo's `exclude` for OCR's `--exclude`: braces expanded; a glob that still holds a comma (a literal comma in a
+ * name) can't be expressed there and is left out, and OCR's output is filtered with `matchesAny` afterwards.
+ */
+export function ocrExcludeArg(exclude: readonly string[]): string[] {
+	const globs = exclude.flatMap(expandBraces).filter((g) => g && !g.includes(","));
+	return globs.length ? ["--exclude", globs.join(",")] : [];
+}

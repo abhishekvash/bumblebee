@@ -78,6 +78,9 @@ Facts you get per finding: source, severity (computed from how common the path i
 verification status, reach, impact, and an evidence quote where there is one. Team checks encode team policy: keep
 them inline at their stated severity unless they duplicate another finding. Design findings are about structure, not
 bugs: put them inline only when the structural problem will cause real cost in this PR.
+The independent reviewer's findings (source ai:hunt) that are verify confirmed carry evidence quotes the harness
+checked against the code, exactly like OCR claims the verifier confirmed: weigh them the same way, and don't send one
+to the summary only because a single reviewer found it.
 
 Every id must appear in exactly one group. Read code only if you need it to tell whether two findings are the same
 defect. Then call submit_consolidation once.
@@ -88,7 +91,11 @@ function describe(f: Finding, id: number): string {
 	const facts = [
 		`source ${originKey(f.origin)}`,
 		`severity ${f.severity}`,
-		m.verify ? `verify ${String(m.verify)}` : "",
+		m.verify === "confirmed"
+			? "verify confirmed (quoted evidence checked against the code)"
+			: m.verify
+				? `verify ${String(m.verify)}`
+				: "",
 		m.reach ? `reach ${String(m.reach)}` : "",
 		m.impact ? `impact ${String(m.impact)}` : "",
 		m.alsoFoundBy ? "found by both reviewers" : "",
@@ -100,6 +107,7 @@ function describe(f: Finding, id: number): string {
 		`#${id} ${f.path}:${f.startLine}${f.endLine !== f.startLine ? `-${f.endLine}` : ""} [${facts}]`,
 		`title: ${f.title}`,
 		body.length > 700 ? `${body.slice(0, 700)}…` : body,
+		m.trigger ? `trigger: ${String(m.trigger).slice(0, 200)}` : "",
 		m.quote ? `evidence: ${String(m.quote).slice(0, 240)}` : "",
 	]
 		.filter(Boolean)

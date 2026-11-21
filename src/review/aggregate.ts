@@ -1,7 +1,7 @@
 /**
  * Presentation pipeline (never affects the gate):
  *   anchor → dedupe across tools → diff against ledger (new / still open / fixed / unknown) →
- *   minSeverity for AI + per-PR suppressions → rank → group same-rule hits within one hunk.
+ *   minSeverity for AI + per-PR suppressions → rank → one comment per finding.
  */
 import type { LedgerEntry } from "../durable/docs.ts";
 import type { Anchor, AnchorMap } from "../github/diff.ts";
@@ -203,7 +203,6 @@ export function aggregate(input: AggregateInput): Aggregated {
 
 	const inline: CommentGroup[] = [];
 	const summaryOnly: Placed[] = [];
-	const groupIndex = new Map<string, CommentGroup>();
 	for (const p of fresh) {
 		// design findings live in the Design section, unless the Opus pass kept them at or above minSeverity
 		if (p.finding.origin.kind === "design" && p.finding.meta?.placement !== "inline") continue;
@@ -211,22 +210,11 @@ export function aggregate(input: AggregateInput): Aggregated {
 			summaryOnly.push(p);
 			continue;
 		}
-		const hunk =
-			input.anchors
-				.file(p.finding.path)
-				?.hunks.findIndex((h) => (p.anchor!.side === "RIGHT" ? h.right : h.left).has(p.anchor!.line)) ?? -1;
-		// deterministic findings get one thread each: a thread is resolved when its finding is fixed, so it must not
-		// carry another finding that is still open
-		const gk = isDeterministic(p.finding)
-			? `fp|${p.fp}`
-			: `${originKey(p.finding.origin)}|${p.finding.rule}|${p.anchor.path}|${hunk}`;
-		const g = groupIndex.get(gk);
-		if (g && hunk >= 0) g.members.push(p);
-		else {
-			const ng = { anchor: p.anchor, members: [p] };
-			groupIndex.set(gk, ng);
-			inline.push(ng);
-		}
+		// one thread per finding: two distinct defects never share a comment (a title-only footnote went unread).
+		// Findings about the same root cause were already merged by the consolidator: the keeper's comment carries
+		// the merged text and the others are hidden. A deterministic thread is resolved when its finding is fixed, so
+		// it must not carry another open finding either.
+		inline.push({ anchor: p.anchor, members: [p] });
 	}
 	return { all, inline, summaryOnly, fixed, possiblyFixed, hidden: hiddenSet.size };
 }

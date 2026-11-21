@@ -27,7 +27,7 @@ import {
 	related,
 	severityOf,
 } from "./evidence.ts";
-import { untrusted } from "./prompts.ts";
+import { excludeHint, untrusted } from "./prompts.ts";
 import { pool, runSubagent, type SubagentResult } from "./subagent.ts";
 import { bindingOf, grepTool, listFilesTool, persistBinding, readFileTool } from "./tools.ts";
 
@@ -89,7 +89,8 @@ what gets posted; the harness does that from your answers. Your job is to say wh
 
 For each claim: read the cited lines and whatever guards, callers, state or config the claim depends on. Then answer:
 - confirmed: you traced it and the problem is real in the changed code, or directly caused by it. Give the trigger (the
-  concrete steps or input that hit it), reach and impact, evidence quotes, and a rewrite.
+  concrete steps or input that hit it), reach (grep the callers first, see below) and impact, evidence quotes, and a
+  rewrite.
 - refuted: you can QUOTE the lines that make the claim false: the guard, the cancel, the disabled binding, the caller
   that never passes that value. Set refutation to handled_at (the code already handles it), not_a_defect (the behaviour
   is intended and correct; quote what shows it), or duplicate_of (set duplicateOf to the id of the claim it repeats and
@@ -104,8 +105,12 @@ prefix), with its path and line range. Quotes are checked: a refutation counts o
 AND comes from the claim's file or a file connected to it (one imports, renders or names the other). Otherwise it counts
 as unverified.
 
-Rewrite confirmed claims: title (at most 12 words, names the defect) and body (what breaks, in which situation, and
-the fix; 2 to 5 sentences, no filler). Keep a code suggestion only when it is small and certainly correct.
+Titles: for every claim you mark confirmed or unverified, give a title (at most 12 words, names the defect the claim
+describes, not the code it is about). Rewrite the body only for confirmed claims: what breaks, in which situation, and
+the fix; 2 to 5 sentences, no filler.
+Suggestions: a suggestion is the complete replacement text for exactly the claim's lines, as it should appear in the
+file: valid code with its indentation, no placeholders ("...", "…", "// rest unchanged"), no prose. Keep one only
+when it is small and certainly correct; otherwise leave it out and describe the fix in the body.
 
 Work: read every cited location before answering. Start by reading a window of about 40 lines around each cited line
 for the whole chunk in one batch, then trace callers, guards and state you still need (2 to 3 batches is normal). Then
@@ -140,6 +145,8 @@ export type Check = {
 	duplicateOf?: string;
 	evidence: Evidence[];
 	invalidQuotes: number;
+	/** No chunk answered this claim (a failed chunk, or an id left out of submit_checks). */
+	unanswered?: boolean;
 };
 
 export type VerifyOutcome = {
@@ -198,6 +205,8 @@ export async function verifyClaims(
 		worktree: string;
 		reviewMd?: string;
 		learningsMd?: string;
+		/** The repo's `exclude` globs (a reach hint). */
+		exclude?: readonly string[];
 	},
 	context: Context,
 ): Promise<VerifyOutcome> {
@@ -232,6 +241,7 @@ export async function verifyClaims(
 			retry ? "Read every cited location before answering; answers given without reading are discarded." : "",
 			untrusted("pr.title", a.title),
 			untrusted("pr.body", a.body.slice(0, 8000)),
+			excludeHint(a.exclude),
 			untrusted("diff", fitDiff(diff, 120_000).text),
 		]
 			.filter(Boolean)
@@ -360,7 +370,13 @@ export async function verifyClaims(
 	for (const f of a.candidates) {
 		const fp = fingerprint(f);
 		if (!out.checks[fp] && !isDeterministic(f))
-			out.checks[fp] = { status: "unverified", claimed: "unverified", evidence: [], invalidQuotes: 0 };
+			out.checks[fp] = {
+				status: "unverified",
+				claimed: "unverified",
+				evidence: [],
+				invalidQuotes: 0,
+				unanswered: true,
+			};
 	}
 	if (out.failedChunks === chunks.length)
 		return { ...out, status: "failed", detail: failures.join("; ").slice(0, 400) };

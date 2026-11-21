@@ -94,7 +94,7 @@ docker compose exec bumblebee node src/cli.ts status                # shows whic
 enabled: true
 minSeverity: medium        # AI findings below this go to the summary, not inline
 maxInline: 15              # optional cap on inline AI comments (off by default)
-exclude: ["**/generated/**"]
+exclude: ["vendor/**", "**/generated/**"]   # never reviewed or reported on (see below)
 ai: true
 pipeline: funnel           # funnel (default) | legacy
 checks: { design: true }
@@ -105,6 +105,15 @@ background: "Payments service; money is integer cents."
 Scope: general lint and type checking belong to the repo's own CI, not to Bumblebee. Bumblebee only runs analysis
 whose findings need triage and noise control: secrets, vulnerable dependencies, curated security rules (blocking),
 and zizmor for workflow security. actionlint (workflow lint) is off unless a repo turns it on.
+`exclude` is how to mark vendored, third-party, generated or reference-only code, so it produces no findings:
+- Excluded files get no AI review (OCR, the Opus hunter, design review), no focused checks, and no opengrep, osv,
+  zizmor or actionlint scan. Reviewers can still read them as context, and the verifier and hunter are told that a
+  caller that exists only in excluded code doesn't make a path common.
+- Secret scanning (betterleaks) still covers them: a secret committed in vendored code is still leaked, and `exclude`
+  is not a way around the gate.
+- Globs are matched against repo-root-relative paths: `*` doesn't cross `/`, `**` does, `?` is one character, and
+  `{a,b}` gives alternatives. `*.py` matches only at the root; use `**/*.py` for any depth.
+
 - `.bumblebee/review.md`: free-form review notes for this repo (system prompt).
 - `.bumblebee/learnings.md`: accepted learnings (maintained via the rolling `bumblebee/learnings` PR).
 - `.bumblebee/checks/*.md`: focused checks. See `docs/checks.md`.

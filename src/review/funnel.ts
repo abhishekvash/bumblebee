@@ -11,18 +11,18 @@ import type { Context } from "@earendil-works/chord/context";
 import { applyConsolidation, type ConsolidateOutcome, consolidate } from "../agents/consolidate.ts";
 import { type HuntOutcome, hunt } from "../agents/hunt.ts";
 import { type VerifyOutcome, verifyClaims } from "../agents/verify.ts";
+import { matchesAny } from "../config/repo-config.ts";
 import { commitMessages, prDiff } from "../git/workspace.ts";
 import { AnchorMap } from "../github/diff.ts";
 import { RetryLater } from "../models/admission.ts";
 import { ROLES } from "../models/index.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import type { ChecksOutcome } from "./checks.ts";
-import { type Finding, fingerprint, originKey, SEVERITY_RANK, type Severity } from "./finding.ts";
+import { type Finding, fingerprint, SEVERITY_RANK, type Severity } from "./finding.ts";
 import { type OcrReviewOutcome, ocrReview } from "./ocr-review.ts";
 import type { AiOutcome, Prepared } from "./pipeline.ts";
 import { scratchFor } from "./pipeline.ts";
-import { redactSecrets } from "./redact.ts";
-import type { FunnelRow, FunnelSummary } from "./render.ts";
+import { type FunnelRow, type FunnelSummary, sourceLabel } from "./render.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: runtime generics
 type RT = any;
@@ -41,8 +41,12 @@ const OCR_QUOTA_WAIT_MS = 30 * 60_000;
 /** Native OCR review of the delta. Memoized per task, so a rerun after a crash doesn't pay for it twice. */
 export async function ocrStage(runtime: RT, p: Prepared, context: Context): Promise<OcrReviewOutcome> {
 	const key = `ocr:${p.deltaFrom.slice(0, 12)}..${p.headSha.slice(0, 12)}`;
+	// OCR is told to skip excluded paths; a comment on one anyway is dropped (stored results stay raw)
+	const exclude = p.base.config.exclude;
+	const kept = (r: OcrReviewOutcome): OcrReviewOutcome =>
+		exclude.length ? { ...r, findings: r.findings.filter((f) => !matchesAny(f.path, exclude)) } : r;
 	const memo = (await runtime.memo(key, context)) as OcrReviewOutcome | undefined;
-	if (memo) return memo;
+	if (memo) return kept(memo);
 	const r = await ocrReview({
 		bin: "ocr",
 		worktree: p.worktree,
@@ -71,7 +75,7 @@ export async function ocrStage(runtime: RT, p: Prepared, context: Context): Prom
 		}
 	}
 	if (r.status !== "failed" && !r.quota) await runtime.memo(key, r, context);
-	return r;
+	return kept(r);
 }
 
 export function huntStage(runtime: RT, p: Prepared, pr: { title: string; body: string }, context: Context) {
@@ -88,6 +92,7 @@ export function huntStage(runtime: RT, p: Prepared, pr: { title: string; body: s
 			body: pr.body,
 			worktree: p.worktree,
 			...(p.base.reviewMd ? { reviewMd: p.base.reviewMd } : {}),
+			exclude: p.base.config.exclude,
 		},
 		context,
 	);
@@ -129,6 +134,7 @@ export function verifyStage(
 			worktree: p.worktree,
 			...(p.base.reviewMd ? { reviewMd: p.base.reviewMd } : {}),
 			...(p.base.learningsMd ? { learningsMd: p.base.learningsMd } : {}),
+			exclude: p.base.config.exclude,
 		},
 		context,
 	);
@@ -155,8 +161,11 @@ function similarTitles(a: string, b: string): boolean {
 	return shared / small.size >= 0.5;
 }
 
-/** At most this many hunter-only findings per review area (so a big PR isn't capped like a small one). */
-const HUNT_CAP_PER_AREA = 8;
+/**
+ * At most this many hunter-only findings per review area (so a big PR isn't capped like a small one), counted
+ * separately for findings with a checked quote and those without: a confirmed one never loses its slot to noise.
+ */
+const HUNT_CAP_PER_AREA = { confirmed: 16, unverified: 8 };
 
 /**
  * Apply verifier checks to stage-1 findings (rewrites keep the original fingerprint via meta.fpTitle) and add the
@@ -175,9 +184,23 @@ export function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null 
 			...(c.impact ? { impact: c.impact } : {}),
 			...(c.refutation ? { refutation: c.refutation } : {}),
 			...(c.duplicateOf ? { duplicateOf: c.duplicateOf } : {}),
+			...(c.trigger ? { trigger: c.trigger } : {}),
+			...(c.unanswered ? { unanswered: true } : {}),
+			// where the code that refutes the claim is, for the reason in words (the quote itself is not published)
+			...(c.status === "refuted" && c.evidence[0]
+				? { refutedAt: `${c.evidence[0].path}:${c.evidence[0].startLine}` }
+				: {}),
+			...(c.status === "unverified" && c.title ? { verifierTitle: true } : {}),
 			...(c.evidence[0] ? { quote: `${c.evidence[0].path}:${c.evidence[0].startLine} ${c.evidence[0].quote}` } : {}),
 		};
-		if (c.status !== "confirmed") return { ...f, ...(c.severity ? { severity: c.severity } : {}), meta };
+		// an unverified claim keeps its body, but takes the verifier's title (OCR's own "title" is its first sentence)
+		if (c.status !== "confirmed")
+			return {
+				...f,
+				...(c.severity ? { severity: c.severity } : {}),
+				...(c.status === "unverified" && c.title ? { title: c.title } : {}),
+				meta,
+			};
 		const { suggestion: _old, ...rest } = f;
 		const suggestion = c.suggestion !== undefined ? c.suggestion : f.suggestion;
 		return {
@@ -210,7 +233,7 @@ export function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null 
 		}
 		added.push(h);
 	}
-	// confirmed (quoted-evidence) hunter findings first, then by severity, so the cap drops the weakest
+	// confirmed first, then by severity, so each cap drops the weakest
 	added.sort(
 		(a, b) =>
 			Number(b.meta?.verify === "confirmed") - Number(a.meta?.verify === "confirmed") ||
@@ -218,10 +241,11 @@ export function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null 
 	);
 	const perArea = new Map<string, number>();
 	const kept = added.filter((f) => {
-		const k = String(f.meta?.areaId ?? f.meta?.area ?? "");
+		const kind = f.meta?.verify === "confirmed" ? "confirmed" : "unverified";
+		const k = `${kind}|${String(f.meta?.areaId ?? f.meta?.area ?? "")}`;
 		const n = perArea.get(k) ?? 0;
 		perArea.set(k, n + 1);
-		return n < HUNT_CAP_PER_AREA;
+		return n < HUNT_CAP_PER_AREA[kind];
 	});
 	return [...out, ...kept];
 }
@@ -297,35 +321,69 @@ export function funnelOutcome(ocr: OcrReviewOutcome | null, fw: FunnelWork): AiO
 	};
 }
 
-/** Summary data: counts, the review list (unverified, or confirmed below minSeverity), and refuted claims with quotes. */
-export function funnelSummary(findings: readonly Finding[], fw: FunnelWork, minSeverity: Severity): FunnelSummary {
-	const row = (f: Finding, note: string): FunnelRow => ({
+/** A refutation in words, pointing at the code that refutes the claim (the quote itself is not published). */
+function refutationWords(f: Finding): string {
+	const at = typeof f.meta?.refutedAt === "string" ? ` \`${f.meta.refutedAt}\`` : "";
+	switch (f.meta?.refutation) {
+		case "handled_at":
+			return `already handled${at ? ` at${at}` : ""}`;
+		case "not_a_defect":
+			return `intended behaviour${at ? `, see${at}` : ""}`;
+		default:
+			return `refuted${at ? `, see${at}` : ""}`;
+	}
+}
+
+/**
+ * Summary data: counts, and the funnel's non-inline findings in tiers. Only `review` (confirmed medium and above, and
+ * the hunter's rows) is shown in the PR; confirmed lows, unverified claims and linter rows, claims the verifier never
+ * titled, and refuted claims go to the check run.
+ */
+export function funnelSummary(
+	findings: readonly Finding[],
+	fw: FunnelWork,
+	minSeverity: Severity,
+	/** Fingerprints already in "Fix before merge" (an inline comment, or would-be-inline): not repeated in the lists. */
+	alreadyListed: ReadonlySet<string> = new Set(),
+): FunnelSummary {
+	const v = (f: Finding) => f.meta?.verify;
+	const row = (f: Finding, note?: string): FunnelRow => ({
 		title: f.title,
 		path: f.path,
 		line: f.startLine,
-		source: originKey(f.origin),
-		note,
+		severity: f.severity,
+		source: sourceLabel(f).replace(/^AI review \((.*)\)$/, "$1"),
+		verified: v(f) === "confirmed",
+		...(typeof f.meta?.rank === "number" ? { rank: f.meta.rank } : {}),
+		...(note ? { note } : {}),
 	});
-	const v = (f: Finding) => f.meta?.verify;
 	const placed = (f: Finding) => f.meta?.placement as string | undefined;
-	const review = findings
-		.filter(
-			(f) =>
-				!f.blocking &&
-				v(f) !== "refuted" &&
-				f.origin.kind !== "design" &&
-				(placed(f) === "summary" ||
-					(placed(f) === undefined &&
-						(v(f) === "unverified" ||
-							(v(f) === "confirmed" && SEVERITY_RANK[f.severity] < SEVERITY_RANK[minSeverity])))),
-		)
-		.map((f) => row(f, v(f) === "unverified" ? "unverified" : `${v(f) ?? "reported"}, ${f.severity}`));
-	const refuted = findings
-		.filter((f) => v(f) === "refuted")
-		// the quote is source text from the PR: redact credentials before it is published
-		.map((f) =>
-			row(f, `${String(f.meta?.refutation ?? "refuted")}: ${redactSecrets(String(f.meta?.quote ?? "")).slice(0, 160)}`),
-		);
+	const listed = findings.filter(
+		(f) =>
+			!f.blocking &&
+			v(f) !== "refuted" &&
+			!alreadyListed.has(fingerprint(f)) &&
+			f.origin.kind !== "design" &&
+			(placed(f) === "summary" ||
+				(placed(f) === undefined &&
+					(v(f) === "unverified" || (v(f) === "confirmed" && SEVERITY_RANK[f.severity] < SEVERITY_RANK[minSeverity])))),
+	);
+	const review: FunnelRow[] = [];
+	const minor: FunnelRow[] = [];
+	const unchecked: FunnelRow[] = [];
+	for (const f of listed) {
+		const hunter = f.origin.kind === "ai" && f.origin.reviewer === "hunt";
+		if (hunter) review.push(row(f, v(f) === "confirmed" ? undefined : "not verified"));
+		else if (f.origin.kind !== "scanner" && v(f) === "confirmed" && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.medium)
+			review.push(row(f));
+		// an unverified AI claim at high or critical is too costly to hide in the check run: listed, marked as such
+		else if (f.origin.kind === "ai" && v(f) === "unverified" && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.high)
+			review.push(row(f, f.meta?.verifierTitle === true ? "not verified" : "not checked by the verifier"));
+		// an AI claim the verifier gave no title: its "title" is the reviewer's first sentence, shown as a quote
+		else if (f.origin.kind === "ai" && v(f) === "unverified" && f.meta?.verifierTitle !== true) unchecked.push(row(f));
+		else minor.push(row(f, v(f) === "unverified" ? "unverified" : undefined));
+	}
+	const refuted = findings.filter((f) => v(f) === "refuted").map((f) => row(f, refutationWords(f)));
 	const checks = Object.values(fw.verify?.checks ?? {});
 	return {
 		...(fw.verify
@@ -335,6 +393,7 @@ export function funnelSummary(findings: readonly Finding[], fw: FunnelWork, minS
 		confirmed: checks.filter((c) => c.status === "confirmed").length,
 		unverified: checks.filter((c) => c.status === "unverified").length,
 		refutedCount: checks.filter((c) => c.status === "refuted").length,
+		unanswered: checks.filter((c) => c.unanswered).length,
 		hunted: fw.hunt?.findings.length ?? 0,
 		...(fw.hunt?.areas && fw.hunt.areas > 1 ? { huntAreas: fw.hunt.areas } : {}),
 		...(fw.hunt?.omitted?.length ? { notInPrompt: fw.hunt.omitted.length } : {}),
@@ -344,6 +403,8 @@ export function funnelSummary(findings: readonly Finding[], fw: FunnelWork, minS
 			? { consolidateFailed: fw.consolidate.detail ?? "failed" }
 			: {}),
 		review,
+		minor,
+		unchecked,
 		refuted,
 	};
 }

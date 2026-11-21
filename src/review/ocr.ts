@@ -4,6 +4,7 @@
  */
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
+import { ocrExcludeArg } from "../config/repo-config.ts";
 import { exec, tail } from "../scanners/types.ts";
 
 export type OcrPreview = {
@@ -34,7 +35,7 @@ export async function ocrPlan(a: {
 		await fs.writeFile(p, JSON.stringify({ rules: [] }));
 		common.push("--rule", p);
 	}
-	if (a.exclude.length) common.push("--exclude", a.exclude.join(","));
+	common.push(...ocrExcludeArg(a.exclude));
 	const sig = a.signal ? { signal: a.signal } : {};
 	const pv = await exec(a.bin, ["delegate", "preview", ...common], { cwd: a.worktree, timeoutMs: 120_000, ...sig });
 	a.signal?.throwIfAborted();

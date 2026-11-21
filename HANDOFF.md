@@ -86,6 +86,26 @@ never pi subagents or ad-hoc CLI runs.
 Product audit of the review output: `eval/results/self-review/audit-product.md` (verdicts for every backlog item,
 ranked product recommendations, a validated fix list of 17 items).
 
+## Review output (round 3 product changes, `plans/r3-product.md`)
+- Sticky summary: merge gate line (covers blocking scanners and checks only; AI is advisory), warnings, a count line,
+  then **Fix before merge** (live inline comments, would-be-inline findings, blocking findings, with links). Then
+  **Worth a look** (collapsed; confirmed medium+ and hunter rows, grouped by file, ≤25), Design (one folded line per
+  finding), Fixed/Possibly fixed, Scanners (blocking vs advisory), and the folded "How this review ran".
+- The check run holds the rest: list overflow, confirmed lows, unverified claims, linter rows, claims the verifier
+  never titled ("Sol said: …"), and refuted claims with the reason in words. Lists are cut only between rows.
+- One inline thread per finding (only consolidator merges share one). A suggestion is one-click only when
+  `review/suggestion.ts` says it fits the lines; otherwise it shows as a plain "Possible fix" block.
+- Verifier/hunter: existing vendored, unused, legacy and dev-only code the PR isn't about is `unusual` reach (the
+  PR's own new code, public API, framework-dispatched handlers and flagged features never are); a gate bypass is
+  `security`; `degraded × specific` is low. Hunter evidence reaches the consolidator like verified OCR.
+- Input coverage: no reviewer's diff is cut any more. `splitDiff` (review/diff-budget.ts) splits a diff that doesn't
+  fit a prompt at files, hunks, then lines, and the hunter, design, LLM focused checks (also every ast-grep match, in
+  batches of 200) and legacy aiReview run one conversation per part. Anything still not read (a failed stage, part
+  or chunk, unanswered claims) is named in the summary's "Not fully reviewed" warning. At this repo's size (~17k
+  lines, 8 areas) the hunter and design need no extra conversations; a focused check covering every file needs 7.
+- `exclude` (docs/setup.md) is the way to mark vendored or reference code; betterleaks still scans it. This repo has
+  no `.bumblebee/config.yml`; listing `src/checks/design/jev.py` there would remove the vendored-jev noise.
+
 ## Gotchas
 - Dev tools read `~/.pi/agent/auth.json` in place (`BB_CREDENTIALS`). Never copy credentials.
 - `.tools/` holds the macOS scanner binaries for local runs (`BB_TOOLS_DIR=$PWD/.tools`).

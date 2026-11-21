@@ -543,10 +543,30 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			// 3. publish: inline comments → threads → resolve fixed → summary → check
 			const pub = publisherFor(runtime, input, context);
 			const runId = `${input.generation}.${runtime.taskId}`;
-			const comments = agg.inline.map((g) => ({
-				fps: g.members.map((m) => m.fp),
-				comment: toReviewComment(g.anchor, renderComment(g, runId)),
-			}));
+			// the head text of each suggestion's lines, so a suggestion is offered only when it fits them
+			const { showFile } = await import("../../git/workspace.ts");
+			const blobs = new Map<string, Promise<string[] | undefined>>();
+			const headLines = (path: string) => {
+				if (!blobs.has(path))
+					blobs.set(
+						path,
+						showFile(p.mirror, p.headSha, path)
+							.then((t) => t?.split("\n"))
+							.catch(() => undefined),
+					);
+				return blobs.get(path)!;
+			};
+			const comments = await Promise.all(
+				agg.inline.map(async (g) => {
+					const f = g.members[0]!.finding;
+					const text = f.suggestion?.trim() && (f.side ?? "RIGHT") === "RIGHT" ? await headLines(f.path) : undefined;
+					const original = text?.slice(f.startLine - 1, f.endLine);
+					return {
+						fps: g.members.map((m) => m.fp),
+						comment: toReviewComment(g.anchor, renderComment(g, runId, original?.length ? original : undefined)),
+					};
+				}),
+			);
 			const { posted, rejected } = comments.length
 				? await pub.postComments(
 						input.headSha,
@@ -561,8 +581,17 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			if (await superseded(runtime, input, context)) return finishSuperseded(runtime, input, context);
 			const { owner, repo, number } = parsePrKey(input.pr);
 			const gh = s.dryRun ? null : s.github(input.installationId);
-			const threads =
-				gh && (posted.size > 0 || agg.fixed.length > 0) ? await gh.reviewThreads(owner, repo, number) : [];
+			// threads are needed to resolve fixed findings, and to leave threads the developer resolved out of "Fix before
+			// merge" (any open finding with a comment); the latter is presentation only, so a failed read isn't fatal
+			const needThreads = posted.size > 0 || agg.fixed.length > 0;
+			const commented = Object.values(ledger).some((e) => e.status === "open" && e.commentId !== null);
+			const threads = !gh
+				? []
+				: needThreads
+					? await gh.reviewThreads(owner, repo, number)
+					: commented
+						? await gh.reviewThreads(owner, repo, number).catch(() => [])
+						: [];
 			const threadByComment = new Map(threads.map((t) => [t.firstCommentId, t]));
 
 			// ledger update (findings this run + fixes)
@@ -621,24 +650,28 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 
 			const st = await runtime.snapshot(PrStateDoc, input.pr, context);
 			const reviewedShas = [...(st?.lastReviewedSha ? [st.lastReviewedSha] : []), input.headSha];
-			const summaryOnly = [
-				...agg.summaryOnly,
-				...agg.inline.flatMap((g) => g.members).filter((m) => rejectedFps.has(m.fp)),
-			];
 			const tokens = (w.ai?.tokens ?? 0) + (w.checks?.tokens ?? 0);
 			const usd = (w.ai?.usd ?? 0) + (w.checks?.usd ?? 0);
 			const shownInLists = allFindings.filter((f) => {
 				const st = ledger[fingerprint(f)]?.status;
 				return st !== "suppressed" && st !== "waived";
 			});
-			const fsum = w.funnel ? funnelSummary(shownInLists, w.funnel, p.base.config.minSeverity) : null;
-			const { summary, overflow } = renderSummary({
+			// a finding with an inline comment (or a would-be-inline one) is in "Fix before merge" already, even when this
+			// run placed it in the summary: never list it twice
+			const fixListed = new Set(
+				Object.values(nextLedger)
+					.filter((e) => e.status === "open" && (e.commentId !== null || e.inSummary))
+					.map((e) => e.fp),
+			);
+			const fsum = w.funnel ? funnelSummary(shownInLists, w.funnel, p.base.config.minSeverity, fixListed) : null;
+			const { summary, checkText } = renderSummary({
 				runId,
 				headSha: input.headSha,
+				pr: { owner, repo, number },
+				resolvedComments: new Set(threads.filter((t) => t.isResolved).map((t) => t.firstCommentId)),
 				gate,
 				scans,
 				posted: posted.size,
-				summaryOnly,
 				openEntries: Object.values(nextLedger).filter((e) => e.status === "open"),
 				fixedNow,
 				possiblyFixed,
@@ -668,12 +701,11 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					? { cost: { tokens, usd, models: w.ai?.models ?? [], fallbackUsed: !!w.ai?.fallbackUsed } }
 					: {}),
 				configErrors: p.base.configErrors,
-				hidden: agg.hidden,
 				reviewedShas,
 			});
 			if (await superseded(runtime, input, context)) return finishSuperseded(runtime, input, context);
 			await pub.upsertSummary(summary, `final.${input.generation}`);
-			const check = renderCheck(gate, scans, overflow);
+			const check = renderCheck(gate, scans, checkText);
 			if (w.checkRunId) await pub.completeCheck(w.checkRunId, gate.conclusion, check.title, check.summary, check.text);
 
 			await runtime.commit(async (tx: Tx) => {

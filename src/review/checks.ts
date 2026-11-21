@@ -5,6 +5,7 @@
  *   - otherwise the hits are handed to a fast-tier subagent that confirms/explains them (AI; never blocks).
  * Without `rule:` the subagent reviews the matching files against the check's instructions.
  */
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
@@ -16,7 +17,7 @@ import { exportBase, regularFiles } from "../scanners/export.ts";
 import { POLICIES } from "../scanners/policy.ts";
 import { exec } from "../scanners/types.ts";
 import { removeTree, toolDir } from "../tooluser.ts";
-import { fitDiff } from "./diff-budget.ts";
+import { splitDiff } from "./diff-budget.ts";
 import type { Finding, Severity } from "./finding.ts";
 
 export type ChecksOutcome = {
@@ -34,7 +35,7 @@ export type ChecksOutcome = {
 
 type SgMatch = {
 	file: string;
-	range: { start: { line: number }; end: { line: number } };
+	range: { start: { line: number; column?: number }; end: { line: number } };
 	/** The matched node's own text (ast-grep `text`): the baseline key, so an edit elsewhere on the line doesn't count. */
 	text?: string;
 	lines: string;
@@ -72,10 +73,31 @@ async function astGrep(
 	for (const m of parsed as SgMatch[])
 		if (typeof m?.file !== "string" || typeof m.range?.start?.line !== "number" || typeof m.lines !== "string")
 			return { error: "ast-grep: unexpected match shape" };
-	return parsed as SgMatch[];
+	// ast-grep scans files in parallel, so its output order changes from run to run: sort, so batches and prompts are
+	// the same on a rerun
+	const at = (m: SgMatch) => [m.file, m.range.start.line, m.range.start.column ?? 0, m.ruleId ?? ""] as const;
+	return (parsed as SgMatch[]).sort((x, y) => {
+		const [a, b] = [at(x), at(y)];
+		return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1] || a[2] - b[2] || a[3].localeCompare(b[3]);
+	});
 }
 
-const MAX_HITS_IN_PROMPT = 200;
+/** A short digest of a check job's input, for its durable key. */
+const jobKey = (job: { diff: string; hits: readonly SgMatch[] }) =>
+	createHash("sha256")
+		.update(job.diff)
+		.update("\0")
+		.update(
+			job.hits.map((h) => `${h.ruleId ?? ""}|${h.file}|${h.range.start.line}|${h.range.start.column ?? 0}`).join("\n"),
+		)
+		.digest("hex")
+		.slice(0, 12);
+
+/** Structural matches listed in one prompt; more are examined in further prompts. */
+const HITS_PER_PROMPT = 200;
+/** One check prompt's diff; the room a full match list takes is set aside when there are matches. */
+const CHECK_DIFF_BUDGET = 120_000;
+const HIT_LIST_BUDGET = 50_000;
 
 export async function runChecks(
 	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
@@ -217,60 +239,91 @@ export async function runChecks(
 			out.findings.push(...m.findings);
 			continue;
 		}
+		// every changed line and every structural match is examined: the diff is split into prompt-sized parts and
+		// the matches into batches, one conversation per (part, batch), instead of cutting either
 		const diff = await prDiff(a.mirror, a.from, a.head, files);
-		// PR-controlled excerpts go inside an <untrusted> block; the instruction stays outside it. Bounded: the list is
-		// capped and the diff budget shrinks by its size.
-		const shown = hits.slice(0, MAX_HITS_IN_PROMPT);
-		const hitList = shown
-			.map((h) => `- ${h.file}:${h.range.start.line + 1}: ${h.lines.trim().slice(0, 200)}`)
-			.join("\n");
-		const omittedHits = hits.length - shown.length;
-		const hitNote = hits.length
-			? `\n\nStructural matches to examine (confirm or reject each)${omittedHits ? `; ${omittedHits} more not listed, search the files for them` : ""}:\n${untrusted("ast-grep matches", hitList)}`
-			: "";
-		const r = await runSubagent(
-			runtime,
-			{
-				key: `check-${check.name}`,
-				tier: check.model === "deep" ? "main" : "check",
-				instructions: checkInstructions(check),
-				input:
-					reviewerInput({
-						title: a.title,
-						body: a.body,
-						files,
-						diff: fitDiff(diff, Math.max(20_000, 120_000 - hitNote.length)).text,
-					}) + hitNote,
-				worktree: a.worktree,
-				allowedPaths: new Set(files),
-				maxTurns: 20,
-			},
-			context,
-		);
-		if (r.status !== "done") {
-			fail(r.detail);
-			continue;
+		const parts = splitDiff(diff, hits.length ? CHECK_DIFF_BUDGET - HIT_LIST_BUDGET : CHECK_DIFF_BUDGET);
+		const jobs: { diff: string; hits: SgMatch[] }[] = [];
+		// each match once, with the part whose hunks show its line (else the first part holding its file, else part 1)
+		const homeOf = (h: SgMatch) => {
+			const line = h.range.start.line + 1;
+			const shows = parts.findIndex((x) => x.ranges[h.file]?.some(([a, b]) => line >= a && line <= b));
+			return shows >= 0
+				? shows
+				: Math.max(
+						0,
+						parts.findIndex((x) => x.paths.includes(h.file)),
+					);
+		};
+		const homes = hits.map(homeOf);
+		for (const [k, part] of parts.entries()) {
+			const own = hits.filter((_, i) => homes[i] === k);
+			for (let i = 0; i < Math.max(1, own.length); i += HITS_PER_PROMPT)
+				jobs.push({ diff: part.text, hits: own.slice(i, i + HITS_PER_PROMPT) });
 		}
 		const found: Finding[] = [];
-		for (const f of r.findings) {
-			found.push({
-				origin: { kind: "check", check: check.name, deterministic: false },
-				rule: check.name,
-				path: f.path,
-				startLine: f.startLine,
-				endLine: f.endLine,
-				severity: check.severity as Severity,
-				category: "check",
-				title: f.title,
-				body: f.body,
-				...(f.suggestion ? { suggestion: f.suggestion } : {}),
-				blocking: false,
-			});
+		const partFailures: string[] = [];
+		let tokens = 0;
+		let usd = 0;
+		for (const [j, job] of jobs.entries()) {
+			// PR-controlled excerpts go inside an <untrusted> block; the instruction stays outside it
+			const hitList = job.hits
+				.map((h) => `- ${h.file}:${h.range.start.line + 1}: ${h.lines.trim().slice(0, 200)}`)
+				.join("\n");
+			const hitNote = job.hits.length
+				? `\n\nStructural matches to examine (confirm or reject each):\n${untrusted("ast-grep matches", hitList)}`
+				: "";
+			const partNote =
+				jobs.length > 1
+					? `\n\nThis check's input is too large for one prompt, so it runs in ${jobs.length} parts; this is part ${j + 1}. Examine all of it.`
+					: "";
+			const r = await runSubagent(
+				runtime,
+				{
+					// keyed by the job's content (its diff and matches), not its position: a rerun that built different
+					// jobs must not get another job's memoized answer
+					key: `check-${check.name}-${jobKey(job)}`,
+					tier: check.model === "deep" ? "main" : "check",
+					instructions: checkInstructions(check),
+					input: reviewerInput({ title: a.title, body: a.body, files, diff: job.diff }) + hitNote + partNote,
+					worktree: a.worktree,
+					allowedPaths: new Set(files),
+					maxTurns: 20,
+				},
+				context,
+			);
+			if (r.status !== "done") {
+				partFailures.push(jobs.length > 1 ? `part ${j + 1}/${jobs.length}: ${r.detail}` : r.detail);
+				continue;
+			}
+			tokens += r.usage.tokens;
+			usd += r.usage.usd;
+			for (const f of r.findings) {
+				found.push({
+					origin: { kind: "check", check: check.name, deterministic: false },
+					rule: check.name,
+					path: f.path,
+					startLine: f.startLine,
+					endLine: f.endLine,
+					severity: check.severity as Severity,
+					category: "check",
+					title: f.title,
+					body: f.body,
+					...(f.suggestion ? { suggestion: f.suggestion } : {}),
+					blocking: false,
+				});
+			}
 		}
-		const ran = `${check.name} (${found.length} finding(s))`;
-		await runtime.memo(memoKey, { findings: found, tokens: r.usage.tokens, usd: r.usage.usd, ran }, context);
-		out.tokens += r.usage.tokens;
-		out.usd += r.usage.usd;
+		out.tokens += tokens;
+		out.usd += usd;
+		if (partFailures.length) {
+			// what the finished parts found still counts; the check is reported failed (not memoized, so it reruns)
+			fail(partFailures.join("; ").slice(0, 400));
+			out.findings.push(...found);
+			continue;
+		}
+		const ran = `${check.name} (${found.length} finding(s)${jobs.length > 1 ? `, ${jobs.length} parts` : ""})`;
+		await runtime.memo(memoKey, { findings: found, tokens, usd, ran }, context);
 		out.ran.push(ran);
 		out.ranOrigins.push(`check:${check.name}`);
 		out.findings.push(...found);
