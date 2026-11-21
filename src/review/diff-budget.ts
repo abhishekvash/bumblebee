@@ -31,9 +31,10 @@ function unquote(p: string): string {
 
 /** The new path of a section, from its `+++` line (or `---` for deletions), else its header. */
 function pathOf(part: string): string {
-	const plus = /\n\+\+\+ (?:b\/)?(.+)\n/.exec(part)?.[1];
+	// Git ends a ---/+++ name that contains a space with a TAB
+	const plus = /\n\+\+\+ (?:b\/)?(.+)\n/.exec(part)?.[1]?.replace(/\t$/, "");
 	if (plus && plus !== "/dev/null") return unquote(plus.replace(/^"b\//, '"'));
-	const minus = /\n--- (?:a\/)?(.+)\n/.exec(part)?.[1];
+	const minus = /\n--- (?:a\/)?(.+)\n/.exec(part)?.[1]?.replace(/\t$/, "");
 	if (minus && minus !== "/dev/null") return unquote(minus.replace(/^"a\//, '"'));
 	const head = /^diff --git (?:a\/(.+?)|"a\/(.+?)") (?:b\/(.+)|"b\/(.+)")$/m.exec(part);
 	return head ? unquote(head[3] ?? `"${head[4]}"`) : "?";
@@ -90,7 +91,26 @@ export function fitDiff(diff: string, budget: number): FittedDiff {
 }
 
 /** One prompt-sized part of a diff and the files it holds. */
-export type DiffPart = { text: string; paths: string[] };
+/**
+ * One prompt-sized part of a diff and the files it holds. `ranges`: per path, the new-file line ranges its hunks in
+ * this part cover (from their `@@` headers), so a line can be matched to the part that shows it.
+ */
+export type DiffPart = { text: string; paths: string[]; ranges: Record<string, [number, number][]> };
+
+const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
+
+/** New-file line ranges of the hunks in `text`. */
+function newRanges(text: string): [number, number][] {
+	const out: [number, number][] = [];
+	for (const line of text.split("\n")) {
+		const m = HUNK.exec(line);
+		if (!m) continue;
+		const start = Number(m[3]);
+		const count = m[4] === undefined ? 1 : Number(m[4]);
+		if (count > 0) out.push([start, start + count - 1]);
+	}
+	return out;
+}
 
 /** A file section split at hunk boundaries (a hunk too big alone at line boundaries), each piece with the header. */
 function pieces(sec: { path: string; text: string }, budget: number): string[] {
@@ -115,18 +135,51 @@ function pieces(sec: { path: string; text: string }, budget: number): string[] {
 			cur += h;
 			continue;
 		}
-		// one hunk larger than a whole prompt: split its lines; each continuation names the hunk it belongs to
+		// one hunk larger than a whole prompt: split its lines. Each part gets a correct header of its own (old and new
+		// start lines and counts), so line numbers counted from it stay right
 		flush();
 		const [at, ...lines] = h.replace(/\n$/, "").split("\n");
-		let part = `${at}\n`;
-		for (const l of lines) {
-			if (part.length + l.length + 1 > room) {
-				out.push(header + part);
-				part = `${at} (continued: the same hunk, later lines)\n`;
-			}
-			part += `${l}\n`;
+		const m = HUNK.exec(at!);
+		if (!m) {
+			out.push(header + h);
+			continue;
 		}
-		out.push(header + part);
+		const [oldStart, newStart, context] = [Number(m[1]), Number(m[3]), m[5] ?? ""];
+		let oldSeen = 0;
+		let newSeen = 0;
+		let body: string[] = [];
+		let size = 0;
+		let first = true;
+		const emit = () => {
+			if (body.length === 0) return;
+			let oldCount = 0;
+			let newCount = 0;
+			for (const l of body) {
+				if (l.startsWith("\\")) continue; // "\ No newline at end of file"
+				if (l.startsWith("-")) oldCount++;
+				else if (l.startsWith("+")) newCount++;
+				else {
+					oldCount++;
+					newCount++;
+				}
+			}
+			const o = oldStart === 0 && oldCount === 0 && oldSeen === 0 ? 0 : oldStart + oldSeen;
+			const n = newStart === 0 && newCount === 0 && newSeen === 0 ? 0 : newStart + newSeen;
+			const head = `@@ -${o},${oldCount} +${n},${newCount} @@${first ? context : " (continued: the same hunk, later lines)"}`;
+			out.push(`${header}${head}\n${body.join("\n")}\n`);
+			oldSeen += oldCount;
+			newSeen += newCount;
+			body = [];
+			size = 0;
+			first = false;
+		};
+		for (const l of lines) {
+			// never emit a part with no lines; a single line longer than a part stays whole (that part is over budget)
+			if (body.length > 0 && size + l.length + 1 > room) emit();
+			body.push(l);
+			size += l.length + 1;
+		}
+		emit();
 	}
 	flush();
 	return out;
@@ -138,21 +191,24 @@ function pieces(sec: { path: string; text: string }, budget: number): string[] {
  * conversation per part means every changed line is read, instead of being cut or left to "read it with the tools".
  */
 export function splitDiff(diff: string, budget: number): DiffPart[] {
-	if (diff.length <= budget) return [{ text: diff, paths: sections(diff).map((s) => s.path) }];
 	const parts: DiffPart[] = [];
 	let text = "";
 	let paths: string[] = [];
+	let ranges: Record<string, [number, number][]> = {};
 	const flush = () => {
-		if (text) parts.push({ text, paths: [...new Set(paths)] });
+		if (text) parts.push({ text, paths: [...new Set(paths)], ranges });
 		text = "";
 		paths = [];
+		ranges = {};
 	};
 	for (const sec of sections(diff))
-		for (const piece of pieces(sec, budget)) {
+		for (const piece of diff.length <= budget ? [sec.text] : pieces(sec, budget)) {
 			if (text.length + piece.length > budget) flush();
 			text += piece;
 			paths.push(sec.path);
+			ranges[sec.path] = [...(ranges[sec.path] ?? []), ...newRanges(piece)];
 		}
 	flush();
+	if (parts.length === 0) parts.push({ text: diff, paths: [], ranges: {} });
 	return parts;
 }
