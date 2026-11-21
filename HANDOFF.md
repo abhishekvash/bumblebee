@@ -4,7 +4,7 @@ Read this first when picking the work up again. Plan: `PLAN.md` (approved). Resu
 Ops: `docs/setup.md`, `docs/scanners.md`, `docs/checks.md`.
 
 ## State
-- Everything is on `main`. There are no other branches or worktrees. Typecheck (`npx tsc --noEmit`) and lint
+- Everything is on `main`. Round-3 worker branches (`abhishekvash/r3-fixes`, `abhishekvash/r3-product`) are merged. Typecheck (`npx tsc --noEmit`) and lint
   (`npx biome check src`) are clean.
 - Scanners, OCR, ast-grep, rg and jev.py run as the low-privilege `bbtool` user in the container, through the setuid
   helper `bb-runas` (`deploy/bb-runas.c`, `src/tooluser.ts`, docs/setup.md "Tool user"). The server checks at startup
@@ -63,6 +63,15 @@ independent concerns get a nudge to stack. Stacked PRs read their config from th
   vendor/, plans/, rules/osv-probe/ and the lockfile.
 
 ## Open items
+0. **Round 3 (2026-11-21): done and merged.** Product audit `eval/results/self-review/audit-product.md` →
+   17 code fixes (`plans/r3-fixes.md`, reviewed: `r3-fixes-review.md`), product changes (`plans/r3-product.md`,
+   reviewed twice: `r3-product-review.md`, `r3-product-review2.md`). fallow, ruff and hadolint removed (0 actionable
+   findings in every run). Rule from the user: filtering findings is fine; not reading part of the change because of
+   a size limit is not, so diffs are split (`splitDiff`), never cut, and anything unread is named in the summary.
+   **Next round: one review plan per PR.** Split the PR once into areas sized to the smallest prompt budget, shared
+   by OCR, hunter, design and LLM checks (replacing each stage's own splitting); verifier, consolidator, gate, ledger
+   and render stay whole-PR; one cross-area pass for bugs spanning areas; decide part caps/parallelism there
+   (open M3 in `r3-product-review2.md`). Retire the legacy pipeline if nothing needs it.
 1. **Second self-review triage: done** (2026-11-21). Fixed every real inline finding and the mediums that touch
    security, the gate, durability and publishing (see `git log` from "Publishing/replies" onward). The rest of the
    ~112 confirmed mediums and ~83 lows (performance, edge cases, prompt wording) are not done; they're in
