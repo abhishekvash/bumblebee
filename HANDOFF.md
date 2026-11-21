@@ -81,7 +81,11 @@ independent concerns get a nudge to stack. Stacked PRs read their config from th
 
 ## How we review changes now
 No more Bumblebee self-review runs (cost, rate limits). Changes are reviewed by a separate Opus agent reading the diff
-and the code.
+and the code. Worker agents (audits, fixers, reviewers) always run as Orca workers (`orca orchestration worker-start`),
+never pi subagents or ad-hoc CLI runs.
+
+Product audit of the review output: `eval/results/self-review/audit-product.md` (verdicts for every backlog item,
+ranked product recommendations, a validated fix list of 17 items).
 
 ## Gotchas
 - Dev tools read `~/.pi/agent/auth.json` in place (`BB_CREDENTIALS`). Never copy credentials.
