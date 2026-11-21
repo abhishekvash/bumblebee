@@ -340,15 +340,17 @@ function refutationWords(f: Finding): string {
  * titled, and refuted claims go to the check run.
  */
 export function funnelSummary(findings: readonly Finding[], fw: FunnelWork, minSeverity: Severity): FunnelSummary {
+	const v = (f: Finding) => f.meta?.verify;
 	const row = (f: Finding, note?: string): FunnelRow => ({
 		title: f.title,
 		path: f.path,
 		line: f.startLine,
 		severity: f.severity,
 		source: sourceLabel(f).replace(/^AI review \((.*)\)$/, "$1"),
+		verified: v(f) === "confirmed",
+		...(typeof f.meta?.rank === "number" ? { rank: f.meta.rank } : {}),
 		...(note ? { note } : {}),
 	});
-	const v = (f: Finding) => f.meta?.verify;
 	const placed = (f: Finding) => f.meta?.placement as string | undefined;
 	const listed = findings.filter(
 		(f) =>
@@ -367,6 +369,9 @@ export function funnelSummary(findings: readonly Finding[], fw: FunnelWork, minS
 		if (hunter) review.push(row(f, v(f) === "confirmed" ? undefined : "not verified"));
 		else if (f.origin.kind !== "scanner" && v(f) === "confirmed" && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.medium)
 			review.push(row(f));
+		// an unverified AI claim at high or critical is too costly to hide in the check run: listed, marked as such
+		else if (f.origin.kind === "ai" && v(f) === "unverified" && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.high)
+			review.push(row(f, f.meta?.verifierTitle === true ? "not verified" : "not checked by the verifier"));
 		// an AI claim the verifier gave no title: its "title" is the reviewer's first sentence, shown as a quote
 		else if (f.origin.kind === "ai" && v(f) === "unverified" && f.meta?.verifierTitle !== true) unchecked.push(row(f));
 		else minor.push(row(f, v(f) === "unverified" ? "unverified" : undefined));

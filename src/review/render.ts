@@ -115,7 +115,18 @@ export function renderComment(group: CommentGroup, runId: string, original?: rea
 }
 
 /** One row of the funnel's lists. `note`: a short remark (verdict, "not verified", a refutation reason in words). */
-export type FunnelRow = { title: string; path: string; line: number; severity: string; source: string; note?: string };
+export type FunnelRow = {
+	title: string;
+	path: string;
+	line: number;
+	severity: string;
+	source: string;
+	/** Confirmed with checked quotes (verifier or hunter). */
+	verified?: boolean;
+	/** The consolidator's rank (1 = most important), when it ranked the finding. */
+	rank?: number;
+	note?: string;
+};
 export type FunnelSummary = {
 	verifyStatus?: string;
 	verifyDetail?: string;
@@ -193,6 +204,18 @@ function byFile(rows: readonly FunnelRow[]): FunnelRow[] {
 			worst.get(b.path)! - worst.get(a.path)! ||
 			a.path.localeCompare(b.path) ||
 			rank(b.severity) - rank(a.severity) ||
+			a.line - b.line,
+	);
+}
+
+/** Rows by importance, for choosing which to show: severity, then verified, then the consolidator's rank. */
+function byImportance(rows: readonly FunnelRow[]): FunnelRow[] {
+	return [...rows].sort(
+		(a, b) =>
+			rank(b.severity) - rank(a.severity) ||
+			Number(!!b.verified) - Number(!!a.verified) ||
+			(a.rank ?? 999) - (b.rank ?? 999) ||
+			a.path.localeCompare(b.path) ||
 			a.line - b.line,
 	);
 }
@@ -366,16 +389,17 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 			"",
 		);
 
-	const worth = byFile(d?.review ?? []);
+	// choose the most important rows first, then group the chosen ones by file for display
+	const worth = byImportance(d?.review ?? []);
 	const worthFit = fitRows(worth, WORTH_ROWS, budget, (xs, more) =>
-		[...groupedLines(xs), ...(more ? ["", MORE(more)] : [])].join("\n"),
+		[...groupedLines(byFile(xs)), ...(more ? ["", MORE(more)] : [])].join("\n"),
 	);
 	budget -= worthFit.text.length;
 	if (worth.length > worthFit.shown)
 		check.push(
 			`## Worth a look: the rest (${worth.length - worthFit.shown})`,
 			"",
-			...groupedLines(worth.slice(worthFit.shown)),
+			...groupedLines(byFile(worth.slice(worthFit.shown))),
 			"",
 		);
 	if (d?.minor.length)
