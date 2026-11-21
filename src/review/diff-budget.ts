@@ -88,3 +88,71 @@ export function fitDiff(diff: string, budget: number): FittedDiff {
 		omitted,
 	};
 }
+
+/** One prompt-sized part of a diff and the files it holds. */
+export type DiffPart = { text: string; paths: string[] };
+
+/** A file section split at hunk boundaries (a hunk too big alone at line boundaries), each piece with the header. */
+function pieces(sec: { path: string; text: string }, budget: number): string[] {
+	if (sec.text.length <= budget) return [sec.text];
+	const firstHunk = sec.text.search(/^@@ /m);
+	if (firstHunk < 0) return [sec.text]; // a binary or mode-only section can't be split; it is small in practice
+	const header = sec.text.slice(0, firstHunk);
+	const room = Math.max(1000, budget - header.length - 200);
+	const hunks = sec.text
+		.slice(firstHunk)
+		.split(/\n(?=@@ )/)
+		.map((h) => (h.endsWith("\n") ? h : `${h}\n`));
+	const out: string[] = [];
+	let cur = "";
+	const flush = () => {
+		if (cur) out.push(header + cur);
+		cur = "";
+	};
+	for (const h of hunks) {
+		if (h.length <= room) {
+			if (cur.length + h.length > room) flush();
+			cur += h;
+			continue;
+		}
+		// one hunk larger than a whole prompt: split its lines; each continuation names the hunk it belongs to
+		flush();
+		const [at, ...lines] = h.replace(/\n$/, "").split("\n");
+		let part = `${at}\n`;
+		for (const l of lines) {
+			if (part.length + l.length + 1 > room) {
+				out.push(header + part);
+				part = `${at} (continued: the same hunk, later lines)\n`;
+			}
+			part += `${l}\n`;
+		}
+		out.push(header + part);
+	}
+	flush();
+	return out;
+}
+
+/**
+ * Split a diff into parts that each fit `budget`, losing nothing: whole file sections are packed in order, a file too
+ * big for one part is split at hunks (a huge hunk at lines), and every part repeats its file headers. One reviewer
+ * conversation per part means every changed line is read, instead of being cut or left to "read it with the tools".
+ */
+export function splitDiff(diff: string, budget: number): DiffPart[] {
+	if (diff.length <= budget) return [{ text: diff, paths: sections(diff).map((s) => s.path) }];
+	const parts: DiffPart[] = [];
+	let text = "";
+	let paths: string[] = [];
+	const flush = () => {
+		if (text) parts.push({ text, paths: [...new Set(paths)] });
+		text = "";
+		paths = [];
+	};
+	for (const sec of sections(diff))
+		for (const piece of pieces(sec, budget)) {
+			if (text.length + piece.length > budget) flush();
+			text += piece;
+			paths.push(sec.path);
+		}
+	flush();
+	return parts;
+}

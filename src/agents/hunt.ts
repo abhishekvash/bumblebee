@@ -8,7 +8,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
-import { fitDiff } from "../review/diff-budget.ts";
+import { splitDiff } from "../review/diff-budget.ts";
 import type { Finding } from "../review/finding.ts";
 import {
 	checkQuotes,
@@ -188,11 +188,27 @@ export async function hunt(
 		usd: 0,
 		conversations: [],
 	};
-	const parts: HuntArea[] = a.areas
+	const areas: HuntArea[] = a.areas
 		? a.areas.filter((x) => x.paths.length > 0)
 		: [{ name: "the whole change", paths: [...a.changedPaths] }];
-	if (parts.length === 0) return { ...out, status: "skipped", detail: "no reviewable changed files" };
-	const changed = new Set(parts.flatMap((x) => x.paths));
+	if (areas.length === 0) return { ...out, status: "skipped", detail: "no reviewable changed files" };
+	const changed = new Set(areas.flatMap((x) => x.paths));
+	// every changed line is read: an area whose diff doesn't fit one prompt is reviewed in several parts (split at
+	// files, then hunks), one conversation each, instead of leaving files to "read them with the tools"
+	type Part = HuntArea & { diff: string; areaId: number; areaName: string; of: number };
+	const parts: Part[] = [];
+	for (const [ai, area] of areas.entries()) {
+		const split = splitDiff(await a.diffFor(area.paths), DIFF_BUDGET);
+		for (const [k, d] of split.entries())
+			parts.push({
+				name: split.length > 1 ? `${area.name} (part ${k + 1} of ${split.length})` : area.name,
+				paths: d.paths.length ? d.paths : area.paths,
+				diff: d.text,
+				areaId: ai,
+				areaName: area.name,
+				of: split.length,
+			});
+	}
 	const failures: string[] = [];
 	out.areas = parts.length;
 	out.omitted = [];
@@ -200,12 +216,9 @@ export async function hunt(
 		INSTRUCTIONS + (a.reviewMd ? `\n\n## Repository review notes (maintained by the team)\n${a.reviewMd.trim()}` : "");
 	const commits = a.commits ? await a.commits().catch(() => "") : "";
 	await pool(parts, HUNT_PARALLEL, runArea);
-	async function runArea(area: HuntArea, i: number): Promise<void> {
+	async function runArea(area: Part, i: number): Promise<void> {
 		{
 			const paths = area.paths;
-			// always the delta diff of this area's (filtered) paths, also for a single area
-			const fitted = fitDiff(await a.diffFor(paths), DIFF_BUDGET);
-			out.omitted!.push(...fitted.omitted);
 			// area names are built from PR paths: both are data, so they go inside untrusted blocks
 			const others = parts
 				.filter((_, j) => j !== i)
@@ -223,7 +236,10 @@ export async function hunt(
 				untrusted("pr.body", a.body.slice(0, 8000)),
 				commits ? `Commit messages of the reviewed commits:\n${untrusted("commits", commits)}` : "",
 				excludeHint(a.exclude),
-				untrusted("diff", fitted.text),
+				area.of > 1
+					? "This area's diff is too large for one prompt, so it is split into parts reviewed separately; yours is the part below. Review every line of it; other parts of the same files are reviewed by others, but read them whenever your part depends on them."
+					: "",
+				untrusted("diff", area.diff),
 			]
 				.filter(Boolean)
 				.join("\n\n");
@@ -285,9 +301,9 @@ export async function hunt(
 						trigger: f.trigger,
 						// the checked quote, in the verifier's format: the consolidator weighs it like verified OCR evidence
 						...(quoted ? { quote: `${quoted.path}:${quoted.startLine} ${quoted.quote}` } : {}),
-						area: area.name,
+						area: area.areaName,
 						// unique per area (names repeat when a big directory is split): the funnel's per-area cap uses it
-						areaId: i,
+						areaId: area.areaId,
 					},
 				});
 			}
