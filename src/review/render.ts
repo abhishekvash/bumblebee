@@ -102,10 +102,9 @@ export function renderComment(group: CommentGroup, runId: string, original?: rea
 			lines.push("", "Possible fix:", "", fence, text, fence);
 		}
 	}
-	if (rest.length > 0) {
-		lines.push("", `Also in this hunk (${rest.length}):`);
-		for (const m of rest) lines.push(`- L${m.finding.startLine}: ${clean(m.finding.title)}`);
-	}
+	// a thread holds one finding (aggregate); should one ever carry more, each gets its own explanation
+	for (const m of rest)
+		lines.push("", `#### ${ICON[m.finding.severity] ?? ""} ${clean(m.finding.title)}`, "", clean(m.finding.body));
 	lines.push(
 		"",
 		`<sub>${originLabel(first!)} · \`${f.rule}\` · fp ${group.members.map((m) => `\`${m.fp}\``).join(" ")}${isDeterministic(f) ? "" : " · reply to discuss or mark false positive"}</sub>`,
