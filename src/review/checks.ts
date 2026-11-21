@@ -35,6 +35,8 @@ export type ChecksOutcome = {
 type SgMatch = {
 	file: string;
 	range: { start: { line: number }; end: { line: number } };
+	/** The matched node's own text (ast-grep `text`): the baseline key, so an edit elsewhere on the line doesn't count. */
+	text?: string;
 	lines: string;
 	ruleId?: string;
 	message?: string;
@@ -276,5 +278,5 @@ export async function runChecks(
 	return out;
 }
 
-/** Baseline key of an ast-grep hit: rule + file + normalized matched text (line-shift stable). */
-const hitKey = (h: SgMatch) => `${h.ruleId ?? ""}|${h.file}|${h.lines.replace(/\s+/g, " ").trim()}`;
+/** Baseline key of an ast-grep hit: rule + file + normalized matched node text (line-shift stable). */
+const hitKey = (h: SgMatch) => `${h.ruleId ?? ""}|${h.file}|${(h.text ?? h.lines).replace(/\s+/g, " ").trim()}`;

@@ -142,6 +142,9 @@ export const ruff = advisory(
 			"json",
 			"--no-cache",
 			"--exit-zero",
+			// ignore files come from the checkout (the PR can edit .gitignore): never let them hide a changed file
+			"--no-respect-gitignore",
+			"--no-force-exclude",
 			...(cfg !== undefined ? ["--config", await writeTmp(ctx, root, "ruff.toml", cfg)] : ["--isolated"]),
 			"--",
 			...files,
