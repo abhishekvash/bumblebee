@@ -140,6 +140,8 @@ export type FunnelSummary = {
 	notInPrompt?: number;
 	merged: number;
 	consolidateFailed?: string;
+	/** Claims no verifier chunk answered (a failed chunk, or ids left out). */
+	unanswered?: number;
 	/** Shown in the PR ("Worth a look"): confirmed medium and above, and the hunter's rows. */
 	review: readonly FunnelRow[];
 	/** Check run only: confirmed lows, unverified claims with a verifier title, linter rows. */
@@ -341,13 +343,21 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	if (s.gate.waived.length)
 		head.push("", "**Waivers**", ...s.gate.waived.map((w) => `- \`${w.fp}\` waived by @${w.by}: ${clean(w.reason)}`));
 
+	// coverage: anything a reviewer was meant to read and didn't (a failed stage, part or chunk, a provider or spend
+	// limit) is named here, never silent. Excluded and generated files are skipped on purpose (listed in the telemetry).
+	const coverage: string[] = [];
+	if (s.ai.status === "failed") coverage.push(`the AI review failed${s.ai.detail ? ` (${clean(s.ai.detail)})` : ""}`);
+	else if (s.ai.status === "done" && s.ai.detail) coverage.push(`AI review incomplete: ${clean(s.ai.detail)}`);
+	if (d && (d.verifyStatus === "failed" || d.verifyStatus === "partial") && !s.ai.detail?.includes("verifier"))
+		coverage.push(`Opus verifier ${d.verifyStatus}: ${clean(d.verifyDetail ?? "")}`);
+	if (d?.unanswered)
+		coverage.push(`${d.unanswered} claim(s) the Opus verifier didn't answer (listed in the check run)`);
+	if (s.checks?.failed.length)
+		coverage.push(`focused check(s) that didn't complete: ${s.checks.failed.map(clean).join(", ")}`);
+	if (s.design && (s.design.status === "failed" || s.design.status === "degraded"))
+		coverage.push(`design review ${s.design.status}${s.design.detail ? `: ${clean(s.design.detail)}` : ""}`);
 	const warnings: string[] = [];
-	if (s.ai.status === "failed") warnings.push(`> ⚠️ AI review failed${s.ai.detail ? `: ${clean(s.ai.detail)}` : ""}`);
-	else if (s.ai.status === "done" && s.ai.detail) warnings.push(`> ⚠️ AI review: ${clean(s.ai.detail)}`);
-	if (d && (d.verifyStatus === "failed" || d.verifyStatus === "partial"))
-		warnings.push(
-			`> ⚠️ Opus verifier ${d.verifyStatus}; the claims it couldn't check are listed in the check run: ${clean(d.verifyDetail ?? "")}`,
-		);
+	if (coverage.length) warnings.push(`> ⚠️ **Not fully reviewed:** ${coverage.join("; ")}`);
 	if (d?.consolidateFailed)
 		warnings.push(`> ⚠️ Opus consolidation failed; findings placed by severity: ${clean(d.consolidateFailed)}`);
 	if (s.checks?.failed.length) warnings.push(`> ⚠️ Focused check(s) failed: ${s.checks.failed.map(clean).join(", ")}`);
@@ -391,7 +401,11 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	if (s.skippedFiles?.length) {
 		const shown = s.skippedFiles.slice(0, 50).map((f) => `  - ${code(f)}`);
 		const more = s.skippedFiles.length > 50 ? [`  - …+${s.skippedFiles.length - 50} more`] : [];
-		ran.push(`- Not AI-reviewed: ${s.skippedFiles.length} generated, lock or build file(s)`, ...shown, ...more);
+		ran.push(
+			`- Not AI-reviewed: ${s.skippedFiles.length} generated, lock, build or excluded file(s), skipped on purpose`,
+			...shown,
+			...more,
+		);
 	}
 	if (d?.claims)
 		ran.push(
@@ -407,6 +421,11 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 		);
 	if (d?.merged) ran.push(`- ${d.merged} duplicate finding(s) merged across reviewers.`);
 	if (s.checks?.ran.length) ran.push(`- Focused checks: ${s.checks.ran.map((c) => `✅ ${clean(c)}`).join(", ")}`);
+	ran.push(
+		coverage.length
+			? `- Coverage: not fully reviewed:\n${coverage.map((c) => `  - ${c}`).join("\n")}`
+			: "- Coverage: every reviewable changed line was read by the reviewers that ran.",
+	);
 	ran.push(`- ${s.posted} new inline comment(s) this run.`);
 	if (s.cost)
 		ran.push(

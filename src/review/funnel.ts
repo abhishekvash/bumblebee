@@ -393,6 +393,7 @@ export function funnelSummary(
 		confirmed: checks.filter((c) => c.status === "confirmed").length,
 		unverified: checks.filter((c) => c.status === "unverified").length,
 		refutedCount: checks.filter((c) => c.status === "refuted").length,
+		unanswered: checks.filter((c) => c.unanswered).length,
 		hunted: fw.hunt?.findings.length ?? 0,
 		...(fw.hunt?.areas && fw.hunt.areas > 1 ? { huntAreas: fw.hunt.areas } : {}),
 		...(fw.hunt?.omitted?.length ? { notInPrompt: fw.hunt.omitted.length } : {}),
