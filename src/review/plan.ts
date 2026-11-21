@@ -15,7 +15,7 @@ import type { ImportGraph } from "../atlas/structure.ts";
 import { type CheckDef, matchesAny } from "../config/repo-config.ts";
 import { prDiff } from "../git/workspace.ts";
 import { type FileWeight, fileWeights, generatedByHeader, isSkippable, type PlanFile, planAreas } from "./areas.ts";
-import { newRanges, sections, splitDiff } from "./diff-budget.ts";
+import { newRanges, sections, splitDiff, unquote } from "./diff-budget.ts";
 
 export const PLAN_VERSION = 1;
 /** The consolidator's prompt budget (rendered findings); the cost model uses it too. */
@@ -134,6 +134,34 @@ function areaDiff(mirror: string, head: string, area: PlanArea): Promise<string>
 function ownPath(area: PlanArea, path: string): string | undefined {
 	if (area.paths.includes(path)) return path;
 	return Object.entries(area.renamedFrom).find(([, old]) => old === path)?.[0];
+}
+
+/**
+ * The area paths a diff section covers, decided from the area's known paths rather than by parsing alone:
+ *   - its parsed path (a rename's old path means its new path);
+ *   - both sides of a rename git paired in this (pathspec-limited) diff but not in the whole-range inventory: past
+ *     `diff.renameLimit`, a moved-and-edited file is `D old` + `A new` in the inventory but `R old → new` here;
+ *   - for a header-only section (binary, mode-only, empty file, pure rename) the `diff --git` header matched against
+ *     the known paths, since a path containing " b/" makes the header ambiguous to a regex.
+ */
+export function sectionPaths(area: PlanArea, sec: { path: string; text: string }): string[] {
+	const out = new Set<string>();
+	const add = (p: string | undefined) => {
+		const own = p === undefined ? undefined : ownPath(area, p);
+		if (own) out.add(own);
+	};
+	add(sec.path);
+	const header = sec.text.slice(0, Math.max(0, sec.text.search(/^(@@ |--- |Binary files )/m)) || sec.text.length);
+	for (const m of header.matchAll(/^rename (?:from|to) (.+)$/gm)) add(unquote(m[1]!));
+	if (out.size === 0) {
+		const first = sec.text.split("\n", 1)[0] ?? "";
+		const known = [...area.paths, ...Object.values(area.renamedFrom)];
+		const exact = known.filter((q) => first === `diff --git a/${q} b/${q}`);
+		// a pure rename's header names both paths: old after "a/", new after " b/"
+		const loose = known.filter((q) => first.startsWith(`diff --git a/${q} b/`) || first.endsWith(` b/${q}`));
+		for (const q of exact.length ? exact : loose) add(q);
+	}
+	return [...out];
 }
 
 export type PlanInput = {
@@ -255,10 +283,11 @@ export async function buildPlan(i: PlanInput): Promise<ReviewPlan> {
 		const parts = splitDiff(await areaDiff(i.mirror, i.head, area), budget);
 		for (const [k, part] of parts.entries()) {
 			const paths: string[] = [];
-			for (const p of part.paths) {
-				const own = ownPath(area, p);
-				if (!own) throw new Error(`review plan: a diff section of area "${area.name}" has an unexpected path: ${p}`);
-				if (!paths.includes(own)) paths.push(own);
+			for (const sec of sections(part.text)) {
+				const own = sectionPaths(area, sec);
+				if (own.length === 0)
+					throw new Error(`review plan: a diff section of area "${area.name}" has an unexpected path: ${sec.path}`);
+				for (const o of own) if (!paths.includes(o)) paths.push(o);
 			}
 			if (paths.length === 0 && parts.length === 1 && part.text.trim() === "") continue; // nothing to read
 			units.push({
@@ -367,7 +396,7 @@ export async function unitDiff(
 	const part = parts[u.part];
 	if (!part) throw new Error(`review plan: area "${area.name}" has no part ${u.part + 1}`);
 	const secs = sections(part.text)
-		.map((s) => ({ ...s, own: ownPath(area, s.path) ?? s.path }))
+		.map((s) => ({ ...s, own: sectionPaths(area, s)[0] ?? s.path }))
 		.filter((s) => !keep || keep(s.own));
 	const ranges: Record<string, [number, number][]> = {};
 	for (const s of secs) ranges[s.own] = [...(ranges[s.own] ?? []), ...newRanges(s.text)];

@@ -6,7 +6,7 @@
 export type FittedDiff = { text: string; omitted: string[] };
 
 /** Unquote a Git C-quoted path ("a/x\tb" with octal escapes), else return it as is. */
-function unquote(p: string): string {
+export function unquote(p: string): string {
 	if (!p.startsWith('"') || !p.endsWith('"')) return p;
 	const bytes: number[] = [];
 	const body = p.slice(1, -1);
