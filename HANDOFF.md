@@ -95,7 +95,8 @@ ranked product recommendations, a validated fix list of 17 items).
   never titled ("Sol said: …"), and refuted claims with the reason in words. Lists are cut only between rows.
 - One inline thread per finding (only consolidator merges share one). A suggestion is one-click only when
   `review/suggestion.ts` says it fits the lines; otherwise it shows as a plain "Possible fix" block.
-- Verifier/hunter: vendored, unused, legacy, off-by-default and dev-only code is `unusual` reach; a gate bypass is
+- Verifier/hunter: existing vendored, unused, legacy and dev-only code the PR isn't about is `unusual` reach (the
+  PR's own new code, public API, framework-dispatched handlers and flagged features never are); a gate bypass is
   `security`; `degraded × specific` is low. Hunter evidence reaches the consolidator like verified OCR.
 - Input coverage: no reviewer's diff is cut any more. `splitDiff` (review/diff-budget.ts) splits a diff that doesn't
   fit a prompt at files, hunks, then lines, and the hunter, design, LLM focused checks (also every ast-grep match, in

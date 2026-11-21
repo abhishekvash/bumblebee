@@ -23,9 +23,10 @@ specific = needs a particular but realistic sequence, timing or input (double cl
 an empty list); unusual = rare environment, misconfiguration or misuse, OR existing code the product doesn't run by
 default that this PR isn't adding or changing as its purpose: vendored or third-party copies, existing code nothing
 calls, legacy paths kept for compatibility, and dev-only tooling (debug or dry-run commands only the repo's own
-developers run). The PR's own new or changed code is never unusual for that reason: exported or public API, entry
-points, CI, release and migration scripts, and code reached through framework dispatch (routes, handlers, decorators,
-registries, dependency injection) count as called even when grep finds no caller, and a feature this PR adds behind a
+developers run). The code this PR adds, or changes as its purpose, is never unusual for that reason (a bulk edit such
+as a rename or a formatting pass that only touches vendored or legacy code doesn't make it the PR's purpose): exported
+or public API, entry points, CI, release and migration scripts, and code reached through framework dispatch (routes,
+handlers, decorators, registries, dependency injection) count as called even when grep finds no caller, and a feature this PR adds behind a
 flag is rated as if the flag were on. Before choosing reach, grep for the callers of the code involved and check the
 flags or config that enable it; say what you found in the trigger.
 impact: security = exposure or bypass, including anything that lets a merge gate, required check, permission or access
