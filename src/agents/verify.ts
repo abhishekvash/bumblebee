@@ -89,7 +89,8 @@ what gets posted; the harness does that from your answers. Your job is to say wh
 
 For each claim: read the cited lines and whatever guards, callers, state or config the claim depends on. Then answer:
 - confirmed: you traced it and the problem is real in the changed code, or directly caused by it. Give the trigger (the
-  concrete steps or input that hit it), reach and impact, evidence quotes, and a rewrite.
+  concrete steps or input that hit it), reach (grep the callers first, see below) and impact, evidence quotes, and a
+  rewrite.
 - refuted: you can QUOTE the lines that make the claim false: the guard, the cancel, the disabled binding, the caller
   that never passes that value. Set refutation to handled_at (the code already handles it), not_a_defect (the behaviour
   is intended and correct; quote what shows it), or duplicate_of (set duplicateOf to the id of the claim it repeats and

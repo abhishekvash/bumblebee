@@ -18,18 +18,23 @@ export const evidenceSchema = obj({ path: str(), startLine: int(), endLine: int(
 export const reachSchema = union([lit("normal"), lit("specific"), lit("unusual")]);
 export const impactSchema = union([lit("security"), lit("data_loss"), lit("broken"), lit("degraded"), lit("cosmetic")]);
 
-export const FACTS_GUIDE = `reach: normal = on a common user or caller path; specific = needs a particular but realistic
-sequence, timing or input (double click, slow network, reopening a dialog, an empty list); unusual = rare environment,
-misconfiguration or misuse.
-impact: security = exposure or bypass; data_loss = data lost, corrupted or saved wrongly; broken = a feature doesn't
-work or gives wrong results; degraded = works, but wrongly timed, duplicated, confusing or slow; cosmetic = looks or
-reads wrong only.`;
+export const FACTS_GUIDE = `reach: normal = on a common user or caller path in the product's default configuration;
+specific = needs a particular but realistic sequence, timing or input (double click, slow network, reopening a dialog,
+an empty list); unusual = rare environment, misconfiguration or misuse, OR code the product doesn't run by default:
+vendored or third-party copies, code nothing calls, legacy or fallback paths kept for compatibility, features behind an
+off-by-default flag or config, and dev-only tooling (scripts, debug or dry-run commands only the repo's own developers
+run). Before choosing reach, grep for the callers of the code involved and check the flags or config that enable it;
+say what you found in the trigger.
+impact: security = exposure or bypass, including anything that lets a merge gate, required check, permission or access
+control pass without actually running or checking; data_loss = data lost, corrupted or saved wrongly; broken = a feature
+doesn't work or gives wrong results; degraded = works, but wrongly timed, duplicated, confusing or slow; cosmetic =
+looks or reads wrong only.`;
 
 const TABLE: Record<Impact, Record<Reach, Severity>> = {
 	security: { normal: "critical", specific: "high", unusual: "medium" },
 	data_loss: { normal: "critical", specific: "high", unusual: "medium" },
 	broken: { normal: "high", specific: "medium", unusual: "low" },
-	degraded: { normal: "medium", specific: "medium", unusual: "low" },
+	degraded: { normal: "medium", specific: "low", unusual: "low" },
 	cosmetic: { normal: "low", specific: "low", unusual: "low" },
 };
 
