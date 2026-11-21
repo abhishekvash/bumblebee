@@ -22,7 +22,7 @@ import {
 	related,
 	severityOf,
 } from "./evidence.ts";
-import { untrusted } from "./prompts.ts";
+import { excludeHint, untrusted } from "./prompts.ts";
 import { pool, runSubagent } from "./subagent.ts";
 import { bindingOf, grepTool, listFilesTool, persistBinding, readFileTool } from "./tools.ts";
 
@@ -171,6 +171,8 @@ export async function hunt(
 		body: string;
 		worktree: string;
 		reviewMd?: string;
+		/** The repo's `exclude` globs (a reach hint). */
+		exclude?: readonly string[];
 	},
 	context: Context,
 ): Promise<HuntOutcome> {
@@ -220,6 +222,7 @@ export async function hunt(
 				untrusted("pr.title", a.title),
 				untrusted("pr.body", a.body.slice(0, 8000)),
 				commits ? `Commit messages of the reviewed commits:\n${untrusted("commits", commits)}` : "",
+				excludeHint(a.exclude),
 				untrusted("diff", fitted.text),
 			]
 				.filter(Boolean)

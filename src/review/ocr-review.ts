@@ -4,6 +4,7 @@
  */
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
+import { ocrExcludeArg } from "../config/repo-config.ts";
 import { exec, tail } from "../scanners/types.ts";
 import { toolDir } from "../tooluser.ts";
 import type { Finding, Severity } from "./finding.ts";
@@ -164,7 +165,7 @@ async function runOcr(
 		rule,
 		...(a.model ? ["--model", a.model] : []),
 		...(a.effort ? ["--effort", a.effort] : []),
-		...(a.exclude.length ? ["--exclude", a.exclude.join(",")] : []),
+		...ocrExcludeArg(a.exclude),
 		...(a.background ? ["--background", a.background.slice(0, 4000)] : []),
 		...(resume ? ["--resume", resume] : []),
 	];

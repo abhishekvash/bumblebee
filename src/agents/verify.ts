@@ -27,7 +27,7 @@ import {
 	related,
 	severityOf,
 } from "./evidence.ts";
-import { untrusted } from "./prompts.ts";
+import { excludeHint, untrusted } from "./prompts.ts";
 import { pool, runSubagent, type SubagentResult } from "./subagent.ts";
 import { bindingOf, grepTool, listFilesTool, persistBinding, readFileTool } from "./tools.ts";
 
@@ -205,6 +205,8 @@ export async function verifyClaims(
 		worktree: string;
 		reviewMd?: string;
 		learningsMd?: string;
+		/** The repo's `exclude` globs (a reach hint). */
+		exclude?: readonly string[];
 	},
 	context: Context,
 ): Promise<VerifyOutcome> {
@@ -239,6 +241,7 @@ export async function verifyClaims(
 			retry ? "Read every cited location before answering; answers given without reading are discarded." : "",
 			untrusted("pr.title", a.title),
 			untrusted("pr.body", a.body.slice(0, 8000)),
+			excludeHint(a.exclude),
 			untrusted("diff", fitDiff(diff, 120_000).text),
 		]
 			.filter(Boolean)

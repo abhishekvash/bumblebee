@@ -76,3 +76,10 @@ You are running ONE focused check. Report ONLY violations of this check; ignore 
 
 ${a.instructions}`;
 }
+
+/** The repo's excluded paths, for judging reach: a caller that exists only there doesn't make a path common. */
+export function excludeHint(exclude: readonly string[] | undefined): string {
+	return exclude?.length
+		? `Paths this repo excludes from review (vendored, generated or reference code; callers that exist only there don't make a path common):\n${untrusted("exclude", exclude.join("\n"))}`
+		: "";
+}

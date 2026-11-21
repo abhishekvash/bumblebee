@@ -11,6 +11,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { applyConsolidation, type ConsolidateOutcome, consolidate } from "../agents/consolidate.ts";
 import { type HuntOutcome, hunt } from "../agents/hunt.ts";
 import { type VerifyOutcome, verifyClaims } from "../agents/verify.ts";
+import { matchesAny } from "../config/repo-config.ts";
 import { commitMessages, prDiff } from "../git/workspace.ts";
 import { AnchorMap } from "../github/diff.ts";
 import { RetryLater } from "../models/admission.ts";
@@ -41,8 +42,12 @@ const OCR_QUOTA_WAIT_MS = 30 * 60_000;
 /** Native OCR review of the delta. Memoized per task, so a rerun after a crash doesn't pay for it twice. */
 export async function ocrStage(runtime: RT, p: Prepared, context: Context): Promise<OcrReviewOutcome> {
 	const key = `ocr:${p.deltaFrom.slice(0, 12)}..${p.headSha.slice(0, 12)}`;
+	// OCR is told to skip excluded paths; a comment on one anyway is dropped (stored results stay raw)
+	const exclude = p.base.config.exclude;
+	const kept = (r: OcrReviewOutcome): OcrReviewOutcome =>
+		exclude.length ? { ...r, findings: r.findings.filter((f) => !matchesAny(f.path, exclude)) } : r;
 	const memo = (await runtime.memo(key, context)) as OcrReviewOutcome | undefined;
-	if (memo) return memo;
+	if (memo) return kept(memo);
 	const r = await ocrReview({
 		bin: "ocr",
 		worktree: p.worktree,
@@ -71,7 +76,7 @@ export async function ocrStage(runtime: RT, p: Prepared, context: Context): Prom
 		}
 	}
 	if (r.status !== "failed" && !r.quota) await runtime.memo(key, r, context);
-	return r;
+	return kept(r);
 }
 
 export function huntStage(runtime: RT, p: Prepared, pr: { title: string; body: string }, context: Context) {
@@ -88,6 +93,7 @@ export function huntStage(runtime: RT, p: Prepared, pr: { title: string; body: s
 			body: pr.body,
 			worktree: p.worktree,
 			...(p.base.reviewMd ? { reviewMd: p.base.reviewMd } : {}),
+			exclude: p.base.config.exclude,
 		},
 		context,
 	);
@@ -129,6 +135,7 @@ export function verifyStage(
 			worktree: p.worktree,
 			...(p.base.reviewMd ? { reviewMd: p.base.reviewMd } : {}),
 			...(p.base.learningsMd ? { learningsMd: p.base.learningsMd } : {}),
+			exclude: p.base.config.exclude,
 		},
 		context,
 	);
