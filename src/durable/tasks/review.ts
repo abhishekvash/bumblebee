@@ -82,6 +82,7 @@ type Work = {
 		tokens: number;
 		usd: number;
 		ranOrigins: string[];
+		coverage?: Record<string, string[]>;
 	} | null;
 	design: {
 		status: "done" | "skipped" | "degraded" | "failed" | "disabled";
@@ -532,6 +533,8 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				completedScanners: new Set(scans.filter((x) => x.completion === "ok").map((x) => x.scanner)),
 				scannerCoverage: new Map(scans.filter((x) => x.covered).map((x) => [x.scanner, new Set(x.covered)] as const)),
 				deltaPaths: new Set(p.deltaPaths),
+				prPaths: new Set(p.changedPaths),
+				checkCoverage: new Map(Object.entries(w.checks?.coverage ?? {}).map(([k, v]) => [k, new Set(v)] as const)),
 				reranOrigins: new Set([...(w.ai?.ranOrigins ?? []), ...(w.checks?.ranOrigins ?? [])]),
 			});
 

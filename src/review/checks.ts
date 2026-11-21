@@ -28,6 +28,8 @@ export type ChecksOutcome = {
 	tokens: number;
 	usd: number;
 	ranOrigins: string[];
+	/** Deterministic checks: the paths each one actually scanned this run (only those can have hits marked fixed). */
+	coverage?: Record<string, string[]>;
 };
 
 type SgMatch = {
@@ -107,6 +109,7 @@ export async function runChecks(
 		tokens: 0,
 		usd: 0,
 		ranOrigins: [],
+		coverage: {},
 	};
 	toolDir(a.scratch);
 	for (const check of a.checks) {
@@ -185,6 +188,7 @@ export async function runChecks(
 				}
 				out.ran.push(`${check.name} (ast-grep, ${hits.length} hit(s))`);
 				out.ranOrigins.push(`check:${check.name}`);
+				out.coverage![`check:${check.name}`] = headFiles;
 				continue;
 			}
 			if (hits.length === 0) {

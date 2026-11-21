@@ -102,7 +102,12 @@ export function claimsFor(
 		.filter((s) => !s.security)
 		.flatMap((s) => s.findings)
 		.filter((f) => f.meta?.preexisting !== true && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.medium);
-	return [...(ocr?.findings ?? []), ...(checks?.findings ?? []).filter((f) => !f.blocking), ...advisory];
+	// pre-existing focused-check matches (already on the merge base) are never shown, so they aren't claims either
+	return [
+		...(ocr?.findings ?? []),
+		...(checks?.findings ?? []).filter((f) => !f.blocking && f.meta?.preexisting !== true),
+		...advisory,
+	];
 }
 
 export function verifyStage(
@@ -130,6 +135,24 @@ export function verifyStage(
 
 const overlaps = (a: Finding, b: Finding) =>
 	a.path === b.path && a.startLine <= b.endLine + 3 && b.startLine <= a.endLine + 3;
+
+const words = (t: string) =>
+	new Set(
+		t
+			.toLowerCase()
+			.split(/[^a-z0-9_]+/)
+			.filter((w) => w.length > 3),
+	);
+/** Two titles about the same thing: at least half the content words of the shorter one appear in the other. */
+function similarTitles(a: string, b: string): boolean {
+	const [x, y] = [words(a), words(b)];
+	const small = x.size <= y.size ? x : y;
+	const big = small === x ? y : x;
+	if (small.size === 0) return false;
+	let shared = 0;
+	for (const w of small) if (big.has(w)) shared++;
+	return shared / small.size >= 0.5;
+}
 
 /** At most this many hunter-only findings per review area (so a big PR isn't capped like a small one). */
 const HUNT_CAP_PER_AREA = 8;
@@ -168,8 +191,16 @@ export function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null 
 	const added: Finding[] = [];
 	for (const h of fw.hunt?.findings ?? []) {
 		// a refuted OCR claim nearby is not the same finding: the hunter's stays (the consolidator merges real duplicates)
+		// the same issue, not just nearby: overlapping lines AND titles that share most of their words (categories are
+		// free text from two vocabularies). A distinct bug a few lines away stays its own finding; the consolidator
+		// merges real duplicates this can't tell apart.
 		const twin = out.findIndex(
-			(o) => o.origin.kind === "ai" && o.origin.reviewer === "ocr" && o.meta?.verify !== "refuted" && overlaps(o, h),
+			(o) =>
+				o.origin.kind === "ai" &&
+				o.origin.reviewer === "ocr" &&
+				o.meta?.verify !== "refuted" &&
+				overlaps(o, h) &&
+				similarTitles(o.title, h.title),
 		);
 		if (twin >= 0) {
 			const o = out[twin]!;
@@ -178,7 +209,12 @@ export function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null 
 		}
 		added.push(h);
 	}
-	added.sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);
+	// confirmed (quoted-evidence) hunter findings first, then by severity, so the cap drops the weakest
+	added.sort(
+		(a, b) =>
+			Number(b.meta?.verify === "confirmed") - Number(a.meta?.verify === "confirmed") ||
+			SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity],
+	);
 	const perArea = new Map<string, number>();
 	const kept = added.filter((f) => {
 		const k = String(f.meta?.areaId ?? f.meta?.area ?? "");

@@ -42,6 +42,10 @@ export type AggregateInput = {
 	 * manifests).
 	 */
 	scannerCoverage?: ReadonlyMap<string, ReadonlySet<string>>;
+	/** Deterministic focused checks: origin (`check:<name>`) → paths it scanned this run. */
+	checkCoverage?: ReadonlyMap<string, ReadonlySet<string>>;
+	/** Paths changed in the whole PR (merge base → head); a scanner finding on a path no longer in it is gone. */
+	prPaths?: ReadonlySet<string>;
 };
 
 /**
@@ -76,7 +80,19 @@ export function aggregate(input: AggregateInput): Aggregated {
 			isDeterministic(p.finding) !== isDeterministic(prev.finding)
 				? isDeterministic(p.finding)
 				: SEVERITY_RANK[p.finding.severity] > SEVERITY_RANK[prev.finding.severity];
-		const [win, lose] = better ? [p, prev] : [prev, p];
+		// a finding that would be hidden anyway (below minSeverity, suppressed, waived) can't take the place of a visible one
+		const hiddenAnyway = (x: Placed) => {
+			const st = input.ledger[x.fp]?.status;
+			return (
+				st === "suppressed" ||
+				st === "waived" ||
+				(!isDeterministic(x.finding) &&
+					x.finding.meta?.placement !== "inline" &&
+					SEVERITY_RANK[x.finding.severity] < SEVERITY_RANK[input.minSeverity])
+			);
+		};
+		const preferP = hiddenAnyway(prev) !== hiddenAnyway(p) ? hiddenAnyway(prev) : better;
+		const [win, lose] = preferP ? [p, prev] : [prev, p];
 		byLoc.set(k, win);
 		if (lose.finding.meta?.placement !== "inline") dropped.add(lose);
 	}
@@ -155,11 +171,15 @@ export function aggregate(input: AggregateInput): Aggregated {
 	for (const e of Object.values(input.ledger)) {
 		if (e.status !== "open" || currentFps.has(e.fp)) continue;
 		const tool = e.origin.startsWith("scanner:") ? e.origin.slice(8) : null;
-		const covered = tool ? (input.scannerCoverage?.get(tool)?.has(e.path) ?? true) : false;
+		// a file-scoped scanner covers only what it analysed, except a path that left the PR (deleted or reverted):
+		// its finding can't still be there
+		const gone = !!input.prPaths && !input.prPaths.has(e.path);
+		const covered = tool ? gone || (input.scannerCoverage?.get(tool)?.has(e.path) ?? true) : false;
 		if (e.deterministic && tool && input.completedScanners.has(tool) && covered) fixed.push(e.fp);
 		// a deterministic focused check that re-ran on this file with no hit there: fixed
 		else if (e.deterministic && e.origin.startsWith("check:") && input.reranOrigins.has(e.origin)) {
-			if (input.deltaPaths.has(e.path)) fixed.push(e.fp);
+			const scanned = input.checkCoverage?.get(e.origin);
+			if (gone || (scanned ? scanned.has(e.path) : input.deltaPaths.has(e.path))) fixed.push(e.fp);
 		} else if (
 			!e.deterministic &&
 			input.deltaPaths.has(e.path) &&
