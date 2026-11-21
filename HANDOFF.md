@@ -4,7 +4,7 @@ Read this first when picking the work up again. Plan: `PLAN.md` (approved). Roun
 Ops: `docs/setup.md`, `docs/scanners.md`, `docs/checks.md`.
 
 ## State
-- Everything is on `main`. Round-3 worker branches (`abhishekvash/r3-fixes`, `abhishekvash/r3-product`) are merged. Typecheck (`npx tsc --noEmit`) and lint
+- Everything is on `main`. Round 3 and round 4 (`abhishekvash/r4-review-plan`, merge 0dd377f) are merged. Typecheck (`npx tsc --noEmit`) and lint
   (`npx biome check src`) are clean.
 - Scanners, OCR, ast-grep, rg and jev.py run as the low-privilege `bbtool` user in the container, through the setuid
   helper `bb-runas` (`deploy/bb-runas.c`, `src/tooluser.ts`, docs/setup.md "Tool user"). The server checks at startup
