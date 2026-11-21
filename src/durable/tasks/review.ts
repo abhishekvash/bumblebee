@@ -288,18 +288,39 @@ function guarded<P extends Phase>(
 			try {
 				const s = services();
 				const w = await work(runtime, context).catch(() => undefined);
-				const checkRunId = await checkRunIdFor(runtime, task.input, w, context);
-				if (checkRunId && !s.dryRun) {
-					const { owner, repo } = parsePrKey(task.input.pr);
-					await s.github(task.input.installationId).updateCheckRun(owner, repo, checkRunId, {
-						status: "completed",
-						conclusion: "failure",
-						title: "Bumblebee hit an internal error",
-						summary: `Phase \`${phase}\` failed (task ${runtime.taskId}; details are in the server log).\n\nRe-run the check or comment \`@bumblebee review\`.`,
-					});
+				const { owner, repo, number } = parsePrKey(task.input.pr);
+				const failed = {
+					status: "completed" as const,
+					conclusion: "failure",
+					title: "Bumblebee hit an internal error",
+					summary: `Phase \`${phase}\` failed (task ${runtime.taskId}; details are in the server log).\n\nRe-run the check or comment \`@bumblebee review\`.`,
+				};
+				if (!s.dryRun) {
+					const gh = s.github(task.input.installationId);
+					const checkRunId = await checkRunIdFor(runtime, task.input, w, context).catch(() => null);
+					if (checkRunId) await gh.updateCheckRun(owner, repo, checkRunId, failed).catch(() => undefined);
+					// failed before its check existed (e.g. in prepare): fail closed with a completed check of its own,
+					// under this run's external_id so a retry of this path finds it instead of adding another
+					else {
+						const ext = checkExternalId(runKeyFor(runtime, task.input), runIdFor(runtime, task.input));
+						if (!(await gh.findCheckRun(owner, repo, task.input.headSha, ext, "Bumblebee").catch(() => undefined)))
+							await gh
+								.createCheckRun(owner, repo, { headSha: task.input.headSha, externalId: ext, name: "Bumblebee", ...failed })
+								.catch(() => undefined);
+					}
+					// the worktree path is deterministic: remove it even when `prepared` was never saved
+					const name = `pr${number}-g${task.input.generation}`;
+					await s.workspace
+						.remove(
+							w?.prepared
+								? { mirror: w.prepared.mirror, worktree: w.prepared.worktree }
+								: {
+										mirror: s.workspace.mirrorPath(`${owner}/${repo}`),
+										worktree: s.workspace.worktreePath(`${owner}/${repo}`, name),
+									},
+						)
+						.catch(() => undefined);
 				}
-				if (w?.prepared && !s.dryRun)
-					await s.workspace.remove({ mirror: w.prepared.mirror, worktree: w.prepared.worktree });
 			} catch {
 				/* best effort */
 			}

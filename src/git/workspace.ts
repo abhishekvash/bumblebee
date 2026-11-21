@@ -87,6 +87,11 @@ export class Workspace {
 		mkdirSync(this.#worktrees, { recursive: true });
 	}
 
+	/** Where `checkout(fullName, name, …)` puts its worktree (deterministic, so cleanup can find it before it's saved). */
+	worktreePath(fullName: string, name: string): string {
+		return join(this.#worktrees, safe(`${fullName}-${name}`));
+	}
+
 	mirrorPath(fullName: string): string {
 		return join(this.#mirrors, `${safe(fullName)}.git`);
 	}
@@ -119,7 +124,7 @@ export class Workspace {
 	/** Worktree at `headSha`, keyed by name (e.g. `<pr>-<generation>`). Re-running returns the existing one. */
 	async checkout(fullName: string, name: string, headSha: string, baseSha: string): Promise<Checkout> {
 		const mirror = this.mirrorPath(fullName);
-		const worktree = join(this.#worktrees, safe(`${fullName}-${name}`));
+		const worktree = this.worktreePath(fullName, name);
 		// reuse only a complete checkout of exactly `headSha`; a tree left half-built by a crash is rebuilt
 		const reusable =
 			existsSync(join(worktree, ".git")) &&
