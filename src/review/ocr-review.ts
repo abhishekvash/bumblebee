@@ -9,8 +9,30 @@ import { exec, tail } from "../scanners/types.ts";
 import { toolDir } from "../tooluser.ts";
 import type { Finding, Severity } from "./finding.ts";
 
+/** OCR's own per-file account (its JSON `manifest.coverage`), keyed by path. */
+export type OcrManifest = {
+	terminal?: string;
+	completed: string[];
+	reused: string[];
+	failed: { path: string; classification?: string; reason?: string }[];
+	waived: string[];
+	selected: string[];
+	/** Present from OCR 1.13.13 (older manifests have no `excluded` list). */
+	excluded?: { path: string; reason: string }[];
+};
+
+/** `ocr review --preview` (no LLM): which files OCR will review, and every exclusion with its reason. */
+export type OcrPreview = Record<string, { willReview: boolean; reason?: string }>;
+
 export type OcrReviewOutcome = {
 	status: "done" | "partial" | "failed";
+	/** OCR's per-file coverage, when its output carried a manifest. */
+	manifest?: OcrManifest;
+	/** Top-level keys of OCR's JSON envelope (pilot logging: confirms the shape without comment text). */
+	envelopeKeys?: string[];
+	/** The preview's per-file view (attached by the funnel's OCR stage). */
+	preview?: OcrPreview;
+	previewError?: string;
 	detail?: string;
 	/** The model's usage limit cut the review short; callers retry later instead of trusting a partial result. */
 	quota?: boolean;
@@ -189,7 +211,12 @@ async function runOcr(
 		findings: [],
 		tokens: 0,
 	});
-	let d: { status?: string; comments?: OcrComment[]; summary?: { total_tokens?: number } };
+	let d: {
+		status?: string;
+		comments?: OcrComment[];
+		summary?: { total_tokens?: number };
+		manifest?: { terminal_state?: string; coverage?: Record<string, unknown> };
+	};
 	try {
 		d = JSON.parse(r.stdout);
 	} catch {
@@ -199,6 +226,7 @@ async function runOcr(
 	if (!d || typeof d !== "object" || (d.comments !== undefined && !Array.isArray(d.comments)))
 		return fail("unexpected output shape");
 	const { comments: raw, ...envelope } = d;
+	const manifest = parseManifest(d.manifest);
 	limited ||= LIMIT.test(JSON.stringify(envelope));
 	const comments = (raw ?? []).filter(validComment);
 	const findings = ocrFindings(comments);
@@ -210,9 +238,95 @@ async function runOcr(
 			? { detail: `ocr status ${d.status ?? "unknown"}${quota ? " (model usage limit reached)" : ""}` }
 			: {}),
 		...(quota ? { quota: true } : {}),
+		...(manifest ? { manifest } : {}),
+		envelopeKeys: Object.keys(d).sort(),
 		findings,
 		tokens: d.summary?.total_tokens ?? 0,
 	};
+}
+
+/**
+ * OCR's run manifest (`manifest` in the CLI JSON, `run_manifest` in session logs): per-file coverage. Tolerant of
+ * missing parts (1.13.6 has no `excluded` list); anything unreadable gives undefined (the run status then decides).
+ */
+export function parseManifest(m: unknown): OcrManifest | undefined {
+	const x = m as { terminal_state?: unknown; coverage?: Record<string, unknown> } | null | undefined;
+	const c = x?.coverage;
+	if (!c || typeof c !== "object") return undefined;
+	const items = (k: string) =>
+		(Array.isArray(c[k]) ? (c[k] as unknown[]) : []).filter(
+			(i): i is Record<string, unknown> => !!i && typeof (i as { path?: unknown }).path === "string",
+		);
+	const paths = (k: string) => items(k).map((i) => i.path as string);
+	return {
+		...(typeof x?.terminal_state === "string" ? { terminal: x.terminal_state } : {}),
+		completed: paths("completed"),
+		reused: paths("reused"),
+		failed: items("failed").map((i) => ({
+			path: i.path as string,
+			...(typeof i.classification === "string" ? { classification: i.classification } : {}),
+			...(typeof i.reason === "string" ? { reason: i.reason } : {}),
+		})),
+		waived: paths("waived"),
+		selected: paths("selected"),
+		...(Array.isArray(c.excluded)
+			? {
+					excluded: items("excluded").map((i) => ({
+						path: i.path as string,
+						reason: typeof i.exclude_reason === "string" ? i.exclude_reason : "unknown",
+					})),
+				}
+			: {}),
+	};
+}
+
+/** `ocr review --preview --format json`: no LLM. Its own timeout: a huge single-line file can make it slow. */
+export async function ocrPreview(a: {
+	bin: string;
+	worktree: string;
+	from: string;
+	to: string;
+	baseRuleJson?: string;
+	exclude: readonly string[];
+	scratch: string;
+	signal?: AbortSignal;
+	timeoutMs?: number;
+}): Promise<OcrPreview> {
+	toolDir(a.scratch);
+	const rule = join(a.scratch, "ocr-preview-rule.json");
+	await fs.writeFile(rule, a.baseRuleJson ?? JSON.stringify({ rules: [] }));
+	const r = await exec(
+		a.bin,
+		[
+			"review",
+			"--preview",
+			"--repo",
+			a.worktree,
+			"--from",
+			a.from,
+			"--to",
+			a.to,
+			"--format",
+			"json",
+			"--rule",
+			rule,
+			...ocrExcludeArg(a.exclude),
+		],
+		{ cwd: a.worktree, timeoutMs: a.timeoutMs ?? 180_000, env: ocrEnv(), ...(a.signal ? { signal: a.signal } : {}) },
+	);
+	a.signal?.throwIfAborted();
+	if (r.code !== 0)
+		throw new Error(`ocr preview failed (exit ${r.code}): ${r.spawnError ?? tail(r.stderr || r.stdout)}`);
+	const d = JSON.parse(r.stdout) as { files?: { path?: unknown; will_review?: unknown; exclude_reason?: unknown }[] };
+	if (!Array.isArray(d?.files)) throw new Error("ocr preview: no file list");
+	const out: OcrPreview = {};
+	for (const f of d.files)
+		if (typeof f?.path === "string")
+			out[f.path] = {
+				willReview: f.will_review === true,
+				...(typeof f.exclude_reason === "string" ? { reason: f.exclude_reason } : {}),
+			};
+	return out;
 }
 
 /** A usable OCR comment: a repo-relative path, a positive line, and text. */

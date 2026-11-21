@@ -16,11 +16,12 @@ import { commitMessages, prDiff } from "../git/workspace.ts";
 import { AnchorMap } from "../github/diff.ts";
 import { RetryLater } from "../models/admission.ts";
 import { ROLES } from "../models/index.ts";
+import { services } from "../runtime.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import type { ChecksOutcome } from "./checks.ts";
 import { type Finding, fingerprint, SEVERITY_RANK, type Severity } from "./finding.ts";
 import { interfaceSlices } from "./interfaces.ts";
-import { type OcrReviewOutcome, ocrReview } from "./ocr-review.ts";
+import { type OcrPreview, type OcrReviewOutcome, ocrPreview, ocrReview } from "./ocr-review.ts";
 import type { AiOutcome, Prepared } from "./pipeline.ts";
 import { scratchFor } from "./pipeline.ts";
 import { unitDiff } from "./plan.ts";
@@ -37,6 +38,16 @@ export type FunnelWork = {
 
 const diffFor = (p: Prepared) => (paths: readonly string[]) => prDiff(p.mirror, p.deltaFrom, p.headSha, paths);
 
+/**
+ * OCR's task budget: 30 min plus 3 per unit, at most 180 (plan §3.6; big4's measured OCR stage took 26 min).
+ * BB_OCR_TIMEOUT_MIN overrides it; 0 means unlimited.
+ */
+export function ocrTimeoutMin(units: number): number {
+	const env = process.env.BB_OCR_TIMEOUT_MIN;
+	if (env !== undefined && env.trim() !== "" && Number.isInteger(Number(env)) && Number(env) >= 0) return Number(env);
+	return Math.min(180, Math.max(30, 30 + 3 * units));
+}
+
 const OCR_QUOTA_RETRIES = 6;
 const OCR_QUOTA_WAIT_MS = 30 * 60_000;
 
@@ -47,8 +58,34 @@ export async function ocrStage(runtime: RT, p: Prepared, context: Context): Prom
 	const exclude = p.base.config.exclude;
 	const kept = (r: OcrReviewOutcome): OcrReviewOutcome =>
 		exclude.length ? { ...r, findings: r.findings.filter((f) => !matchesAny(f.path, exclude)) } : r;
+	// the preview (no LLM) says which files OCR will review and why it excludes the rest: the expected set for coverage
+	const previewKey = `ocr-preview:${p.deltaFrom.slice(0, 12)}..${p.headSha.slice(0, 12)}`;
+	let preview = ((await runtime.memo(previewKey, context)) as { files: OcrPreview } | undefined)?.files;
+	let previewError: string | undefined;
+	if (!preview)
+		try {
+			preview = await ocrPreview({
+				bin: "ocr",
+				worktree: p.worktree,
+				from: p.deltaFrom,
+				to: p.headSha,
+				...(p.base.ocrRuleJson !== undefined ? { baseRuleJson: p.base.ocrRuleJson } : {}),
+				exclude: p.base.config.exclude,
+				scratch: scratchFor(p.worktree, "ocr"),
+				signal: runtime.signal,
+			});
+			await runtime.memo(previewKey, { files: preview }, context);
+		} catch (e) {
+			if (runtime.signal?.aborted) throw e;
+			previewError = (e as Error).message.slice(0, 200);
+		}
+	const withPreview = (r: OcrReviewOutcome): OcrReviewOutcome => ({
+		...r,
+		...(preview ? { preview } : {}),
+		...(previewError ? { previewError } : {}),
+	});
 	const memo = (await runtime.memo(key, context)) as OcrReviewOutcome | undefined;
-	if (memo) return kept(memo);
+	if (memo) return kept(withPreview(memo));
 	const r = await ocrReview({
 		bin: "ocr",
 		worktree: p.worktree,
@@ -58,8 +95,8 @@ export async function ocrStage(runtime: RT, p: Prepared, context: Context): Prom
 		effort: ROLES.ocr.thinking,
 		// the API route (an API key for OCR) shares a per-minute token limit: fewer groups at a time
 		concurrency: Number(process.env.BB_OCR_CONCURRENCY ?? (process.env.OPENAI_RESPONSES_API_KEY ? 2 : 4)),
-		/** OCR's task budget in minutes; 0 = unlimited (very large changes). */
-		timeoutMin: Number(process.env.BB_OCR_TIMEOUT_MIN ?? 25),
+		/** OCR's task budget in minutes (scaled with the plan; BB_OCR_TIMEOUT_MIN overrides, 0 = unlimited). */
+		timeoutMin: ocrTimeoutMin(p.plan.units.filter((u) => !u.aux).length),
 		...(p.base.ocrRuleJson !== undefined ? { baseRuleJson: p.base.ocrRuleJson } : {}),
 		exclude: p.base.config.exclude,
 		scratch: scratchFor(p.worktree, "ocr"),
@@ -76,8 +113,30 @@ export async function ocrStage(runtime: RT, p: Prepared, context: Context): Prom
 			throw new RetryLater(Date.now() + OCR_QUOTA_WAIT_MS, r.detail ?? "OCR usage limit reached");
 		}
 	}
+	// pilot logging: the envelope's keys and coverage counts confirm OCR's output shape (no comment text)
+	services().log.info(
+		{
+			repo: p.repo,
+			ocr: {
+				keys: r.envelopeKeys,
+				terminal: r.manifest?.terminal,
+				counts: r.manifest
+					? {
+							selected: r.manifest.selected.length,
+							completed: r.manifest.completed.length,
+							reused: r.manifest.reused.length,
+							failed: r.manifest.failed.length,
+							waived: r.manifest.waived.length,
+							excluded: r.manifest.excluded?.length ?? null,
+						}
+					: null,
+				preview: preview ? Object.keys(preview).length : previewError,
+			},
+		},
+		"ocr envelope",
+	);
 	if (r.status !== "failed" && !r.quota) await runtime.memo(key, r, context);
-	return kept(r);
+	return kept(withPreview(r));
 }
 
 /** The hunter over the plan's code units: one conversation per unit, each with its interface slice. */
