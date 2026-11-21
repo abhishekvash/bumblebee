@@ -27,6 +27,8 @@ export type PendingReview = {
 	priority: boolean;
 	full: boolean;
 	aiEnabled: boolean;
+	/** `@bumblebee review --force`: review in full even above the size ceiling (this head only). */
+	force?: boolean;
 };
 export type PendingAsk = {
 	id: string;
@@ -60,6 +62,8 @@ export type PrState = {
 	active: { taskId: number; generation: number } | null;
 	activeReplies: number[];
 	lastReviewedSha: string | null;
+	/** The force-review label, recorded only when a writer added it; cleared when it is removed. */
+	forceLabel?: { by: string; at: number } | null;
 	updatedAt: number;
 };
 
@@ -88,6 +92,7 @@ export const PrStateDoc = defineDocFamily<PrState, { installationId: number }>({
 		active: null,
 		activeReplies: [],
 		lastReviewedSha: null,
+		forceLabel: null,
 		updatedAt: 0,
 	}),
 	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 20,

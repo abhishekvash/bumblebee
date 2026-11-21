@@ -88,6 +88,43 @@ export function reduce(
 		};
 	};
 
+	/** A writer asked for a review (command or force label): queue a full one, or promote the queued one. */
+	const commandReview = (force: boolean): { enqueue: PendingReview | null; promote: boolean } => {
+		if (state.active && !state.pending)
+			// a review is running for the current head: re-run after it, full scope
+			return {
+				enqueue: {
+					generation: state.generation,
+					reason: "command",
+					priority: true,
+					full: true,
+					aiEnabled: true,
+					...(force ? { force } : {}),
+				},
+				promote: false,
+			};
+		if (state.pending) {
+			// promote the queued review (and its place in the waiting queue) instead of adding another; an explicit
+			// command from a writer runs AI even on a bot's PR, like a fresh command review
+			state.pending.priority = true;
+			state.pending.full = true;
+			state.pending.aiEnabled = true;
+			if (force) state.pending.force = true;
+			return { enqueue: null, promote: true };
+		}
+		return {
+			enqueue: {
+				generation: state.generation,
+				reason: "command",
+				priority: true,
+				full: true,
+				aiEnabled: true,
+				...(force ? { force } : {}),
+			},
+			promote: false,
+		};
+	};
+
 	switch (event.type) {
 		case "pr": {
 			const { snap } = event;
@@ -133,19 +170,10 @@ export function reduce(
 		case "comment": {
 			if (state.closed || event.authorIsBot) break;
 			if (event.command.kind === "review") {
-				if (state.active && !state.pending) {
-					// a review is running for the current head: re-run after it, full scope
-					enqueue = { generation: state.generation, reason: "command", priority: true, full: true, aiEnabled: true };
-				} else if (state.pending) {
-					// promote the queued review (and its place in the waiting queue, below) instead of adding another; an
-					// explicit command from a writer runs AI even on a bot's PR, like a fresh command review
-					state.pending.priority = true;
-					state.pending.full = true;
-					state.pending.aiEnabled = true;
-					promote = true;
-				} else {
-					enqueue = { generation: state.generation, reason: "command", priority: true, full: true, aiEnabled: true };
-				}
+				const force = event.command.force === true;
+				const r = commandReview(force);
+				enqueue = r.enqueue;
+				promote = r.promote;
 				effects.push({
 					kind: "react",
 					installationId: event.installationId,
@@ -155,6 +183,19 @@ export function reduce(
 					on: event.source ?? "issue",
 				});
 			}
+			break;
+		}
+		case "force_label": {
+			if (!event.on) {
+				state.forceLabel = null;
+				break;
+			}
+			// the webhook let only a writer's label through; it lasts until the label is removed
+			state.forceLabel = { by: event.by, at: now };
+			if (state.closed || state.draft) break;
+			const r = commandReview(false);
+			enqueue = r.enqueue;
+			promote = r.promote;
 			break;
 		}
 		case "rerequested": {
@@ -227,6 +268,7 @@ export async function kick(tx: Tx, settings: RouteSettings, slots?: Slots): Prom
 				reason: p.reason,
 				full: p.full,
 				aiEnabled: p.aiEnabled,
+				...(p.force ? { force: true } : {}),
 				installationId: state.installationId,
 			},
 			{ ownership: { kind: "conversation" }, conversationId },

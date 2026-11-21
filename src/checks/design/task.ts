@@ -27,6 +27,7 @@ import { matchesAny } from "../../config/repo-config.ts";
 import { commitValue } from "../../durable/util.ts";
 import { git, isAncestor, showFile } from "../../git/workspace.ts";
 import { buildSnapshot, loadSnapshot, search } from "../../index/embed.ts";
+import { withTaskLimit } from "../../models/task-limit.ts";
 import { splitDiff } from "../../review/diff-budget.ts";
 import type { Finding } from "../../review/finding.ts";
 import type { Prepared } from "../../review/pipeline.ts";
@@ -440,22 +441,24 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 				areas.length > 1
 					? `This change is large, so its design review is split into ${areas.length} areas. Yours is area ${i + 1} (named in the block below). Review the structure of these files in depth; other reviewers cover the other areas, but do look across the boundary for duplication and misplaced responsibilities.\n\n${untrusted("area", area.name)}\n\nOther areas:\n${untrusted("other-areas", others)}\n\n`
 					: "";
-			await s.admission.with(
-				model.provider,
-				() =>
-					reportedTurn(runtime, model.provider, conversationId as number, requestId, context, async () => {
-						const conv = await runtime.conversation(conversationId as ConversationId, context);
-						const sub = await conv.submit(
-							{
-								type: "input",
-								requestId,
-								content: `${scope}Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files (one per line):\n${untrusted("files", area.paths.join("\n"))}\n\n${area.of > 1 ? "This area's diff is split into parts reviewed separately; yours is the part below. Review all of it, and read the other parts' code whenever the structure crosses into it.\n\n" : ""}${untrusted("diff", area.diff)}`,
-							},
-							context,
-						);
-						return sub.wait(context);
-					}),
-				runtime.signal,
+			await withTaskLimit(runtime.taskId as number, "design", () =>
+				s.admission.with(
+					model.provider,
+					() =>
+						reportedTurn(runtime, model.provider, conversationId as number, requestId, context, async () => {
+							const conv = await runtime.conversation(conversationId as ConversationId, context);
+							const sub = await conv.submit(
+								{
+									type: "input",
+									requestId,
+									content: `${scope}Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files (one per line):\n${untrusted("files", area.paths.join("\n"))}\n\n${area.of > 1 ? "This area's diff is split into parts reviewed separately; yours is the part below. Review all of it, and read the other parts' code whenever the structure crosses into it.\n\n" : ""}${untrusted("diff", area.diff)}`,
+								},
+								context,
+							);
+							return sub.wait(context);
+						}),
+					runtime.signal,
+				),
 			);
 			// a rerun after a restart finds the request already answered: the submission was saved before it was acked
 			binding.result ??= await fs

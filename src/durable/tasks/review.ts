@@ -51,6 +51,8 @@ export type ReviewInput = {
 	reason: ReviewReason;
 	full: boolean;
 	aiEnabled: boolean;
+	/** `@bumblebee review --force`: review in full even above the size ceiling (this head only). */
+	force?: boolean;
 	installationId: number;
 };
 

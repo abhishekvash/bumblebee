@@ -54,6 +54,23 @@ export function mountWebhooks(http: Hono, deps: WebhookDeps): void {
 			log.debug({ reason: event.reason }, "ignored");
 			return c.json({ ok: true, ignored: event.reason }, 200);
 		}
+		// the force-review label counts only from a writer: GitHub lets triage users label PRs too. Removing it needs no
+		// check (it only lowers what the PR may spend)
+		if (event.type === "force_label" && event.on) {
+			const { owner, repo } = parsePrKey(event.pr);
+			let perm: string;
+			try {
+				perm = await deps.app.installation(event.installationId).permission(owner, repo, event.by);
+			} catch (err) {
+				// a lookup failure is not a denial: nothing is recorded, so a redelivery can retry it
+				log.warn({ err: (err as Error).message, by: event.by }, "permission lookup failed (force label)");
+				return c.json({ error: "permission lookup failed" }, 503);
+			}
+			if (!["admin", "maintain", "write"].includes(perm)) {
+				log.info({ by: event.by, perm }, "force-review label ignored: no write access");
+				return c.json({ ok: true, refused: "no write access" }, 200);
+			}
+		}
 		// writes that need the API but not durable state happen after the commit
 		if (event.type === "comment" || event.type === "thread_reply") {
 			// cheap authz for review commands: only writers can trigger reviews
