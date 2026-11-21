@@ -339,7 +339,13 @@ function refutationWords(f: Finding): string {
  * the hunter's rows) is shown in the PR; confirmed lows, unverified claims and linter rows, claims the verifier never
  * titled, and refuted claims go to the check run.
  */
-export function funnelSummary(findings: readonly Finding[], fw: FunnelWork, minSeverity: Severity): FunnelSummary {
+export function funnelSummary(
+	findings: readonly Finding[],
+	fw: FunnelWork,
+	minSeverity: Severity,
+	/** Fingerprints already in "Fix before merge" (an inline comment, or would-be-inline): not repeated in the lists. */
+	alreadyListed: ReadonlySet<string> = new Set(),
+): FunnelSummary {
 	const v = (f: Finding) => f.meta?.verify;
 	const row = (f: Finding, note?: string): FunnelRow => ({
 		title: f.title,
@@ -356,6 +362,7 @@ export function funnelSummary(findings: readonly Finding[], fw: FunnelWork, minS
 		(f) =>
 			!f.blocking &&
 			v(f) !== "refuted" &&
+			!alreadyListed.has(fingerprint(f)) &&
 			f.origin.kind !== "design" &&
 			(placed(f) === "summary" ||
 				(placed(f) === undefined &&

@@ -647,7 +647,14 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				const st = ledger[fingerprint(f)]?.status;
 				return st !== "suppressed" && st !== "waived";
 			});
-			const fsum = w.funnel ? funnelSummary(shownInLists, w.funnel, p.base.config.minSeverity) : null;
+			// a finding with an inline comment (or a would-be-inline one) is in "Fix before merge" already, even when this
+			// run placed it in the summary: never list it twice
+			const fixListed = new Set(
+				Object.values(nextLedger)
+					.filter((e) => e.status === "open" && (e.commentId !== null || e.inSummary))
+					.map((e) => e.fp),
+			);
+			const fsum = w.funnel ? funnelSummary(shownInLists, w.funnel, p.base.config.minSeverity, fixListed) : null;
 			const { summary, checkText } = renderSummary({
 				runId,
 				headSha: input.headSha,
