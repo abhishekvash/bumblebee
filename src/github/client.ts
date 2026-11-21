@@ -39,6 +39,8 @@ export type PullInfo = {
 	defaultBranch?: string;
 	/** GitHub's merge commit for a merged PR (null otherwise). */
 	mergeSha?: string | null;
+	/** The PR's current label names (absent when the source doesn't report them). */
+	labels?: string[];
 };
 
 export type Thread = {
@@ -351,7 +353,7 @@ export class OctokitPort implements GitHubPort {
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: octokit pull shapes differ between get/list
-function toPull(p: any): PullInfo {
+export function toPull(p: any): PullInfo {
 	return {
 		number: p.number,
 		state: p.state,
@@ -368,6 +370,13 @@ function toPull(p: any): PullInfo {
 		cloneUrl: p.base.repo.clone_url,
 		...(p.base.repo.default_branch ? { defaultBranch: p.base.repo.default_branch as string } : {}),
 		mergeSha: (p.merge_commit_sha as string | null | undefined) ?? null,
+		...(Array.isArray(p.labels)
+			? {
+					labels: (p.labels as { name?: unknown }[])
+						.map((l) => l?.name)
+						.filter((n): n is string => typeof n === "string"),
+				}
+			: {}),
 	};
 }
 

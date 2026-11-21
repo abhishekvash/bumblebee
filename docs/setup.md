@@ -89,7 +89,8 @@ review, also when that push touches them again; until then the summary names the
 - **Forcing a review above the limit**: a writer comments `@bumblebee review --force` (that commit only: a later push
   is gated again), or adds the label `bumblebee:force-review` (every push while the label stays). Only a label added by
   someone with write access counts (triage users can label too); a label added while Bumblebee missed the webhook
-  counts only once it is re-added. The forced review's summary shows its estimated and actual time and cost.
+  counts only once it is re-added. Each review checks that the label is still on the PR (a removal Bumblebee missed
+  stops forcing at the next review). The forced review's summary shows its estimated and actual time and cost.
 - **Fairness**: a forced review runs at most one Opus and one Sol conversation at a time, so the other `claude-code`
   slot stays free for other PRs and replies. It still holds one review slot (of `BB_MAX_REVIEWS`, default 4) for its
   whole run, about 12 h at 40 units. Reviews within the limit use both Opus slots.

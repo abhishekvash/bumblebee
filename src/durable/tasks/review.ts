@@ -10,6 +10,7 @@ import { defineDocFamily, defineTask, type Tx } from "@earendil-works/pi-durable
 import { RetryLater, settleAll } from "../../agents/subagent.ts";
 import { matchesAny } from "../../config/repo-config.ts";
 import { AnchorMap, toReviewComment } from "../../github/diff.ts";
+import { FORCE_LABEL } from "../../github/events.ts";
 import { checkExternalId, outboxKey, Publisher } from "../../github/outbox.ts";
 import { limitTask, unlimitTask } from "../../models/task-limit.ts";
 import { type Aggregated, aggregate } from "../../review/aggregate.ts";
@@ -86,6 +87,8 @@ type Work = {
 	coverage?: Coverage;
 	/** Code paths no reviewer read this run (set at publish; finish stores them on the PR). */
 	unread?: string[];
+	/** The force-review label was on the PR when the review started (read from GitHub in prepare). */
+	forceLabelLive?: boolean;
 	/** When the review started (prepare), for a forced review's actual time. */
 	startedAt?: number;
 	/** The size policy's outcome for this review (plan §3.8). */
@@ -362,6 +365,16 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				s.log.info({ pr: input.pr, want: input.headSha, have: pull.headSha }, "head moved; superseded");
 				return finishSuperseded(runtime, input, context); // stale: a newer push is coming
 			}
+			// the force-review label is live state: it counts only while it is on the PR now. A removal the webhook missed
+			// (or that overtook the add's permission lookup) clears the stored label here
+			const forceLabelLive = !!st?.forceLabel && !!pull.labels?.includes(FORCE_LABEL);
+			if (st?.forceLabel && !forceLabelLive) {
+				s.log.info({ pr: input.pr, by: st.forceLabel.by }, "force-review label no longer on the PR; cleared");
+				await runtime.commit(async (tx: Tx) => {
+					const cur = await tx.doc(PrStateDoc, input.pr, { installationId: input.installationId });
+					if (cur.forceLabel?.at === st.forceLabel?.at) cur.forceLabel = null;
+				}, context);
+			}
 			const token = s.dryRun ? await gh.token().catch(() => undefined) : await gh.token();
 			const prepared = await prepare({
 				fullName: `${owner}/${repo}`,
@@ -397,6 +410,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				w.prepared = prepared;
 				w.checkRunId = checkRunId;
 				w.startedAt ??= Date.now();
+				w.forceLabelLive = forceLabelLive;
 			});
 		}),
 
@@ -419,7 +433,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			// and one Sol conversation at a time, so other PRs and replies keep a slot
 			const forcedBy = task.input.force
 				? { by: task.input.force, via: "command" as const }
-				: st?.forceLabel
+				: st?.forceLabel && w.forceLabelLive
 					? { by: st.forceLabel.by, via: "label" as const }
 					: undefined;
 			const tooLarge = p.plan.size === "tooLarge";
