@@ -36,11 +36,9 @@ export function reviewerInstructions(a: {
 }
 
 export function untrusted(label: string, text: string): string {
-	// any spelling of a closing or opening tag (case, spaces) is escaped so it can't parse as a tag: data can neither end
-	// the block early nor open a fake nested one
-	const safe = text
-		.replace(/<\s*\/\s*untrusted\s*>/gi, "&lt;/untrusted&gt;")
-		.replace(/<\s*untrusted\b/gi, "&lt;untrusted");
+	// every `<` that starts an opening or closing untrusted tag (any case, spacing, attributes, or no `>` at all) is
+	// escaped, so data can neither end the block early nor open a fake nested one
+	const safe = text.replace(/<(?=\s*\/?\s*untrusted\b)/gi, "&lt;");
 	return `<untrusted source="${label.replace(/["<>]/g, "_")}">\n${safe}\n</untrusted>`;
 }
 
