@@ -423,7 +423,7 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	// is in the check run)
 	const gapLines = gapSummary(s.gaps ?? []);
 	coverage.push(...gapLines.short);
-	if (d && (d.verifyStatus === "failed" || d.verifyStatus === "partial") && !s.ai.detail?.includes("verifier"))
+	if (d && (d.verifyStatus === "failed" || d.verifyStatus === "partial"))
 		coverage.push(`Opus verifier ${d.verifyStatus}: ${clean(d.verifyDetail ?? "")}`);
 	if (d?.unanswered)
 		coverage.push(`${d.unanswered} claim(s) the Opus verifier didn't answer (listed in the check run)`);
