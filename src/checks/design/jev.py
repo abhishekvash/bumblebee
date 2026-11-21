@@ -656,9 +656,14 @@ def run_search(a) -> dict:
     repo = Path(a.repo).resolve()
     queries = json.loads(Path(a.queries).read_text())
     key = resolve_key()
-    roots = [r for r in a.root]
+    # roots and excludes are compared with repo-relative hit paths: absolute ones are made relative (and dropped when
+    # they point outside the repo)
+    def rel(p: str) -> str | None:
+        r = inside(repo, Path(p))
+        return None if r is None else (os.path.relpath(r, repo) or ".")
+    roots = [x for x in (rel(r) for r in a.root) if x is not None] or ["."]
     # Keep siblings and other symbols in the same file available as prior art.
-    excludes = list(dict.fromkeys(a.exclude or []))
+    excludes = list(dict.fromkeys(x for x in (rel(e) for e in (a.exclude or [])) if x is not None))
     out: dict[str, list] = {}
     SEARCH_ERRORS.clear()
 
