@@ -55,12 +55,18 @@ export function fitSuggestion(
 	const [end, sugEnd] = [endOf(original), endOf(lines)];
 	const ends = end === "," ? [","] : end === ";" ? [";", "}"] : undefined;
 	if (ends && !ends.includes(sugEnd ?? "")) return { ok: false, why: "fragment" };
-	// a suggestion written flush left for an indented range: indent it like the range's first line
+	// a suggestion written flush left for an indented range: indent it like the range's first line, but only when it
+	// is flush left as a whole (lines 2..n relative to it). A model often strips only the first line's indentation
+	// and keeps the others absolute; prefixing those would over-indent them, so that isn't offered one-click.
 	const nonEmpty = lines.filter((l) => l.trim() !== "");
 	const minIndent = Math.min(...nonEmpty.map((l) => indentOf(l).length));
 	const want = indentOf(original.find((l) => l.trim() !== "") ?? "");
-	const text =
-		minIndent === 0 && want ? lines.map((l) => (l.trim() === "" ? l : want + l)).join("\n") : lines.join("\n");
+	let text = lines.join("\n");
+	if (minIndent === 0 && want) {
+		const rest = nonEmpty.slice(1).map((l) => indentOf(l).length);
+		if (rest.length && Math.min(...rest) >= want.length) return { ok: false, why: "indent" };
+		text = lines.map((l) => (l.trim() === "" ? l : want + l)).join("\n");
+	}
 	return { ok: true, text };
 }
 
