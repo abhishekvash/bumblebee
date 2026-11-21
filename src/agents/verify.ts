@@ -105,8 +105,12 @@ prefix), with its path and line range. Quotes are checked: a refutation counts o
 AND comes from the claim's file or a file connected to it (one imports, renders or names the other). Otherwise it counts
 as unverified.
 
-Rewrite confirmed claims: title (at most 12 words, names the defect) and body (what breaks, in which situation, and
-the fix; 2 to 5 sentences, no filler). Keep a code suggestion only when it is small and certainly correct.
+Titles: for every claim you mark confirmed or unverified, give a title (at most 12 words, names the defect the claim
+describes, not the code it is about). Rewrite the body only for confirmed claims: what breaks, in which situation, and
+the fix; 2 to 5 sentences, no filler.
+Suggestions: a suggestion is the complete replacement text for exactly the claim's lines, as it should appear in the
+file: valid code with its indentation, no placeholders ("...", "…", "// rest unchanged"), no prose. Keep one only
+when it is small and certainly correct; otherwise leave it out and describe the fix in the body.
 
 Work: read every cited location before answering. Start by reading a window of about 40 lines around each cited line
 for the whole chunk in one batch, then trace callers, guards and state you still need (2 to 3 batches is normal). Then
@@ -141,6 +145,8 @@ export type Check = {
 	duplicateOf?: string;
 	evidence: Evidence[];
 	invalidQuotes: number;
+	/** No chunk answered this claim (a failed chunk, or an id left out of submit_checks). */
+	unanswered?: boolean;
 };
 
 export type VerifyOutcome = {
@@ -361,7 +367,13 @@ export async function verifyClaims(
 	for (const f of a.candidates) {
 		const fp = fingerprint(f);
 		if (!out.checks[fp] && !isDeterministic(f))
-			out.checks[fp] = { status: "unverified", claimed: "unverified", evidence: [], invalidQuotes: 0 };
+			out.checks[fp] = {
+				status: "unverified",
+				claimed: "unverified",
+				evidence: [],
+				invalidQuotes: 0,
+				unanswered: true,
+			};
 	}
 	if (out.failedChunks === chunks.length)
 		return { ...out, status: "failed", detail: failures.join("; ").slice(0, 400) };

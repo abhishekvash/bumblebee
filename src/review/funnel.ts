@@ -175,9 +175,23 @@ export function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null 
 			...(c.impact ? { impact: c.impact } : {}),
 			...(c.refutation ? { refutation: c.refutation } : {}),
 			...(c.duplicateOf ? { duplicateOf: c.duplicateOf } : {}),
+			...(c.trigger ? { trigger: c.trigger } : {}),
+			...(c.unanswered ? { unanswered: true } : {}),
+			// where the code that refutes the claim is, for the reason in words (the quote itself is not published)
+			...(c.status === "refuted" && c.evidence[0]
+				? { refutedAt: `${c.evidence[0].path}:${c.evidence[0].startLine}` }
+				: {}),
+			...(c.status === "unverified" && c.title ? { verifierTitle: true } : {}),
 			...(c.evidence[0] ? { quote: `${c.evidence[0].path}:${c.evidence[0].startLine} ${c.evidence[0].quote}` } : {}),
 		};
-		if (c.status !== "confirmed") return { ...f, ...(c.severity ? { severity: c.severity } : {}), meta };
+		// an unverified claim keeps its body, but takes the verifier's title (OCR's own "title" is its first sentence)
+		if (c.status !== "confirmed")
+			return {
+				...f,
+				...(c.severity ? { severity: c.severity } : {}),
+				...(c.status === "unverified" && c.title ? { title: c.title } : {}),
+				meta,
+			};
 		const { suggestion: _old, ...rest } = f;
 		const suggestion = c.suggestion !== undefined ? c.suggestion : f.suggestion;
 		return {
