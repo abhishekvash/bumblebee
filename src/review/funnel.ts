@@ -50,7 +50,8 @@ export async function ocrStage(runtime: RT, p: Prepared, context: Context): Prom
 		to: p.headSha,
 		model: ROLES.ocr.chain[0]!.modelId,
 		effort: ROLES.ocr.thinking,
-		concurrency: Number(process.env.BB_OCR_CONCURRENCY ?? (process.env.BB_OCR_HOME ? 2 : 4)),
+		// the API route (an API key for OCR) shares a per-minute token limit: fewer groups at a time
+		concurrency: Number(process.env.BB_OCR_CONCURRENCY ?? (process.env.OPENAI_RESPONSES_API_KEY ? 2 : 4)),
 		/** OCR's task budget in minutes; 0 = unlimited (very large changes). */
 		timeoutMin: Number(process.env.BB_OCR_TIMEOUT_MIN ?? 25),
 		...(p.base.ocrRuleJson !== undefined ? { baseRuleJson: p.base.ocrRuleJson } : {}),

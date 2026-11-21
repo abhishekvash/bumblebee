@@ -24,6 +24,7 @@ import { Admission } from "./models/admission.ts";
 import { createBumblebeeModels } from "./models/index.ts";
 import { setServices } from "./runtime.ts";
 import { openHarness, ROOT, scannerSettings } from "./server.ts";
+import { prepareDataDir, readableDir } from "./tooluser.ts";
 
 /** Dev tools use the operator's existing pi login in place. */
 /** Dry run against a local git repo: `main` is the base, `refs/pull/1/head` the change. Nothing touches GitHub. */
@@ -143,7 +144,14 @@ export async function dryRun(
 	// worktrees per run: a configured BB_DATA_DIR must not hand this run an earlier run's checkout of another head
 	// (kept with --state, whose resume reuses them)
 	mkdirSync(config.paths.worktrees, { recursive: true });
-	const worktrees = mkdtempSync(join(config.paths.worktrees, "dry-"));
+	prepareDataDir(dataDir, {
+		db: join(dataDir, "none"),
+		private: [],
+		readable: [config.paths.mirrors, config.paths.worktrees],
+		writable: [join(dataDir, "osv-db"), join(dataDir, "jev-cache")],
+	});
+	// mkdtemp makes it 0700: open it to the tool user (read-only) when one is configured
+	const worktrees = readableDir(mkdtempSync(join(config.paths.worktrees, "dry-")));
 	const toolsDir = process.env.BB_TOOLS_DIR ?? (existsSync(join(ROOT, ".tools")) ? join(ROOT, ".tools") : undefined);
 	setServices({
 		config,

@@ -2,7 +2,6 @@
  * The review pipeline, as phase functions the durable `bb.review` task calls in order. Each phase's output is
  * checkpointed by the task (task-scoped doc), so a restart resumes at the next phase without redoing work.
  */
-import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { reviewerInput, reviewerInstructions } from "../agents/prompts.ts";
@@ -13,6 +12,7 @@ import { git, prDiff } from "../git/workspace.ts";
 import { services } from "../runtime.ts";
 import { binResolver, runScanners, scannersFor } from "../scanners/registry.ts";
 import type { ScanResult } from "../scanners/types.ts";
+import { toolDir } from "../tooluser.ts";
 import { runChecks } from "./checks.ts";
 import type { Finding, Severity } from "./finding.ts";
 import { batchGroups, ocrPlan } from "./ocr.ts";
@@ -164,7 +164,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 export async function scan(p: Prepared, scratch: string, signal?: AbortSignal): Promise<ScanResult[]> {
 	const { scanners } = services();
 	const list = scannersFor({ ...scanners, enabled: p.base.config.scanners });
-	mkdirSync(scratch, { recursive: true });
+	toolDir(scratch);
 	return runScanners(
 		list,
 		{
@@ -215,7 +215,7 @@ export async function aiReview(
 ): Promise<AiOutcome> {
 	const empty = { findings: [], reviewers: 0, tokens: 0, usd: 0, models: [], fallbackUsed: false, ranOrigins: [] };
 	if (!pr.aiEnabled || !p.base.config.ai) return { status: "disabled", ...empty };
-	mkdirSync(scratch, { recursive: true });
+	toolDir(scratch);
 	let plan: Awaited<ReturnType<typeof ocrPlan>>;
 	try {
 		plan = await ocrPlan({

@@ -5,6 +5,7 @@
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { exec, tail } from "../scanners/types.ts";
+import { toolDir } from "../tooluser.ts";
 import type { Finding, Severity } from "./finding.ts";
 
 export type OcrReviewOutcome = {
@@ -137,7 +138,7 @@ async function runOcr(
 	a: Parameters<typeof ocrReview>[0],
 	resume: string | undefined,
 ): Promise<Omit<OcrReviewOutcome, "seconds">> {
-	await fs.mkdir(a.scratch, { recursive: true });
+	toolDir(a.scratch);
 	const rule = join(a.scratch, "ocr-review-rule.json");
 	await fs.writeFile(rule, a.baseRuleJson ?? JSON.stringify({ rules: [] }));
 	const timeoutMin = a.timeoutMin ?? 25;

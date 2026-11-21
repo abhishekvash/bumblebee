@@ -15,6 +15,7 @@ import { prDiff } from "../git/workspace.ts";
 import { exportBase, regularFiles } from "../scanners/export.ts";
 import { POLICIES } from "../scanners/policy.ts";
 import { exec } from "../scanners/types.ts";
+import { removeTree, toolDir } from "../tooluser.ts";
 import { fitDiff } from "./diff-budget.ts";
 import type { Finding, Severity } from "./finding.ts";
 
@@ -107,7 +108,7 @@ export async function runChecks(
 		usd: 0,
 		ranOrigins: [],
 	};
-	await fs.mkdir(a.scratch, { recursive: true });
+	toolDir(a.scratch);
 	for (const check of a.checks) {
 		const deterministic = !!check.rule && !check.llm;
 		const scope = deterministic && check.blocking ? (a.prPaths ?? a.deltaPaths) : a.deltaPaths;
@@ -266,7 +267,7 @@ export async function runChecks(
 		out.findings.push(...found);
 	}
 	// exported base copies and rule files are not needed after the run
-	await fs.rm(a.scratch, { recursive: true, force: true }).catch(() => undefined);
+	await removeTree(a.scratch).catch(() => undefined);
 	return out;
 }
 

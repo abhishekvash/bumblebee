@@ -72,6 +72,13 @@ RUN set -eux; \
     curl -fsSLo zz.tgz "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/zizmor-${a}-unknown-linux-gnu.tar.gz"; \
     echo "$s  zz.tgz" | sha256sum -c -; tar -xzf zz.tgz zizmor; rm zz.tgz
 
+# ─── bb-runas: setuid helper that runs tools as bbtool (deploy/bb-runas.c) ───
+FROM debian:bookworm-slim AS runas
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && rm -rf /var/lib/apt/lists/*
+COPY deploy/bb-runas.c /src/bb-runas.c
+RUN mkdir -p /out && gcc -O2 -Wall -Wextra -Werror -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE -pie \
+      -Wl,-z,relro,-z,now -o /out/bb-runas /src/bb-runas.c
+
 # ─── app deps ────────────────────────────────────────────────────────────
 FROM node:${NODE_VERSION}-bookworm-slim AS deps
 RUN corepack enable
@@ -101,11 +108,17 @@ RUN npm install -g "@alibaba-group/open-code-review@${OCR_VERSION}" "@anthropic-
 # python3 runs the vendored jev.py (design-check extract; BB_JEV_IMPL=py fallback)
 RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
 COPY --from=scanners /out/ /usr/local/bin/
-# `bumblebee` runs the server. `bbtool` is reserved for running scanners and agent tool I/O away from /data/auth;
-# nothing switches to it yet, so today those run as `bumblebee` (PLAN.md §tools; not yet enforced).
-RUN useradd -m -u 10001 bumblebee && useradd -m -u 10002 bbtool
-# A fresh named volume copies this ownership, so the non-root server can create its directories.
-RUN mkdir -p /data && chown bumblebee:bumblebee /data
+# `bumblebee` runs the server. Everything that reads PR content (scanners, OCR, ast-grep, rg, jev.py) runs as
+# `bbtool` through the setuid helper bb-runas, which only `bumblebee` may execute. bbtool can read mirrors and
+# worktrees but not /data/auth, the DB, the index/atlas or the App key; the server checks this at startup
+# (src/tooluser.ts). Don't run the container with no-new-privileges: it disables the helper and the server won't start.
+RUN groupadd -g 10002 bbtool && useradd -m -u 10002 -g bbtool bbtool \
+ && useradd -m -u 10001 -G bbtool bumblebee
+COPY --from=runas /out/bb-runas /usr/local/bin/bb-runas
+RUN chown root:bumblebee /usr/local/bin/bb-runas && chmod 4750 /usr/local/bin/bb-runas
+# A fresh named volume copies this ownership and mode. bbtool may list /data (osv-scanner walks down from /), but every
+# private entry in it is 0700/0600.
+RUN mkdir -p /data && chown bumblebee:bbtool /data && chmod 0750 /data
 WORKDIR /app
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=deps /app/vendor ./vendor
@@ -116,7 +129,10 @@ ENV NODE_ENV=production \
     BB_DATA_DIR=/data \
     CLAUDE_CONFIG_DIR=/data/auth/claude \
     DISABLE_AUTOUPDATER=1 \
-    DO_NOT_TRACK=1
+    DO_NOT_TRACK=1 \
+    BB_TOOL_RUNAS=/usr/local/bin/bb-runas \
+    BB_TOOL_HOME=/home/bbtool \
+    BB_OCR_HOME=/data/ocr-home
 VOLUME ["/data"]
 USER bumblebee
 EXPOSE 3000

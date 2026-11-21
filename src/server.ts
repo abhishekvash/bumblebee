@@ -35,6 +35,7 @@ import { setServices } from "./runtime.ts";
 import { ADVISORY_SCANNERS } from "./scanners/advisory.ts";
 import { refreshOsvDb } from "./scanners/osv.ts";
 import { binResolver, type ScannerSettings } from "./scanners/registry.ts";
+import { prepareDataDir, runasHelper, selfCheck } from "./tooluser.ts";
 
 export { ROOT } from "./runtime.ts";
 
@@ -85,6 +86,9 @@ export async function openHarness(
 	);
 }
 
+/** OCR's home (config, login, sessions) when configured: written by OCR running as the tool user. */
+const ocrHome = () => (process.env.BB_OCR_HOME ? [process.env.BB_OCR_HOME] : []);
+
 export async function startServer(config: Config): Promise<void> {
 	if (config.BB_BOT_LOGIN === "*")
 		throw new Error('BB_BOT_LOGIN="*" is for dry runs only: the server would treat every author as the bot');
@@ -100,6 +104,31 @@ export async function startServer(config: Config): Promise<void> {
 	])
 		mkdirSync(dir, { recursive: true });
 	mkdirSync(config.paths.auth, { recursive: true, mode: 0o700 });
+	// with a tool user: umask, ownership and modes so tools can read checkouts but nothing private (src/tooluser.ts)
+	const toolDirs = {
+		readable: [config.paths.mirrors, config.paths.worktrees],
+		writable: [join(config.BB_DATA_DIR, "osv-db"), join(config.BB_DATA_DIR, "jev-cache"), ...ocrHome()],
+	};
+	prepareDataDir(config.BB_DATA_DIR, {
+		db: config.paths.db,
+		private: [config.paths.auth, join(config.BB_DATA_DIR, "run"), config.paths.index, config.paths.atlas],
+		...toolDirs,
+	});
+	await selfCheck({
+		secret: [
+			config.paths.auth,
+			config.paths.credentials,
+			config.paths.db,
+			config.paths.index,
+			...[
+				process.env.GITHUB_PRIVATE_KEY_FILE,
+				process.env.GITHUB_WEBHOOK_SECRET_FILE,
+				process.env.TYPESAFE_API_KEY_FILE,
+			].filter((f): f is string => !!f),
+		],
+		...toolDirs,
+	});
+	if (runasHelper()) log.info({ helper: runasHelper() }, "tools run as the tool user");
 	const gh = requireGitHub(config);
 	const app = new GitHubApp(gh);
 	const models = await createBumblebeeModels(config);
@@ -152,12 +181,14 @@ export async function startServer(config: Config): Promise<void> {
 				return [] as string[];
 			});
 			if (removed.length) log.info({ removed: removed.length }, "pruned old worktrees");
+			// the stamp lives in the published snapshot (`current/`); a pre-snapshot DB has it at the top level
 			const stamp = (() => {
-				try {
-					return statSync(join(osv.dbDir, ".bb-refreshed")).mtimeMs;
-				} catch {
-					return 0;
+				for (const f of [join(osv.dbDir, "current", ".bb-refreshed"), join(osv.dbDir, ".bb-refreshed")]) {
+					try {
+						return statSync(f).mtimeMs;
+					} catch {}
 				}
+				return 0;
 			})();
 			if (Date.now() - stamp > OSV_REFRESH_AFTER_MS) {
 				const r = await refreshOsv().catch((e: Error) => ({ ok: false, detail: e.message }));

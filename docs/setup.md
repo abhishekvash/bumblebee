@@ -25,8 +25,21 @@ readable by that uid without making them world-readable:
 sudo chown 10001 secrets/github-app.private-key.pem secrets/github-webhook-secret.txt
 sudo chmod 0400 secrets/github-app.private-key.pem secrets/github-webhook-secret.txt
 ```
-The image creates `/data` owned by uid 10001, so a fresh `bb-data` volume is writable. A volume created by an older
-image, or a bind mount, must be owned by uid 10001 too (e.g. `docker compose run --rm -u 0 bumblebee chown -R 10001 /data`).
+The image creates `/data` owned by uid 10001 (group `bbtool`, mode 0750), so a fresh `bb-data` volume works as is.
+A volume created by an older image, or a bind mount, needs a one-time fix: ownership to the server user, and the
+review checkouts handed to the tool group (the server sets the rest on start):
+```sh
+docker compose run --rm -u 0 bumblebee sh -c 'chown -R 10001:10001 /data && chgrp 10002 /data && chmod 0750 /data \
+  && rm -rf /data/worktrees/* && chgrp -R 10002 /data/mirrors && chmod -R g+rX,g-w /data/mirrors'
+```
+
+### Tool user
+Everything that reads PR content (scanners, OCR, ast-grep, ripgrep, jev.py) runs as `bbtool` (uid 10002) through
+the setuid helper `/usr/local/bin/bb-runas`, which only the server user may run. bbtool can read mirrors and worktrees
+and write only to scratch, `/data/osv-db`, `/data/jev-cache` and `/data/ocr-home`; it can't read `/data/auth`, the
+SQLite DB, the index/atlas or the GitHub App key. On start the server checks this and refuses to start if it doesn't
+hold. So don't run the container with `no-new-privileges` (or a `nosuid` mount for `/usr/local/bin`): that disables
+the helper. Unset `BB_TOOL_RUNAS` only for local development.
 Compose pins the server to port 3000 (Caddy and the healthcheck dial it); don't set `BB_PORT` in `.env`.
 
 ## 4. Start
@@ -42,6 +55,14 @@ docker compose exec bumblebee node src/cli.ts login openai-codex   # ChatGPT/Cod
 docker compose exec bumblebee claude auth login                    # Claude subscription via Claude Code CLI
 docker compose exec bumblebee node src/cli.ts status                # shows which providers are configured
 ```
+- OCR keeps its own config, login and sessions in `/data/ocr-home` (it runs as `bbtool`, so it can't use the
+  server's credentials). Either log in with ChatGPT:
+  ```sh
+  docker compose exec -u bbtool -e HOME=/data/ocr-home bumblebee ocr auth login
+  ```
+  or use the API route: put an `openai-responses` provider in `/data/ocr-home/.opencodereview/config.json` and set
+  `OPENAI_RESPONSES_API_KEY` in `.env`. OCR then runs 2 groups at a time (per-minute token limits). The tool user
+  necessarily sees that key, since OCR makes the calls.
 - `OPENAI_API_KEY` (`.env`): the design check's similarity index (text-embedding-3-large @1024; ~$1 for a 1.7k-file repo) and a paid fallback.
   Put it in its own OpenAI project with a monthly budget cap.
 - `TYPESAFE_API_KEY` (`.env`): Jev classifier for the design check (triage + screening).

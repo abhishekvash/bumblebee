@@ -30,6 +30,7 @@ import { fitDiff } from "../../review/diff-budget.ts";
 import type { Finding } from "../../review/finding.ts";
 import type { Prepared } from "../../review/pipeline.ts";
 import { ROOT, services } from "../../runtime.ts";
+import { asTool, removeTree, toolDir, toolEnv } from "../../tooluser.ts";
 import { Jev } from "./jev.ts";
 
 const run = promisify(execFile);
@@ -37,19 +38,17 @@ const DIR = join(ROOT, "src/checks/design");
 const JEV = join(DIR, "jev.py");
 
 async function jev(args: string[], cwd: string): Promise<unknown> {
-	const { stdout } = await run("python3", ["-I", JEV, ...args, "--repo", cwd], {
+	const { stdout } = await run(...asTool("python3", ["-I", JEV, ...args, "--repo", cwd]), {
 		cwd,
 		maxBuffer: 64 << 20,
 		timeout: 300_000,
-		env: {
-			PATH: process.env.PATH ?? "/usr/bin:/bin",
-			HOME: process.env.HOME ?? "/tmp",
+		env: toolEnv({
 			TYPESAFE_API_KEY: services().config.TYPESAFE_API_KEY ?? "",
 			...(process.env.TYPESAFE_MODEL ? { TYPESAFE_MODEL: process.env.TYPESAFE_MODEL } : {}),
 			...(process.env.TYPESAFE_BASE_URL ? { TYPESAFE_BASE_URL: process.env.TYPESAFE_BASE_URL } : {}),
 			BB_JEV_QUESTIONS: join(DIR, "jev-questions.json"),
 			DESIGN_REVIEW_CACHE: join(services().config.BB_DATA_DIR, "jev-cache"),
-		},
+		}),
 	});
 	return JSON.parse(stdout);
 }
@@ -131,9 +130,10 @@ const searchTool = defineTool({
 		const lit: string[] = [];
 		for (const l of args.literals ?? []) {
 			try {
-				const { stdout } = await run("rg", ["--no-config", "-n", "-F", "--max-count", "5", "-e", l, "."], {
+				const { stdout } = await run(...asTool("rg", ["--no-config", "-n", "-F", "--max-count", "5", "-e", l, "."]), {
 					cwd: b.worktree,
 					maxBuffer: 8 << 20,
+					env: toolEnv(),
 				});
 				lit.push(`"${l}":\n${stdout.split("\n").slice(0, 8).join("\n")}`);
 			} catch {
@@ -358,7 +358,7 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 	);
 	async function designArea(area: { name: string; paths: string[] }, i: number): Promise<(typeof results)[number]> {
 		const scratch = join(p.worktree, "..", `${p.worktree.split("/").pop()}.design-${i}`);
-		await fs.mkdir(scratch, { recursive: true });
+		toolDir(scratch);
 		const memoKey = areas.length > 1 ? `design:conv:${i}` : "design:conv";
 		const done = (await runtime.memo(`${memoKey}:result`, context)) as Binding["result"] | undefined;
 		if (done) return { name: area.name, result: done };
@@ -449,7 +449,7 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 		} finally {
 			designBindings.delete(conversationId as number);
 			unbindReviewer(conversationId as number);
-			await fs.rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+			await removeTree(scratch).catch(() => undefined);
 		}
 	}
 	const ok = results.filter((r) => r.result);

@@ -9,6 +9,7 @@ import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { git } from "../git/workspace.ts";
 import type { Finding } from "../review/finding.ts";
+import { removeTree, toolDir } from "../tooluser.ts";
 import { cvssToSeverity, POLICIES } from "./policy.ts";
 import { exec, type ScanContext, type Scanner, type ScanResult, tail } from "./types.ts";
 
@@ -65,10 +66,11 @@ export async function refreshOsvDb(
 	dbDir: string,
 	ecosystemsProbeDir: string,
 ): Promise<{ ok: boolean; detail: string }> {
-	const snapshots = join(dbDir, "snapshots");
-	await fs.mkdir(snapshots, { recursive: true });
+	// the download runs as the tool user (when configured): it needs to write the new snapshot
+	const snapshots = toolDir(join(dbDir, "snapshots"));
 	const snap = join(snapshots, new Date().toISOString().replace(/[:.]/g, "-"));
 	await fs.mkdir(snap);
+	toolDir(snap);
 	const r = await exec(
 		bin,
 		[
@@ -88,7 +90,7 @@ export async function refreshOsvDb(
 		},
 	);
 	const discard = async (detail: string) => {
-		await fs.rm(snap, { recursive: true, force: true }).catch(() => undefined);
+		await removeTree(snap).catch(() => undefined);
 		return { ok: false, detail };
 	};
 	// 128 = "no packages": the probe manifests were not read, so no DB was downloaded; that is a failure here
@@ -105,7 +107,7 @@ export async function refreshOsvDb(
 	await fs.rename(link, join(dbDir, "current"));
 	// keep the previous snapshot (a scan pair may still be reading it); drop older ones
 	const old = (await fs.readdir(snapshots)).sort().slice(0, -2);
-	for (const d of old) await fs.rm(join(snapshots, d), { recursive: true, force: true }).catch(() => undefined);
+	for (const d of old) await removeTree(join(snapshots, d)).catch(() => undefined);
 	return { ok: true, detail: "refreshed" };
 }
 

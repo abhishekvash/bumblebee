@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import type { Finding } from "../review/finding.ts";
+import { asTool, helperFailure, toolEnv } from "../tooluser.ts";
 
 /** Completion record: the gate fails closed unless every *security* scanner that applied completed `ok`. */
 export type Completion = "ok" | "tool_failed" | "infra_unavailable" | "skipped";
@@ -39,28 +40,27 @@ export interface Scanner {
 
 export type Exec = { code: number | null; stdout: string; stderr: string; spawnError?: string };
 
-/** Run a tool with argv (no shell), a scrubbed env, a timeout, and no throw on non-zero exit. */
+/**
+ * Run a tool with argv (no shell), a scrubbed env, a timeout, and no throw on non-zero exit. With a tool user
+ * configured (BB_TOOL_RUNAS) it runs as that user via the bb-runas helper; see src/tooluser.ts.
+ */
 export function exec(
 	cmd: string,
 	args: readonly string[],
 	opts: { cwd: string; timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal },
 ): Promise<Exec> {
+	const [file, argv] = asTool(cmd, args);
 	return new Promise((resolve) => {
 		execFile(
-			cmd,
-			args as string[],
+			file,
+			argv,
 			{
 				cwd: opts.cwd,
 				timeout: opts.timeoutMs ?? 300_000,
 				// bounded per child (scanners run in parallel, two children each): over-budget output fails the run
 				maxBuffer: 64 << 20,
 				signal: opts.signal,
-				env: {
-					PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-					HOME: opts.env?.HOME ?? process.env.HOME ?? "/tmp",
-					LC_ALL: "C",
-					...opts.env,
-				},
+				env: toolEnv(opts.env),
 			},
 			(error, stdout, stderr) => {
 				const e = error as
@@ -72,6 +72,9 @@ export function exec(
 				// timeout / abort / signal: the run did not finish, so its output is not a result (never a synthetic exit 1)
 				if (e.killed || e.signal || typeof e.code !== "number")
 					return resolve({ code: null, stdout, stderr, spawnError: `killed (${e.signal ?? "no exit code"})` });
+				// the helper could not start the tool: a spawn error, like Node's own ENOENT
+				const helper = helperFailure(e.code, stderr);
+				if (helper) return resolve({ code: null, stdout, stderr, spawnError: helper });
 				resolve({ code: e.code, stdout, stderr });
 			},
 		);

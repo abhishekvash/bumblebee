@@ -292,7 +292,7 @@ export const fallow = advisory(
 		const cfg = await writeTmp(ctx, root, "fallowrc.json", "{}\n");
 		const r = await exec(
 			ctx.bin("fallow"),
-			["audit", "--format", "json", "--changed-since", ctx.mergeBase, "-c", cfg],
+			["audit", "--no-cache", "--format", "json", "--changed-since", ctx.mergeBase, "-c", cfg],
 			{ cwd: root, timeoutMs: 300_000, signal: ctx.signal },
 		);
 		if (r.spawnError) return { error: r.spawnError };

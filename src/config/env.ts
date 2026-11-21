@@ -12,7 +12,7 @@ const Env = z.object({
 	BB_DATA_DIR: z.string().default("/data"),
 	BB_PORT: z.coerce.number().int().default(3000),
 	BB_HOST: z.string().default("0.0.0.0"),
-	BB_LOG_LEVEL: z.enum(["trace", "debug", "info", "warn", "error"]).default("info"),
+	BB_LOG_LEVEL: z.enum(["trace", "debug", "info", "warn", "error", "silent"]).default("info"),
 	BB_MAX_REVIEWS: z.coerce.number().int().min(1).default(4),
 	BB_DEBOUNCE_MS: z.coerce.number().int().min(0).default(60_000),
 	BB_RECONCILE_MS: z.coerce

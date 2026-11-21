@@ -8,6 +8,7 @@ import { existsSync, promises as fs, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { redactSecrets } from "../review/redact.ts";
+import { removeTree } from "../tooluser.ts";
 
 const run = promisify(execFile);
 const MAX_BUFFER = 256 << 20;
@@ -133,7 +134,7 @@ export class Workspace {
 		await git(checkout.mirror, ["worktree", "remove", "--force", checkout.worktree]).catch(() => undefined);
 		await fs.rm(checkout.worktree, { recursive: true, force: true });
 		// per-checkout scratch (scanner reports, exported base files) lives beside it; see review/pipeline scratchFor
-		await fs.rm(`${checkout.worktree}.scratch`, { recursive: true, force: true });
+		await removeTree(`${checkout.worktree}.scratch`);
 	}
 
 	/** Remove worktrees older than `maxAgeMs` (nightly prune). */
@@ -143,7 +144,8 @@ export class Workspace {
 			const p = join(this.#worktrees, entry);
 			const st = await fs.stat(p).catch(() => undefined);
 			if (st && now - st.mtimeMs > maxAgeMs) {
-				await fs.rm(p, { recursive: true, force: true });
+				// scratch and design dirs beside worktrees hold tool-user output
+				await removeTree(p);
 				removed.push(entry);
 			}
 		}

@@ -18,6 +18,7 @@ import {
 	type ToolExecutionApi,
 } from "@earendil-works/pi-durable";
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { asTool, toolEnv } from "../tooluser.ts";
 
 const run = promisify(execFile);
 
@@ -222,7 +223,12 @@ export const grepTool = defineTool({
 			".",
 		];
 		try {
-			const { stdout } = await run("rg", argv, { cwd: b.root, maxBuffer: 16 << 20, timeout: 30_000 });
+			const { stdout } = await run(...asTool("rg", argv), {
+				cwd: b.root,
+				maxBuffer: 16 << 20,
+				timeout: 30_000,
+				env: toolEnv(),
+			});
 			return text(stdout || "(no matches)");
 		} catch (e) {
 			const err = e as { code?: number; stdout?: string; stderr?: string };
@@ -241,10 +247,14 @@ export const listFilesTool = defineTool({
 		const b = binding(api.conversationId as number);
 		b.calls++;
 		const dir = contain(b.root, args.dir ?? ".");
-		const { stdout } = await run("git", ["--no-pager", "ls-files", "-z", "--", relative(b.root, dir) || "."], {
-			cwd: b.root,
-			maxBuffer: 16 << 20,
-		});
+		const { stdout } = await run(
+			...asTool("git", ["--no-pager", "ls-files", "-z", "--", relative(b.root, dir) || "."]),
+			{
+				cwd: b.root,
+				maxBuffer: 16 << 20,
+				env: toolEnv(),
+			},
+		);
 		const files = stdout.split("\0").filter(Boolean);
 		return text(files.slice(0, 500).join("\n") + (files.length > 500 ? `\n…(${files.length - 500} more)` : ""));
 	},

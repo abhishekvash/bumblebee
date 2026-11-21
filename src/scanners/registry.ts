@@ -5,9 +5,10 @@
  * process-wide, so only shared-infrastructure failures count (the tool can't start, the DB/upstream is unavailable);
  * a `tool_failed` caused by one repo's input or base config must not block every other repo.
  */
-import { existsSync, promises as fs, mkdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { redactSecrets } from "../review/redact.ts";
+import { removeTree, toolDir } from "../tooluser.ts";
 import { OPT_IN_SCANNERS } from "./advisory.ts";
 import { betterleaks } from "./betterleaks.ts";
 import { opengrepScanner } from "./opengrep.ts";
@@ -68,7 +69,7 @@ export async function runScanners(
 	return Promise.all(
 		applicable.map(async (s) => {
 			const scratch = join(scratchRoot, s.name);
-			mkdirSync(scratch, { recursive: true });
+			toolDir(scratch);
 			const b = breaker.get(s.name);
 			if (b && b.openUntil > Date.now()) {
 				return {
@@ -95,7 +96,7 @@ export async function runScanners(
 				if (r.completion === "tool_failed" && !ctx.signal?.aborted) r = await s.run({ ...ctx, scratch }).catch(() => r);
 			} finally {
 				// scratch holds exported source and reports: drop it once this scanner (and its retry) is done
-				await fs.rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+				await removeTree(scratch).catch(() => undefined);
 			}
 			if (r.completion === "ok") breaker.delete(s.name);
 			else if (isInfraFailure(r)) {
