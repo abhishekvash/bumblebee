@@ -160,7 +160,7 @@ export function renderSummary(s: SummaryInput): { summary: string; overflow: str
 
 	const aiLine =
 		s.ai.status === "done"
-			? `${s.ai.reviewers ?? 0} reviewer(s), ${s.ai.findings ?? 0} finding(s)`
+			? `${s.ai.reviewers ?? 0} reviewer(s), ${s.ai.findings ?? 0} finding(s)${s.ai.detail ? ` (⚠️ ${s.ai.detail})` : ""}`
 			: s.ai.status === "disabled"
 				? "disabled for this PR (bot author or repo config)"
 				: `${s.ai.status}${s.ai.detail ? `: ${s.ai.detail}` : ""}`;

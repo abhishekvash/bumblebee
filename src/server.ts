@@ -173,7 +173,10 @@ export async function startServer(config: Config): Promise<void> {
 	};
 	setReconcileHooks({
 		pass: async () => {
-			await reconcilePass(harness, app, settings, (e) => runEffect(app, harness, e));
+			// maintenance below runs even when the GitHub listing fails (prune and the OSV refresh need no GitHub)
+			await reconcilePass(harness, app, settings, (e) => runEffect(app, harness, e)).catch((e: Error) =>
+				log.warn({ err: e.message }, "reconcile pass failed"),
+			);
 			// scheduled maintenance: worktrees left by reviews that failed before saving `prepared`, stale OSV DB
 			// (7 days: far longer than any live or sleeping review keeps its worktree)
 			const removed = await workspace.prune(WORKTREE_MAX_AGE_MS).catch((e: Error) => {
