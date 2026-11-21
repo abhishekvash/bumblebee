@@ -3,7 +3,7 @@
  * write reconcilable after a crash (see github/outbox.ts).
  */
 import type { LedgerEntry } from "../durable/docs.ts";
-import { isListOnly, POLICY_VERSION } from "../scanners/policy.ts";
+import { POLICY_VERSION } from "../scanners/policy.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import type { CommentGroup, Placed } from "./aggregate.ts";
 import { isDeterministic } from "./finding.ts";
@@ -297,14 +297,9 @@ export function renderCheck(
 	);
 	const text = cap(
 		redactSecrets(
-			[
-				scans.map((s) => `- ${s.scanner}: ${s.completion}, ${s.findings.length} finding(s)`).join("\n"),
-				overflow,
-				// last: the length cap cuts from the end, so the lowest-value text goes first
-				listOnlyText(scans),
-			]
-				.filter(Boolean)
-				.join("\n\n"),
+			[scans.map((s) => `- ${s.scanner}: ${s.completion}, ${s.findings.length} finding(s)`).join("\n"), overflow].join(
+				"\n\n",
+			),
 		),
 	);
 	return { title, summary, text };
@@ -316,25 +311,4 @@ function cap(text: string, max = 60_000): string {
 	const cut = text.slice(0, text.lastIndexOf("\n", max - 200) + 1 || max - 200);
 	const omitted = text.slice(cut.length).split("\n").filter(Boolean).length;
 	return `${cut}\n…${omitted} more line(s) omitted (output limit).`;
-}
-
-/** Findings of list-only scanners (fallow metrics), for the Check Run: never reviewed, so they are only listed here. */
-export function listOnlyText(scans: readonly ScanResult[], max = 100): string {
-	const parts: string[] = [];
-	for (const sc of scans) {
-		if (!isListOnly(sc.scanner) || sc.findings.length === 0) continue;
-		const rows = [...sc.findings]
-			.sort((a, b) => a.path.localeCompare(b.path) || a.startLine - b.startLine)
-			.slice(0, max)
-			.map((f) => `- \`${f.path}:${f.startLine}\` ${f.rule}: ${f.title}`);
-		const more = sc.findings.length - rows.length;
-		parts.push(
-			[
-				`### ${sc.scanner} (advisory, not reviewed): ${sc.findings.length} finding(s)`,
-				...rows,
-				...(more > 0 ? [`…${more} more not listed`] : []),
-			].join("\n"),
-		);
-	}
-	return parts.join("\n\n");
 }

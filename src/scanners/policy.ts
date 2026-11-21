@@ -3,8 +3,7 @@
  * merge-base AND match their scanner's policy here. Bump POLICY_VERSION when this changes; it is printed in the
  * Check Run so reviewers can tell which policy judged a PR.
  */
-import type { Finding, Severity } from "../review/finding.ts";
-import type { ScanResult } from "./types.ts";
+import type { Severity } from "../review/finding.ts";
 
 export const POLICY_VERSION = "2026-11-21.2";
 
@@ -13,11 +12,6 @@ export type ScannerPolicy = {
 	/** Decide whether one finding blocks. Unknown severities are handled explicitly per scanner. */
 	readonly blocks: (f: { severity: Severity; rule: string; meta?: Record<string, unknown> }) => boolean;
 	readonly description: string;
-	/**
-	 * Metrics, not defects: counted in the scanner table and listed in the Check Run, but never reviewed, consolidated,
-	 * recorded in the ledger or commented on.
-	 */
-	readonly listOnly?: true;
 };
 
 /** Opengrep: only rules we curated (bundled, pinned) can block, and only at ERROR/HIGH confidence. */
@@ -49,23 +43,8 @@ export const POLICIES: Record<string, ScannerPolicy> = {
 		description: "Focused checks with a deterministic rule and `blocking: true` block.",
 	},
 	zizmor: { security: false, blocks: () => false, description: "Advisory (plan M4)." },
-	// complexity and duplication metrics: 198 findings and no actionable row in the second self-review
-	fallow: {
-		security: false,
-		blocks: () => false,
-		description: "Advisory, listed in the Check Run only.",
-		listOnly: true,
-	},
-	ruff: { security: false, blocks: () => false, description: "Advisory." },
-	hadolint: { security: false, blocks: () => false, description: "Advisory." },
 	actionlint: { security: false, blocks: () => false, description: "Advisory." },
 };
-
-export const isListOnly = (scanner: string): boolean => POLICIES[scanner]?.listOnly === true;
-
-/** Findings of the scanners whose results enter the review (everything but list-only scanners). */
-export const reviewedFindings = (scans: readonly ScanResult[]): Finding[] =>
-	scans.filter((s) => !isListOnly(s.scanner)).flatMap((s) => s.findings);
 
 /** CVSS base score → severity bucket. */
 export function cvssToSeverity(score: number | undefined): Severity | undefined {
