@@ -33,6 +33,7 @@ import type { Prepared } from "../../review/pipeline.ts";
 import { ROOT, services } from "../../runtime.ts";
 import { asTool, removeTree, toolDir, toolEnv } from "../../tooluser.ts";
 import { Jev } from "./jev.ts";
+import { composeDesign, type DesignFinding } from "./report.ts";
 
 const run = promisify(execFile);
 const DIR = join(ROOT, "src/checks/design");
@@ -64,15 +65,6 @@ type Binding = {
 	/** design_search results by query id, merged across calls (also persisted to scratch/hits.json). */
 	hits: Map<string, Hit[]>;
 	result?: { report: string; findings: DesignFinding[] };
-};
-type DesignFinding = {
-	lens: string;
-	path: string;
-	line: number;
-	title: string;
-	principle: string;
-	refactoring: string;
-	cost: "small" | "medium" | "large";
 };
 const designBindings = new Map<number, Binding>();
 
@@ -467,25 +459,24 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 				.slice(0, 400),
 			findings: [],
 		};
-	const findings: Finding[] = ok.flatMap((r) =>
-		r.result!.findings.map((f) => ({
-			origin: { kind: "design" as const },
-			rule: `design.${f.lens.toLowerCase()}`,
-			path: f.path,
-			startLine: f.line,
-			endLine: f.line,
-			severity: "low" as const,
-			category: "design",
-			title: f.title,
-			body: `${f.principle} → ${f.refactoring} (${f.cost})`,
-			blocking: false,
-			meta: areas.length > 1 ? { area: r.name } : {},
-		})),
+	// at most 7 findings across all areas, each with its whole report section (never sliced mid-finding)
+	const composed = composeDesign(
+		ok.map((r) => ({ name: r.name, report: r.result!.report, findings: r.result!.findings })),
+		{ multiArea: areas.length > 1 },
 	);
-	const markdown =
-		areas.length > 1
-			? ok.map((r) => `#### Area: ${r.name}\n\n${r.result!.report.trim()}`).join("\n\n")
-			: ok[0]!.result!.report;
+	const findings: Finding[] = composed.kept.map(({ area, finding: f }) => ({
+		origin: { kind: "design" as const },
+		rule: `design.${f.lens.toLowerCase()}`,
+		path: f.path,
+		startLine: f.line,
+		endLine: f.line,
+		severity: "low" as const,
+		category: "design",
+		title: f.title,
+		body: `${f.principle} → ${f.refactoring} (${f.cost})`,
+		blocking: false,
+		meta: areas.length > 1 ? { area } : {},
+	}));
 	const failed = results.filter((r) => !r.result);
 	const notes = [
 		...new Set([degraded, ...results.map((r) => r.degraded)].filter(Boolean)),
@@ -495,7 +486,7 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 		.join("; ");
 	return {
 		status: notes ? "degraded" : "done",
-		markdown: markdown.slice(0, 20_000),
+		...(composed.markdown ? { markdown: composed.markdown } : {}),
 		...(notes ? { detail: notes } : {}),
 		findings,
 	};
