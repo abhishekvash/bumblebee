@@ -924,3 +924,100 @@ answer is in §10.
 | `eval/results/self-review/r3-product-review2.md` | Round-3 M3: no ceiling on parts after `splitDiff`; LLM check jobs run one after another; the 50k match reserve is taken for any match. M1 (index keys vs. ast-grep order) was fixed by sorting and `jobKey`. |
 | `eval/RESULTS.md:44` | The lead pass: +1/20 recall for about +70% cost, kept as opt-in. Reversed in round 4. |
 
+
+## Implementation (phase 2): deviations and results
+
+Commits on `abhishekvash/r4-review-plan`, one per checklist step:
+
+| Step | Commit |
+|---|---|
+| 1. Retire legacy pipeline and evals | `24f4d42` |
+| 2. Size override (`--force`, label, per-task limit) | `513d42a` |
+| 3. Plan core | `ac4ef73` |
+| 4. Hunter on units, with slices | `4ba5c28` |
+| 5. Design on packed units | `baf4373` |
+| 6. LLM checks on packed units | `cdd00e7` |
+| 7. OCR coverage | `23fdfe3` |
+| 8. Consolidator budget | `48ced01` |
+| 9. Coverage | `1e694c7` |
+| 10. Docs | `29349c8` |
+
+### Deviations (decided during implementation)
+
+1. **Atlas leftovers (step 1).** `history.ts` and `spikes/m8/context.ts` went with `atlasContext`, which was their
+   only user. `blastRadiusContext` and `whoUses` stay, because `spikes/m8/structure.ts` still uses them (spikes are
+   type-checked).
+2. **The command names who forced the review (step 2).** `PendingReview.force` and `ReviewInput.force` hold the
+   commenter's login, not `true`, so the forced summary can say who forced it. A writer's label on a closed or draft
+   PR is recorded but queues nothing.
+3. **Prepared (step 3).** `Prepared.deltaPaths` now includes the carried paths, so every stage and "possibly fixed" sees
+   them. `Prepared.carriedPaths` names them. `plan.graph` records whether the import graph was built.
+4. **OCR doesn't read carried paths.** OCR reviews `deltaFrom..head`. A carried (previously unread) path outside that
+   range isn't in OCR's preview, so OCR isn't expected to read it; the hunter reads it whole.
+5. **Expected sets are computed in two places, from the same plan.**
+   - The hunter's and design's are recomputed in `planCoverage` from the plan (code units and source units).
+   - A check's expected set is the units its jobs were built over (`checkJobs`), reported back as `reads`.
+   - So dispatch and coverage share their source rather than calling one `expectedUnits` function.
+6. **A rule-backed LLM check with 0 matches** records the files ast-grep scanned, so its clean files count as re-read
+   ("possibly fixed"). The plan's rule assumed it; the code needed it explicitly.
+7. **Gaps name only the files the stage reads:** source files for design, the check's matching files for a check.
+8. **`checks.failed`** lists only checks that couldn't start (missing rule, ast-grep error). A job that failed after its
+   retry is a coverage gap (`ChecksOutcome.incomplete` holds the detail). **Design `degraded`** is now only an index
+   or search note, shown in the telemetry.
+9. **V12 step 2.** OCR refuses to start without an endpoint, even with an empty `HOME`. The capture therefore set
+   `OCR_LLM_URL` to an unreachable local port (`127.0.0.1:9`), so no model could be reached.
+   - The scratch range also held a reviewable JSON, so OCR tried that endpoint and recorded a real `failed`
+     (`provider`) entry. That made a more useful 1.13.13 fixture than an all-excluded one would have.
+10. **The OCR preview doesn't apply OCR's size gate.** A 300k single-line JSON shows `will_review: true` in the preview.
+    So `too_large` is taken only from the review manifest's `excluded` list, which the parser and coverage handle.
+    That preview took about 27 s of CPU; the 180 s timeout covers it. A preview failure falls back to the manifest.
+11. **Consolidator group passes** run 2 at a time. A forced review's per-task limit still makes them one at a time.
+
+### Verification (model-free; scripts in the session scratchpad)
+
+Every step passed `tsc --noEmit` and `biome check src`. On the final tree:
+
+- **V1. The plan on this repo as one PR.**
+  - Budgets of 100k, 50k and 20k give 9, 18 and 48 units.
+  - All 92 files reassemble exactly from their units, and no unit is over budget.
+  - A bad range throws, and a path that is in no unit throws.
+- **V2. Pathological diffs.**
+  - A moved file with a 1-line edit is a 535-character rename section.
+  - A moved directory of 5 × 300-line files totals 1,070 characters.
+  - A 30k-line file is 15 parts of at most 99.9k characters.
+  - A 300k single line is over budget by that line only.
+  - A lockfile check gets an aux unit; a check whose files are all `exclude`d gets none.
+- **V3.** Three builds give byte-identical plans and unit hashes.
+- **V4. Coverage.** AI off, triage skip, no source files, a 0-hit rule check and a refused review give **no** gaps.
+  - The failure cases give capped gap lines.
+  - `unread` lists only the files neither the hunter nor OCR read.
+  - "Possibly fixed" follows the per-path re-reads (a file whose rule-check unit failed isn't re-read).
+- **V5. Interface slices.**
+  - 8 of 9 units get a slice: mean 7.0k characters, at most 7.5k.
+  - The slices are deterministic.
+  - With a 2k cap, the "also crossing" tail names the cut edges by file pair.
+  - An incremental range lists 66 edges to PR files outside the delta.
+  - TS, Python and Go name extraction work on fixtures.
+- **V6. Size policy.**
+  - This repo (9 units) is `tooLarge`, with its top directories.
+  - A 3-unit slice is `normal`. `BB_MAX_UNITS=0` gives `large`.
+  - The large, refused and forced lines render; the forced line shows the 1-slot estimate and the actual time and cost.
+  - `--force` parses, and the label and unlabel events set and clear `forceLabel`.
+- **V7. Check jobs.**
+  - One small file in each of 9 units → 1 job.
+  - `**/*` → 9 jobs.
+  - 450 matches in one unit → 3 jobs, the largest prompt about 141.6k.
+  - Matches in 2 units → 2 jobs.
+- **V8.** A carried file gets its own area, diffed from the merge base and read whole.
+- **V9.** No legacy or `eval/` references remain, except the HANDOFF's deletion note. The `pipeline: legacy` and
+  `lead: true` warnings appear on both the valid and the salvaged config path.
+- **V10.** A forced task never holds more than 1 slot, another task starts at once on the free slot, and an unforced
+  task uses both slots.
+- **V11. The consolidator.**
+  - 8 units × 72 findings is one pass of 522k characters (rows average 907 characters).
+  - A forced 40 units is 5 groups, the largest 589k, under the 600k budget.
+- **V12. OCR shapes.**
+  - The real preview reasons seen: `unsupported_ext`, `user_exclude`, `deleted`, `binary`.
+  - A real 1.13.13 envelope (`manifest.coverage` with `failed: provider` and `excluded`) and five real 1.13.6
+    manifests parse.
+  - Every reason-table case maps as specified.
