@@ -16,6 +16,7 @@ type Leak = {
 	File: string;
 	StartLine: number;
 	EndLine: number;
+	StartColumn?: number;
 	Commit: string;
 	Fingerprint: string;
 	Attributes?: Record<string, string>;
@@ -93,20 +94,27 @@ export const betterleaks: Scanner = {
 		// identity: rule + file + line + a hash of the commit that introduced it. Two different secrets that land on the
 		// same line in different commits stay distinct, so a waiver covers exactly one leak (a rebase that rewrites the
 		// commit gives the leak a new identity; for secrets that is the safe direction)
-		const findings: Finding[] = leaks.map((l) => ({
-			origin: { kind: "scanner", tool: "betterleaks" },
-			rule: l.RuleID,
-			path: l.File,
-			startLine: l.StartLine,
-			endLine: l.EndLine,
-			severity: "critical",
-			category: "secret",
-			title: `Secret detected: ${l.RuleID}`,
-			body: `${l.Description}\n\nIntroduced in commit \`${l.Commit.slice(0, 10)}\`. **Rotate this credential**: removing it from the branch does not remove it from git history. If it is a false positive, a maintainer can waive it with \`@bumblebee waive <fp> <reason>\`.`,
-			anchorText: `${l.RuleID}:${l.File}:${l.Fingerprint.split(":").slice(-1)[0] ?? l.StartLine}:${l.Commit}`,
-			blocking: POLICIES.betterleaks!.blocks({ severity: "critical", rule: l.RuleID }),
-			meta: { commit: l.Commit, confidence: l.Attributes?.confidence ?? null },
-		}));
+		// two matches of one rule on one line in one commit are distinct leaks: number the repeats
+		const seen = new Map<string, number>();
+		const findings: Finding[] = leaks.map((l) => {
+			const base = `${l.RuleID}:${l.File}:${l.Fingerprint.split(":").slice(-1)[0] ?? l.StartLine}:${l.Commit}`;
+			const n = (seen.get(base) ?? 0) + 1;
+			seen.set(base, n);
+			return {
+				origin: { kind: "scanner", tool: "betterleaks" },
+				rule: l.RuleID,
+				path: l.File,
+				startLine: l.StartLine,
+				endLine: l.EndLine,
+				severity: "critical",
+				category: "secret",
+				title: `Secret detected: ${l.RuleID}`,
+				body: `${l.Description}\n\nIntroduced in commit \`${l.Commit.slice(0, 10)}\`. **Rotate this credential**: removing it from the branch does not remove it from git history. If it is a false positive, a maintainer can waive it with \`@bumblebee waive <fp> <reason>\`.`,
+				anchorText: n > 1 ? `${base}:${l.StartColumn ?? ""}#${n}` : base,
+				blocking: POLICIES.betterleaks!.blocks({ severity: "critical", rule: l.RuleID }),
+				meta: { commit: l.Commit, confidence: l.Attributes?.confidence ?? null },
+			} satisfies Finding;
+		});
 		return { scanner: this.name, completion: "ok", security: true, findings, durationMs };
 	},
 };

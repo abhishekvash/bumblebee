@@ -89,11 +89,15 @@ function advisory(
 				baseKeys.set(k, (baseKeys.get(k) ?? 0) + 1);
 			}
 			const findings: Finding[] = [];
+			const occurrences = new Map<string, number>();
 			for (const r of head) {
 				const text = await headLine(r.path, r.startLine);
 				const k = `${r.rule}|${r.path}|${text}`;
 				const pre = (baseKeys.get(k) ?? 0) > 0;
 				if (pre) baseKeys.set(k, baseKeys.get(k)! - 1);
+				// identical hits on identical lines are distinct occurrences (own fingerprint, thread, waiver)
+				const n = (occurrences.get(k) ?? 0) + 1;
+				occurrences.set(k, n);
 				findings.push({
 					origin: { kind: "scanner", tool: name },
 					rule: r.rule,
@@ -104,7 +108,7 @@ function advisory(
 					category: r.category,
 					title: r.title.slice(0, 140),
 					body: `${r.body}\n\n<sub>${name} · advisory</sub>`,
-					anchorText: text || `L${r.startLine}`,
+					anchorText: `${text || `L${r.startLine}`}${n > 1 ? ` #${n}` : ""}`,
 					// advisory: the versioned policy table says these never block
 					blocking: !pre && (POLICIES[name]?.blocks({ severity: r.severity, rule: r.rule }) ?? false),
 					meta: { preexisting: pre },

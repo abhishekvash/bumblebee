@@ -21,6 +21,7 @@ export async function ocrPlan(a: {
 	baseRuleJson?: string;
 	exclude: readonly string[];
 	scratch: string;
+	signal?: AbortSignal;
 }): Promise<{ preview: OcrPreview; groups: OcrRuleGroup[] }> {
 	const common = ["--repo", a.worktree, "--from", a.from, "--to", a.to, "--format", "json"];
 	if (a.baseRuleJson !== undefined) {
@@ -34,7 +35,9 @@ export async function ocrPlan(a: {
 		common.push("--rule", p);
 	}
 	if (a.exclude.length) common.push("--exclude", a.exclude.join(","));
-	const pv = await exec(a.bin, ["delegate", "preview", ...common], { cwd: a.worktree, timeoutMs: 120_000 });
+	const sig = a.signal ? { signal: a.signal } : {};
+	const pv = await exec(a.bin, ["delegate", "preview", ...common], { cwd: a.worktree, timeoutMs: 120_000, ...sig });
+	a.signal?.throwIfAborted();
 	if (pv.code !== 0) throw new Error(`ocr delegate preview failed: ${pv.spawnError ?? tail(pv.stderr || pv.stdout)}`);
 	const preview = JSON.parse(pv.stdout) as OcrPreview | null;
 	if (!preview || !Array.isArray(preview.reviewable_files))
@@ -45,7 +48,9 @@ export async function ocrPlan(a: {
 	const rl = await exec(a.bin, ["delegate", "rule", ...common, "--", ...files], {
 		cwd: a.worktree,
 		timeoutMs: 120_000,
+		...sig,
 	});
+	a.signal?.throwIfAborted();
 	if (rl.code !== 0) throw new Error(`ocr delegate rule failed: ${rl.spawnError ?? tail(rl.stderr || rl.stdout)}`);
 	const groups = (JSON.parse(rl.stdout) as { groups?: unknown } | null)?.groups;
 	const valid = (g: unknown): g is OcrRuleGroup => {

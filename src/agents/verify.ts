@@ -313,16 +313,20 @@ export async function verifyClaims(
 			// any verdict other than unverified needs a checked quote from the claim's file or a file connected to it
 			const relevant: Evidence[] = [];
 			for (const ev of valid) if (await related(a.worktree, item.f.path, ev.path)) relevant.push(ev);
-			// a duplicate is not a refutation: it stays visible and the consolidator merges it
+			// a duplicate is not a refutation: it stays visible and the consolidator merges it. It's only "confirmed"
+			// when it names another claim in this chunk and carries its own evidence
+			const dupTarget = raw.duplicateOf !== undefined ? items[raw.duplicateOf - 1] : undefined;
 			if (status === "refuted" && raw.refutation === "duplicate_of")
-				status = raw.reach && relevant.length > 0 ? "confirmed" : "unverified";
+				status = raw.reach && relevant.length > 0 && dupTarget && dupTarget !== item ? "confirmed" : "unverified";
 			else if (status === "refuted" && relevant.length === 0) {
 				status = "unverified";
 				out.invalidRefutations++;
 			} else if (status === "confirmed" && relevant.length === 0) status = "unverified";
 			const dup = raw.duplicateOf !== undefined ? items[raw.duplicateOf - 1]?.fp : undefined;
-			// reach × impact only rates a confirmed claim; otherwise the claim keeps its own severity
-			const severity = status === "confirmed" ? severityOf(raw.reach, raw.impact) : undefined;
+			// reach × impact only rates a confirmed claim; otherwise the claim keeps its own severity. A team check's
+			// severity is the team's decision (its config), never re-rated
+			const severity =
+				status === "confirmed" && item.f.origin.kind !== "check" ? severityOf(raw.reach, raw.impact) : undefined;
 			out.checks[item.fp] = {
 				status,
 				claimed: raw.status,

@@ -227,8 +227,10 @@ export async function aiReview(
 			baseRuleJson: p.base.ocrRuleJson,
 			exclude: p.base.config.exclude,
 			scratch,
+			signal: runtime.signal,
 		});
 	} catch (e) {
+		if (runtime.signal?.aborted) throw e;
 		return { status: "failed", detail: (e as Error).message, ...empty };
 	}
 	const batches = batchGroups(plan.groups, 8);

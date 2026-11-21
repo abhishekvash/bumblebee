@@ -77,8 +77,10 @@ export async function ocrReview(a: {
 		a.resume === false ? undefined : await resumableSession(a.bin, a.worktree, a.from, a.to, a.model, a.signal);
 	if (prior) {
 		const r = await runOcr(a, prior);
-		// OCR refuses a resume whose inputs changed (rules, provider, model, diff); then run fresh
-		if (r.status !== "failed") return { ...r, resumedFrom: prior, seconds: Math.round((Date.now() - t0) / 1000) };
+		// OCR refuses a resume whose inputs changed (rules, provider, model, diff); then run fresh. A resume that hit
+		// the usage limit is returned as is: a fresh run would hit the same limit and throw away the session's progress
+		if (r.status !== "failed" || r.quota)
+			return { ...r, resumedFrom: prior, seconds: Math.round((Date.now() - t0) / 1000) };
 	}
 	const r = await runOcr(a, undefined);
 	return { ...r, seconds: Math.round((Date.now() - t0) / 1000) };
@@ -176,7 +178,9 @@ async function runOcr(
 		...(a.signal ? { signal: a.signal } : {}),
 	});
 	a.signal?.throwIfAborted();
-	const limited = /usage limit|rate limit|quota/i.test(r.stdout + r.stderr);
+	// OCR's own status and error text only: review comments in the JSON can mention "rate limit" about the code
+	const LIMIT = /usage limit|rate limit|quota|429/i;
+	let limited = LIMIT.test(r.stderr);
 	const fail = (why: string) => ({
 		status: "failed" as const,
 		detail: `ocr review failed (exit ${r.code}): ${why}${limited ? " (model usage limit reached)" : ""}`,
@@ -193,7 +197,9 @@ async function runOcr(
 	// valid JSON of the wrong shape is a controlled OCR failure, not a crash of the review phase
 	if (!d || typeof d !== "object" || (d.comments !== undefined && !Array.isArray(d.comments)))
 		return fail("unexpected output shape");
-	const comments = (d.comments ?? []).filter(validComment);
+	const { comments: raw, ...envelope } = d;
+	limited ||= LIMIT.test(JSON.stringify(envelope));
+	const comments = (raw ?? []).filter(validComment);
 	const findings = ocrFindings(comments);
 	const quota = limited && d.status !== "complete";
 	const status = d.status === "complete" ? "done" : findings.length ? "partial" : "failed";
@@ -227,12 +233,19 @@ function validComment(c: unknown): c is OcrComment {
 
 /** OCR comments (CLI JSON output or session log `review_item_done` entries) as findings. */
 export function ocrFindings(comments: readonly OcrComment[]): Finding[] {
+	// two comments with the same title on the same code text at different lines are distinct findings: number the
+	// repeats, so each gets its own fingerprint (and its own verdict, thread and suppression)
+	const seen = new Map<string, number>();
 	return comments.map((c) => {
 		const first = c.content.split(/(?<=[.!?])\s/)[0] ?? c.content;
-		const anchor = (c.existing_code ?? "")
+		const code = (c.existing_code ?? "")
 			.split("\n")
 			.map((l) => l.trim())
 			.find(Boolean);
+		const key = `${c.path}|${first}|${code ?? `L${c.start_line}`}`;
+		const n = (seen.get(key) ?? 0) + 1;
+		seen.set(key, n);
+		const anchor = code !== undefined && n > 1 ? `${code} #${n}` : code;
 		return {
 			origin: { kind: "ai", reviewer: "ocr" },
 			rule: `ocr.${c.category ?? "general"}`,
