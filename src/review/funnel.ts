@@ -155,8 +155,11 @@ function similarTitles(a: string, b: string): boolean {
 	return shared / small.size >= 0.5;
 }
 
-/** At most this many hunter-only findings per review area (so a big PR isn't capped like a small one). */
-const HUNT_CAP_PER_AREA = 8;
+/**
+ * At most this many hunter-only findings per review area (so a big PR isn't capped like a small one), counted
+ * separately for findings with a checked quote and those without: a confirmed one never loses its slot to noise.
+ */
+const HUNT_CAP_PER_AREA = { confirmed: 16, unverified: 8 };
 
 /**
  * Apply verifier checks to stage-1 findings (rewrites keep the original fingerprint via meta.fpTitle) and add the
@@ -224,7 +227,7 @@ export function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null 
 		}
 		added.push(h);
 	}
-	// confirmed (quoted-evidence) hunter findings first, then by severity, so the cap drops the weakest
+	// confirmed first, then by severity, so each cap drops the weakest
 	added.sort(
 		(a, b) =>
 			Number(b.meta?.verify === "confirmed") - Number(a.meta?.verify === "confirmed") ||
@@ -232,10 +235,11 @@ export function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null 
 	);
 	const perArea = new Map<string, number>();
 	const kept = added.filter((f) => {
-		const k = String(f.meta?.areaId ?? f.meta?.area ?? "");
+		const kind = f.meta?.verify === "confirmed" ? "confirmed" : "unverified";
+		const k = `${kind}|${String(f.meta?.areaId ?? f.meta?.area ?? "")}`;
 		const n = perArea.get(k) ?? 0;
 		perArea.set(k, n + 1);
-		return n < HUNT_CAP_PER_AREA;
+		return n < HUNT_CAP_PER_AREA[kind];
 	});
 	return [...out, ...kept];
 }

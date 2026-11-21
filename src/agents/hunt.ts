@@ -113,6 +113,9 @@ Each finding: the path and NEW-file lines of the changed code it is about, a tit
 defect), a body (what breaks, in which situation, and the fix; 2 to 5 sentences), the trigger, reach, impact, and
 evidence quotes copied exactly from lines you read with read_file in this conversation (without line-number prefixes).
 A finding with no matching quote is shown only as unverified.
+A suggestion (optional) is the complete replacement text for exactly the finding's lines, as it should appear in the
+file: valid code with its indentation, no placeholders ("...", "…", "// rest unchanged"), no prose. Leave it out
+otherwise and describe the fix in the body.
 
 Work in a few large batches of reads: list the changed files' exports and state, grep their callers and writers, read
 the ranges you need. Then call submit_hunt once.
@@ -256,8 +259,9 @@ export async function hunt(
 				if (!changed.has(path)) continue;
 				const { valid } = await checkQuotes(a.worktree, r.reads, f.evidence ?? []);
 				// confirmed only with a checked quote from the finding's file or a file connected to it
-				let verified = false;
-				for (const ev of valid) if (!verified && (await related(a.worktree, path, ev.path))) verified = true;
+				let quoted: Evidence | undefined;
+				for (const ev of valid) if (!quoted && (await related(a.worktree, path, ev.path))) quoted = ev;
+				const verified = !!quoted;
 				if (!verified) out.unverified++;
 				out.findings.push({
 					origin: { kind: "ai", reviewer: "hunt" },
@@ -276,6 +280,8 @@ export async function hunt(
 						reach: f.reach,
 						impact: f.impact,
 						trigger: f.trigger,
+						// the checked quote, in the verifier's format: the consolidator weighs it like verified OCR evidence
+						...(quoted ? { quote: `${quoted.path}:${quoted.startLine} ${quoted.quote}` } : {}),
 						area: area.name,
 						// unique per area (names repeat when a big directory is split): the funnel's per-area cap uses it
 						areaId: i,
