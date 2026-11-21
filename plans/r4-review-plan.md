@@ -1,8 +1,10 @@
 # Round 4: one review plan per PR
 
-Spec: `plans/r4-review-plan-spec.md`. Reviews of the first draft:
-- `eval/results/self-review/r4-plan-review-fable.md` (2H 8M 6L);
-- `eval/results/self-review/r4-plan-review-muse.md` (5H 11M 8L).
+Spec: `plans/r4-review-plan-spec.md`. Two reviews of the first draft were written: Fable (2H 8M 6L) and Muse (5H 11M 8L).
+
+**This plan needs no file under `eval/`.** Step 1 deletes the whole directory. The reviews were stored in
+`eval/results/self-review/`, and they remain in git history (they are present at `7f57919`). Every finding is
+summarized in Appendix A and answered in §10, and every number taken from `eval/` is copied into Appendix B.
 
 This is revision 2. Every finding is answered in §10, and the coordinator's decisions on the reviews are applied. No
 source code has changed yet: phase 2 starts only on an explicit go. Line numbers are for `799df7f`, where `src/` is
@@ -83,7 +85,8 @@ There are six partitionings and budgets, and coverage logic in four places:
 ### 2.1 This repo as one PR
 
 These are the snapshot measurements of revision 1, which Muse reproduced exactly. The snapshot: `main` is an empty
-commit and `pr` is the repo minus `eval/`, `spikes/`, `vendor/`, `plans/`, `rules/osv-probe/` and the lockfile.
+commit and `pr` is the repo minus `eval/` (gone after step 1), `spikes/`, `vendor/`, `plans/`, `rules/osv-probe/` and
+the lockfile.
 
 | | Value |
 |---|---|
@@ -108,7 +111,7 @@ commit and `pr` is the repo minus `eval/`, `spikes/`, `vendor/`, `plans/`, `rule
 
 The verifier, hunter and consolidator all run on the 2 `claude-code` slots. The model is calibrated on run 2 of the
 self-review: 8 units, 311 claims (39 per unit), about 572 open findings (about 72 per unit), 74 min and about $27 list
-price (`run2-review.md`, HANDOFF). Inputs per conversation:
+price (Appendix B). Inputs per conversation:
 
 | Stage | Conversations | Duration | List price |
 |---|---|---|---|
@@ -523,12 +526,14 @@ Delete:
 - `reviewerInstructions` (`prompts.ts:24`), and the `batch` and `lead` roles (`models/index.ts:24,72,74`);
 - `atlasContext` (`atlas/context.ts:54`) and whatever only it uses (history and blast-radius helpers, if `rg` shows
   no other user). `graphFor`, `buildImportGraph` and `whoUses` stay;
-- **The whole eval harness** (the user: "we don't need evals anymore"):
-  - `eval/run.ts`, `eval/compare.ts`, `eval/funnel.ts`, `eval/mine.ts`, `eval/build-known.ts` and `eval/cases/`;
+- **The whole `eval/` directory** (user decisions: "we don't need evals anymore"; the results go too):
+  - the harness: `eval/run.ts`, `compare.ts`, `funnel.ts`, `mine.ts` and `build-known.ts`;
+  - `eval/cases/`, `eval/results/` (including the self-review reports, the product audit and both plan reviews),
+    and `eval/RESULTS.md`;
   - `"eval"` in `tsconfig.json`'s `include`.
 
-  `eval/results/` and `eval/RESULTS.md` stay as historical records: the self-review reports and plan reviews live
-  there.
+  Everything stays in git history before the step-1 commit. Earlier rounds' `plans/*.md` keep their historical
+  `eval/` references unchanged.
 - **Code in `src/` that exists only for the harness:**
   - the exports of `applyFunnel` (`funnel.ts`), and of `ocrFindings` and `OcrComment` (`ocr-review.ts`): only eval
     imported them from outside their module, so they become module-private;
@@ -556,15 +561,21 @@ Docs and comments to update:
 - `src/atlas/README.md:16`: the atlas A/B "run `eval/run.ts` with and without atlas context" goes with
   `atlasContext`. The README says the context section was retired, and that a future A/B would come from pilot data;
 - `src/config/repo-config.ts:25`: the `lead` comment cites `eval/RESULTS.md`. It becomes "Retired in round 4;
-  parsed only to warn";
+  parsed only to warn", with no `eval/` reference;
 - `funnel.ts:8`, `models/index.ts:10`, `subagent.ts:161`, `admission.ts:2`;
-- `eval/RESULTS.md:44`: add a dated note at the top that the harness was deleted in round 4, and that the lead
-  decision was reversed;
-- HANDOFF:
-  - drop "Results: `eval/RESULTS.md`" as a living source; keep the `eval/results/` report paths as history;
-  - state that evals are gone, and that quality is now judged on the pilot;
-  - keep the self-review snapshot recipe (`HANDOFF.md:59-62`, a CLI dry run, not the harness) only as a record. Self-
-    review runs already stopped.
+- `tsconfig.json:19`: remove `"eval"`;
+- `HANDOFF.md` (no `eval/` path may remain):
+  - line 3: drop "Results: `eval/RESULTS.md` and `eval/results/`";
+  - drop the whole "Eval highlights" section (`:48-62`), the self-review snapshot recipe included, since self-review
+    runs stopped. In its place, one line: "Eval results, the eval harness and the self-review reports (run 1, run 2,
+    fixer reports, the product audit, the round-3 and round-4 plan reviews) were deleted in round 4; they are in git
+    history before the commit 'Retire legacy pipeline and evals' (e.g. `git show <that commit>^:eval/RESULTS.md`)."
+    The highlight numbers worth keeping (PR #38 7/9, run 2's 74 min / ~$27) move into that line or the round-4
+    entry;
+  - open item 0 (`:66`) and the "How we review changes now" paragraph (`:95`): name the product audit without its
+    path ("in git history");
+  - open item 1 (`:78`): the unfixed run-2 mediums and lows are "in git history (run2-review.md)";
+  - add the round-4 state: evals are gone, and quality is judged on the pilot.
 
 ## 4. Per stage: what changes
 
@@ -649,8 +660,8 @@ Docs and comments to update:
     about twice as long (forced 40 ≈ 12 h); "large" reviews of ≤8 units keep both slots, because a 1-slot limit would
     stretch them from ~75 min to ~2.5 h.*
 13. **No old-checkpoint compatibility.** Nothing is deployed.
-14. **Legacy first**, with `atlasContext` and the **whole eval harness** deleted (user decision: "we don't need evals
-    anymore"). `eval/results/` and `eval/RESULTS.md` stay as records. Every "check on the next eval run" item is
+14. **Legacy first**, with `atlasContext` and the **whole `eval/` directory** deleted, results included (user
+    decisions). This plan copies what it needs (Appendices A and B). Every "check on the next eval run" item is
     replaced by a model-free check or the pilot.
 15. **Oversized concerns are still split in path order** (Muse M6.1 not taken). Path order keeps directories
     together. This repo's giant concern is `src/`, with imports across all its subdirectories, so any size cut
@@ -732,10 +743,9 @@ The snapshot repo is built as in §2.1. Each script imports `src/` and runs with
   gives carried areas diffed from the merge base. They are ignored on a full review.
 - **V9. Legacy retirement.**
   - `rg 'aiReview|runLead|leadTurn|LeadDoc|leadConversationId|ocrPlan|batchGroups|reviewerInstructions|atlasContext|"batch"|"lead"|eval/'`
-    over `src/`, `docs/`, `tsconfig.json` and `package.json` shows no leftovers. Only historical mentions of
-    `eval/results/` remain, in the HANDOFF.
-  - `ls eval` shows only `RESULTS.md` and `results/`.
-    shows no leftovers.
+    over `src/`, `docs/`, `HANDOFF.md`, `tsconfig.json` and `package.json` shows no leftovers. Only the deletion note
+    in the HANDOFF mentions eval, with no path. Earlier `plans/*.md` are exempt.
+  - `test ! -e eval` holds.
   - A config with `pipeline: legacy` and `lead: true` gives the warnings on both the valid and the salvaged path.
 - **V10. Fairness.** Timed fake `fn`s through the per-task limit and `Admission` with a cap of 2:
   - forced task A queues 20 calls and never holds more than 1 slot;
@@ -750,8 +760,7 @@ The snapshot repo is built as in §2.1. Each script imports `src/` and runs with
      `exclude_reason`, and check the 180 s timeout path.
   2. `ocr review --format json` on a range whose files are **all** excluded by type, with `HOME` pointed at an empty
      directory (no provider configured, so no model can be called). That captures a real 1.13.13 envelope: `status`,
-     `manifest.terminal_state = skipped`, `coverage.excluded`. My planning attempt was refused by the sandbox, so
-     this needs the user's approval.
+     `manifest.terminal_state = skipped`, `coverage.excluded`. The user approved this run for phase 2.
   3. Run the parser over the 5 real `run_manifest` records in `~/.opencodereview/sessions` (1.13.6) and over the two
      captures above.
   4. Anything still unseen from a live review (the `failed` and `waived` entries in 1.13.13) is checked by the pilot's
@@ -760,7 +769,8 @@ The snapshot repo is built as in §2.1. Each script imports `src/` and runs with
 
 ## 9. Ordered checklist (phase 2, after an explicit go; one commit per item, tsc and biome clean)
 
-1. **Retire legacy** (§3.10). V9.
+1. **Retire legacy pipeline and evals** (§3.10): the whole `eval/` directory, with the reference fixes, in one
+   commit with that title (the HANDOFF note points at it). V9.
 2. **Size policy and override** (§3.8):
    - `--force` parsing;
    - label events and the webhook permission check;
@@ -791,7 +801,7 @@ The snapshot repo is built as in §2.1. Each script imports `src/` and runs with
 10. **Docs**:
     - `docs/setup.md`: the env vars, the ceiling and its cost, the router slot, fairness, OCR coverage wording;
     - `docs/checks.md`: rule checks and broad checks vs skipped files;
-    - HANDOFF and the `eval/RESULTS.md` note (§3.10).
+    - the HANDOFF round-4 entry. The eval edits themselves are done in step 1.
 11. **Final pass.** tsc and biome, V1–V12 on the final tree, and a short results note appended here.
 
 ## 10. Review responses
@@ -848,3 +858,69 @@ Each finding is marked **Taken** (where in this plan) or **Rejected** (with the 
 | L7 | **Taken.** The gap line is capped; the rest goes to the check run (§3.3). |
 | L8 | **Taken.** `expectedUnits` is shared by dispatch and coverage; OCR feeds coverage; slices are not stored; the base-branch wording; `areaId` is the area index and `huntAreas` counts areas (§3.3, §3.5, §3.8, §3.9). |
 | Simplification | **Taken.** `PlanUnit` holds no text or ranges; packing; no compatibility; no chunking; legacy first. |
+
+## Appendix A: the plan-review findings (from the deleted review files)
+
+The full reviews are in git history at `7f57919`. Each line here is the finding as the reviewer stated it; the
+answer is in §10.
+
+**Fable**
+
+| # | Finding |
+|---|---|
+| H1 | The 40-unit ceiling was sized on stage 1 only; the verifier (chunks of 8 claims, 2 at a time) and the consolidator (all findings in one prompt) grow with the PR on the same 2 Opus slots. Estimated about 236 Opus conversations, ~6 h and ~$130 at 40 units, and a consolidator prompt of megabytes. |
+| H2 | A failed or short file inventory (`fileWeights(...).catch(() => [])`) gives an empty plan, and an empty plan reads as "everything was reviewed" and advances `lastReviewedSha`. |
+| M1 | The cross-area pass is one conversation whatever the PR's size, and its map is mostly noise (75% of edges cross areas); per-unit slices would catch more for less. The incremental rule was specified twice, differently. |
+| M2 | A renamed file is read as a wholly new file (a path-limited diff loses the rename pairing): a 300-line rename with a 1-line edit is 340 characters whole-range, 12,023 path-limited. A moved package would count at full size against the nudge and the ceiling. |
+| M3 | Cutting LLM checks by unit fragments a narrow check into many small jobs and loses its cross-file view; checks × units become the critical path. |
+| M4 | Aux units sit outside the ceiling, so a catch-all check on a lockfile or generated file is unbounded again. |
+| M5 | The OCR mapping was written from source. Real 1.13.6 manifests have `selected`, `completed`, `reused`, `failed`, `waived` and no `excluded`. `ocr review --preview` (no LLM) gives `will_review` and `exclude_reason` per file. A preview of a 3 MB single-line JSON hadn't returned after 120 s. |
+| M6 | A big review sits in front of every other PR on the 2 Opus slots for hours; pools larger than the provider cap make it worse. |
+| M7 | The new `aiCovered` and "possibly fixed" rules are true on empty sets and undefined when AI is off; `tooLarge` didn't say whether the verifier and consolidator run. |
+| M8 | One failed unit makes the next push review the whole range again, and a failed unit is never retried inside the task. |
+| L1 | Old-checkpoint handling contradicts "nothing is deployed" and was incomplete. |
+| L2 | Legacy leftovers: `docs/setup.md:131`, `atlas/README.md:16`, `leadConversationId`, `atlasContext`, the legacy-only ledger read, `RESULTS.md:44`. |
+| L3 | Cross-area findings would share `ai:hunt`, so unit hunters would mark them "possibly fixed". |
+| L4 | The too-large message didn't say what makes the PR big. |
+| L5 | `unitDiff` must use the stored budget, not the environment; oversized files leave small remainder units. |
+| L6 | Check the OCR timeout against the one measured run (big4: 1,568 s, already over the 25-min floor). |
+
+**Muse**
+
+| # | Finding |
+|---|---|
+| H1 | Expected sets ignore stages that legitimately don't run (AI off, design triage skip or disabled, a cross pass with no edges, `tooLarge`), which gives false "Not fully reviewed" lines. |
+| H2 | The new `aiCovered` freezes `lastReviewedSha` for AI-disabled and empty reviews, and for one persistently failing unit. It is ambiguous whether it is per file or global. |
+| H3 | Nothing guarantees the partition is complete: units came from weights, not the path inventory, and the patch parser can lose paths (binary or mode-only sections). |
+| H4 | The ceiling and latency math counted stage 1 only (as Fable H1); the router slot is held throughout. |
+| H5 | Subset readers (checks, design) inherit unit fragmentation: up to one conversation per unit. |
+| M1 | `reread` was undefined where rule checks read only hit units; there is a vacuous-truth trap for paths in no unit; ast-grep completion is the real re-read. |
+| M2 | Keys hashed only the diff slice, not the whole input; stage memos above `runSubagent` return whole outcomes first; old outcomes have no `reads`. |
+| M3 | Unenumerated OCR exclusions (`secret_exclude`, `user_exclude`, …) were invisible; the unknown-manifest rule was missing; OCR's `completed` is a file-level claim. |
+| M4 | Aux units could read repo-`exclude`d files, and they escaped the ceiling. |
+| M5 | Building the cross-area map (names and uses per language) is the largest new-code item; the graph is capped; incremental edges were delta × delta only; findings on unchanged files get dropped; the 402 figure's script wasn't described. |
+| M6 | Cheaper cross-area designs weren't weighed: re-split oversized concerns by sub-concern, or per-unit slices. |
+| M7 | Old-checkpoint compatibility was half-built; drop it. |
+| M8 | Line-chunking a long line (round-3 L2) would break `@@` counts and anchors; the header-only part is already fixed. |
+| M9 | Checklist order: retire legacy first; plan steps 2, 3 and 5 can't compile apart; the `tooLarge` gate came too late. |
+| M10 | The prompt arithmetic behind 100k didn't hold: today's check prompt is about 122k, and the hit list wasn't really capped at 50k. |
+| M11 | No cross-PR fairness story. |
+| L1 | Hunter key citation: `hunt.ts:253`. |
+| L2 | The design key table was ambiguous: four distinct keys exist. |
+| L3 | OCR `--timeout` semantics weren't verified; the cap only binds above 50 units. |
+| L4 | New env vars need validation. |
+| L5 | Cross-area input must be wrapped in `untrusted()` and bounded. |
+| L6 | More legacy remains: the aggregate dedupe (it fires in the funnel too), `leadConversationId`, `AiOutcome.prompts`, the `admission.ts:2` comment, and the removed-option and salvage paths. |
+| L7 | Gap rendering can blow the summary budget. |
+| L8 | Loose ends: OCR input to `planCoverage`; dispatch and coverage must share one expected-set function; stored interfaces; "exclude on the default branch"; `areaId` vs parts. |
+
+## Appendix B: numbers copied from the deleted `eval/` files
+
+| Source (deleted) | Numbers this plan uses |
+|---|---|
+| `eval/results/self-review/run2-review.md`, HANDOFF | Self-review run 2 of this repo: 8 areas; 311 claims checked (255 confirmed, 39 unverified, 16 refuted); 29 hunter findings; 266 duplicates merged; 24 inline; about 572 open findings; **74 min, ~$27 list price**. Calibration: 39 claims and ~72 findings per unit. |
+| `eval/results/funnel4-pr38.json` | PR #38, 2 runs: verifier $2.443 and $2.449 for 7 conversations each (50 claims), so **~$0.35 per chunk**; hunter **$0.361 and $0.612** for one conversation; consolidator $0.171 and $0.195; 439 s and 470 s per run. |
+| `eval/results/funnel-big4-sol62.json` | Big4 PR: OCR stage **1,568 s** (8.2M tokens); the stage-1 wall time was 1,568 s. |
+| `eval/results/self-review/r3-product-review2.md` | Round-3 M3: no ceiling on parts after `splitDiff`; LLM check jobs run one after another; the 50k match reserve is taken for any match. M1 (index keys vs. ast-grep order) was fixed by sorting and `jobKey`. |
+| `eval/RESULTS.md:44` | The lead pass: +1/20 recall for about +70% cost, kept as opt-in. Reversed in round 4. |
+
