@@ -31,9 +31,9 @@ was actually read and is related to the finding. Severity is computed as reach �
 Stage 3: Opus consolidation. It merges duplicates, decides inline vs summary, and ranks. It cannot delete findings.
 Confirmed high and critical findings, and focused-check findings, always go inline. `maxInline` is optional.
 
-Blocking scanner findings bypass stages 2 and 3. Big PRs are split into review areas (import graph plus directories,
-about 1500 logic lines each; generated and lock files are skipped). No diff is truncated silently. PRs with several
-independent concerns get a nudge to stack. Stacked PRs read their config from the default branch.
+Blocking scanner findings bypass stages 2 and 3. Every PR is split once into a review plan (round 4, below): units of
+at most 100k diff characters; generated and lock files are skipped. No diff is truncated silently. PRs with several
+independent concerns get a nudge to stack, and PRs above 8 units get no AI review unless forced. Stacked PRs read their config from the default branch.
 
 ## Models (`src/models/index.ts`)
 - Opus 5.5 via the vendored pi-claude-code (Claude Code CLI): verifier (medium), hunter (high), consolidation, replies.
@@ -53,16 +53,30 @@ pipeline and evals" (e.g. `git show <that commit>^:eval/RESULTS.md`). Highlights
 known issues and the funnel kept 7/7 visible; monorepo #1759, 6/8 of the human reviewer's comments; the second
 self-review of this repo (8 areas) took 74 min and cost about $27 list price. Quality is now judged on the pilot.
 
+## Round 4: one review plan per PR (branch `abhishekvash/r4-review-plan`, not merged)
+Plan and decisions: `plans/r4-review-plan.md` (reviewed by Fable and Muse; the user approved it with six decisions).
+- The PR is split once, in `prepare`, into a review plan (`src/review/plan.ts`): units of at most 100k characters of
+  diff, packed by import links and directories, no area cap. Renames are diffed with their old path. A changed file in
+  no unit fails the review loudly. OCR, the hunter (one conversation per unit, with an interface slice), design and LLM
+  checks (both packing several units per conversation) read through it; verifier, consolidator, gate and render stay
+  whole-PR.
+- Coverage is one check (`src/review/coverage.ts`): every unit read by every stage that should read it; OCR per file
+  from `ocr review --preview` and its run manifest. Files no reviewer read are carried into the next push
+  (`PrState.unreadPaths`), so `lastReviewedSha` always advances.
+- Size policy (user decision): note above 3 units, no AI review above 8 unless forced (`@bumblebee review --force` for
+  that commit, or the `bumblebee:force-review` label while it stays; writers only). A forced review takes one Opus slot.
+  Full cost: 3 units ~36 min / ~$10, 8 units ~75 min / ~$27, forced 40 units ~12 h / ~$135. This repo as one PR is
+  9 units.
+- The consolidator splits by area above 600k characters of findings (only forced reviews reach it).
+- The legacy pipeline, the lead pass, OCR delegate mode, the atlas context section and `eval/` were deleted.
+
 ## Open items
 0. **Round 3 (2026-11-21): done and merged.** Product audit (in git history) →
    17 code fixes (`plans/r3-fixes.md`, reviewed: `r3-fixes-review.md`), product changes (`plans/r3-product.md`,
    reviewed twice: `r3-product-review.md`, `r3-product-review2.md`). fallow, ruff and hadolint removed (0 actionable
    findings in every run). Rule from the user: filtering findings is fine; not reading part of the change because of
    a size limit is not, so diffs are split (`splitDiff`), never cut, and anything unread is named in the summary.
-   **Next round: one review plan per PR.** Split the PR once into areas sized to the smallest prompt budget, shared
-   by OCR, hunter, design and LLM checks (replacing each stage's own splitting); verifier, consolidator, gate, ledger
-   and render stay whole-PR; one cross-area pass for bugs spanning areas; decide part caps/parallelism there
-   (open M3 in `r3-product-review2.md`). Retire the legacy pipeline if nothing needs it.
+   The next round, one review plan per PR, is round 4 (above).
 1. **Second self-review triage: done** (2026-11-21). Fixed every real inline finding and the mediums that touch
    security, the gate, durability and publishing (see `git log` from "Publishing/replies" onward). The rest of the
    ~112 confirmed mediums and ~83 lows (performance, edge cases, prompt wording) are not done; they're in git history
@@ -100,7 +114,7 @@ fix list of 17 items) is in git history.
   `security`; `degraded × specific` is low. Hunter evidence reaches the consolidator like verified OCR.
 - Input coverage: no reviewer's diff is cut any more. `splitDiff` (review/diff-budget.ts) splits a diff that doesn't
   fit a prompt at files, hunks, then lines, and the hunter, design, LLM focused checks (also every ast-grep match, in
-  batches of 200) run one conversation per part (round 4 replaces this with one review plan per PR). Anything still not read (a failed stage, part
+  batches of 200) ran one conversation per part (round 4 replaced this with one review plan per PR). Anything still not read (a failed stage, part
   or chunk, unanswered claims) is named in the summary's "Not fully reviewed" warning. At this repo's size (~17k
   lines, 8 areas) the hunter and design need no extra conversations; a focused check covering every file needs 7.
 - `exclude` (docs/setup.md) is the way to mark vendored or reference code; betterleaks still scans it. This repo has

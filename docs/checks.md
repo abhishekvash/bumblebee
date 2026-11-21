@@ -17,7 +17,8 @@ Flag any handler that builds SQL by string concatenation or template literals…
 
 Three modes:
 1. **LLM only** (no `rule`): a reviewer on the check's `model` tier checks only this rule on the matching files. Advisory.
-2. **ast-grep + LLM** (`rule`, `llm: true`): structural matches are confirmed or rejected by the LLM. Advisory.
+2. **ast-grep + LLM** (`rule`, `llm: true`): structural matches are confirmed or rejected by the LLM. Advisory. The LLM
+   reads only the parts of the PR that hold a match; a matching file with no match was still re-read, by ast-grep.
 3. **Deterministic** (`rule`, `llm: false`): every ast-grep hit is a finding. With `blocking: true` it **fails the check**
    like a security scanner (waivable with `@bumblebee waive`).
 
@@ -29,3 +30,9 @@ message: Use the logger instead of console.log
 rule:
   pattern: console.log($$$ARGS)
 ```
+
+What an LLM check reads: the PR's review plan (see `docs/setup.md`, "Review size and cost"). The changed sections of the
+check's matching files are packed into as few conversations as fit the prompt budget, so a check that matches one small
+file in each part of a big PR is one conversation, not one per part. Generated, lock and build files are not read by a
+broad check (`paths: ["**/*"]`), like every other reviewer; a check whose matching files are *all* generated or lock
+files (a check aimed at `pnpm-lock.yaml`, say) does read them. Files in `exclude` are never read.
