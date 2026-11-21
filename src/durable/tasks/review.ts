@@ -84,6 +84,8 @@ type Work = {
 		markdown?: string;
 		detail?: string;
 		findings: AiOutcome["findings"];
+		/** Per plan unit index: read, or the failure. */
+		unitReads?: Record<number, { done: true } | { failed: string }>;
 	} | null;
 	funnel: FunnelWork | null;
 	conclusion: string | null;

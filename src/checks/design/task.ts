@@ -12,7 +12,7 @@
  * no-key fallback); without an index the sweep is "degraded" (rg-only) and says so.
  */
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -21,16 +21,15 @@ import { type ConversationId, configure, defineExtension, defineTool, type Tx } 
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
 import { codemodeEnabled, REVIEWER_CODEMODE } from "../../agents/codemode.ts";
 import { untrusted } from "../../agents/prompts.ts";
-import { RetryLater, reportedTurn, settleAll } from "../../agents/subagent.ts";
+import { pool, RetryLater, reportedTurn } from "../../agents/subagent.ts";
 import { bindReviewer, grepTool, listFilesTool, readFileTool, unbindReviewer } from "../../agents/tools.ts";
-import { matchesAny } from "../../config/repo-config.ts";
 import { commitValue } from "../../durable/util.ts";
 import { git, isAncestor, showFile } from "../../git/workspace.ts";
 import { buildSnapshot, loadSnapshot, search } from "../../index/embed.ts";
 import { withTaskLimit } from "../../models/task-limit.ts";
-import { splitDiff } from "../../review/diff-budget.ts";
 import type { Finding } from "../../review/finding.ts";
 import type { Prepared } from "../../review/pipeline.ts";
+import { envInt, isSource, type Packed, packUnits } from "../../review/plan.ts";
 import { ROOT, services } from "../../runtime.ts";
 import { asTool, removeTree, toolDir, toolEnv } from "../../tooluser.ts";
 import { Jev } from "./jev.ts";
@@ -272,25 +271,22 @@ async function blobRange(mirror: string, sha: string, path: string, start: numbe
 
 // biome-ignore lint/suspicious/noExplicitAny: runtime generics
 type RT = any;
-/** The diff one design conversation reads; a bigger area is reviewed in several parts. */
-const DESIGN_DIFF_BUDGET = 150_000;
 type DesignOutcome = {
 	status: "done" | "skipped" | "degraded" | "failed" | "disabled";
 	markdown?: string;
 	detail?: string;
 	findings: Finding[];
+	/** Per plan unit index: read, or the failure (after one retry). Absent when design didn't run. */
+	unitReads?: Record<number, { done: true } | { failed: string }>;
 };
 
 export async function runDesignCheck(runtime: RT, p: Prepared, context: Context): Promise<DesignOutcome> {
 	// the repo opted out of AI: no classifier, embedding or model calls
 	if (!p.base.config.ai) return { status: "disabled", detail: "ai: false in repo config", findings: [] };
 	const s = services();
-	const isSource = (f: string) => /\.(ts|tsx|js|jsx|mjs|py|go)$/.test(f);
-	// the same filtering the area planner applies (repo exclude, generated/lock/build files), also when the PR is
-	// small enough to be one area
-	const skipped = new Set([...p.plan.skipped, ...p.plan.excluded]);
-	const files = p.deltaPaths.filter((f) => isSource(f) && !skipped.has(f) && !matchesAny(f, p.base.config.exclude));
-	if (files.length === 0) return { status: "skipped", detail: "no source files changed", findings: [] };
+	// the plan's source units (excluded and generated/lock/build files are never in one)
+	const expected = p.plan.units.flatMap((u, k) => (u.source ? [k] : []));
+	if (expected.length === 0) return { status: "skipped", detail: "no source files changed", findings: [] };
 	const snapshotDir = join(s.config.paths.index, p.repo.replace("/", "__"));
 	// 1. triage on the PR diff (jev.py runs in the worktree: base...HEAD)
 	const triage: { tier: string; structure?: number; reason?: string } =
@@ -330,74 +326,80 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 				degraded = `index ${current ? "refresh" : "build"} failed: ${e.message.slice(0, 200)}`;
 			});
 	}
-	// 3. design reviewer subagent(s): one per review area on big PRs, so a large change gets focused structural review
+	// 3. design reviewer conversations over the plan's source units: consecutive units' source sections packed up to the
+	// plan budget (a unit's sections are never split), so a thin slice of a big PR is one conversation, not one per unit
 	const pick = await s.admission.pick("design");
 	if ("unavailable" in pick) {
 		if (pick.retryAt !== undefined) throw new RetryLater(pick.retryAt, pick.unavailable);
-		return { status: "failed", detail: pick.unavailable, findings: [] };
+		return {
+			status: "failed",
+			detail: pick.unavailable,
+			findings: [],
+			unitReads: Object.fromEntries(expected.map((k) => [k, { failed: pick.unavailable }])),
+		};
 	}
 	const model = pick.model;
 	const thinking = pick.thinking;
-	const planned = (
-		p.plan.areas.filter((a) => !a.aux).length > 1
-			? p.plan.areas.filter((a) => !a.aux)
-			: [{ name: "the whole change", paths: files, lines: 0 }]
-	)
-		.map((a) => ({ name: a.name, paths: a.paths.filter(isSource) }))
-		.filter((a) => a.paths.length > 0);
-	// every changed line is read: an area whose diff doesn't fit one prompt is reviewed in several parts (split at
-	// files, then hunks), one conversation each
-	const areas: { name: string; paths: string[]; diff: string; of: number }[] = [];
-	for (const a of planned) {
-		const diff = await git(p.mirror, [
-			"--literal-pathspecs",
-			"diff",
-			"--no-color",
-			"-M",
-			`${p.deltaFrom}..${p.headSha}`,
-			"--",
-			...a.paths,
-		]);
-		const split = splitDiff(diff, DESIGN_DIFF_BUDGET);
-		for (const [k, d] of split.entries()) {
-			const own = d.paths.filter((f) => a.paths.includes(f));
-			areas.push({
-				name: split.length > 1 ? `${a.name} (part ${k + 1} of ${split.length})` : a.name,
-				paths: own.length ? own : a.paths,
-				diff: d.text,
-				of: split.length,
-			});
-		}
-	}
+	type Job = Packed;
+	const jobs: Job[] = await packUnits(p, expected, isSource);
+	if (jobs.length === 0) return { status: "skipped", detail: "no source changes to review", findings: [] };
+	const jobName = (j: Job) =>
+		j.names.length <= 3 ? j.names.join(" + ") : `${j.names.slice(0, 3).join(" + ")} + ${j.names.length - 3} more`;
 	const persona = await fs.readFile(join(DIR, "persona.md"), "utf8");
 	const principles = await fs.readFile(join(DIR, "principles.md"), "utf8");
-	const results: {
+	const instructions = `${persona}\n\n## Principles\n${principles}${codemodeEnabled() ? DESIGN_CODEMODE_HINT : ""}`;
+	type Result = {
+		job: number;
 		name: string;
 		result?: { report: string; findings: DesignFinding[] };
 		error?: string;
-		/** e.g. a semantic search failure inside this area's sweep */
+		/** e.g. a semantic search failure inside this job's sweep */
 		degraded?: string | null;
-	}[] = [];
-	const queue = areas.map((area, i) => ({ area, i }));
-	await settleAll(
-		Array.from({ length: Math.min(Number(process.env.BB_DESIGN_PARALLEL ?? 3), queue.length) }, async () => {
-			for (let job = queue.shift(); job; job = queue.shift()) results.push(await designArea(job.area, job.i));
-		}),
-	);
-	async function designArea(area: (typeof areas)[number], i: number): Promise<(typeof results)[number]> {
-		const scratch = join(p.worktree, "..", `${p.worktree.split("/").pop()}.design-${i}`);
+	};
+	const results = new Map<number, Result>();
+	const designJob = async (job: Job, i: number): Promise<void> => {
+		results.set(i, await runJob(job, i));
+	};
+	await pool(jobs, envInt("BB_DESIGN_PARALLEL", 3), designJob);
+	// a failed job gets one more try in this task (a fresh round: new conversation and request id)
+	const retry = jobs.map((job, i) => ({ job, i })).filter(({ i }) => !results.get(i)?.result);
+	if (retry.length) await pool(retry, envInt("BB_DESIGN_PARALLEL", 3), ({ job, i }) => designJob(job, i));
+	async function runJob(job: Job, i: number): Promise<Result> {
+		const name = jobName(job);
+		const others = jobs
+			.filter((_, j) => j !== i)
+			.map(
+				(o) =>
+					`- ${jobName(o)}: ${o.paths.slice(0, 10).join(", ")}${o.paths.length > 10 ? `, … (${o.paths.length - 10} more)` : ""}`,
+			)
+			.join("\n");
+		const scope =
+			jobs.length > 1
+				? `This change is large, so its design review is split into ${jobs.length} parts. Yours is part ${i + 1} (named in the block below). Review the structure of these files in depth; other reviewers cover the other parts, but do look across the boundary for duplication and misplaced responsibilities.\n\n${untrusted("area", name)}\n\nOther parts:\n${untrusted("other-areas", others)}\n\n`
+				: "";
+		const content = `${scope}Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files (one per line):\n${untrusted("files", job.paths.join("\n"))}\n\n${untrusted("diff", job.text)}`;
+		// four durable keys, all from a hash of what the conversation reads: the conversation, its result, failed rounds
+		// and the request id. A rerun that built a different prompt never gets this answer
+		const h = createHash("sha256")
+			.update("design\0")
+			.update(instructions)
+			.update("\0")
+			.update(content)
+			.digest("hex")
+			.slice(0, 16);
+		const memoKey = `design:${h}`;
+		const scratch = join(p.worktree, "..", `${p.worktree.split("/").pop()}.design-${h}`);
 		toolDir(scratch);
-		const memoKey = areas.length > 1 ? `design:conv:${i}` : "design:conv";
 		const done = (await runtime.memo(`${memoKey}:result`, context)) as Binding["result"] | undefined;
-		if (done) return { name: area.name, result: done };
+		if (done) return { job: i, name, result: done };
 		// a turn that settled without a result must not be replayed: its requestId is idempotent, so a rerun would get the
 		// old failure back forever. Each failed round gets a write-once marker and a fresh conversation and request id.
 		const failedKey = (n: number) => `${memoKey}:failed:${n}`;
 		let round = 0;
 		while (await runtime.memo(failedKey(round), context)) round++;
 		const settledFailure = () => runtime.memo(failedKey(round), true, context);
-		const convKey = round ? `${memoKey}:r${round}` : memoKey;
-		const requestId = `design:${p.headSha}:${i}${round ? `:r${round}` : ""}`;
+		const convKey = round ? `${memoKey}:conv:r${round}` : `${memoKey}:conv`;
+		const requestId = `design:${h}${round ? `:r${round}` : ""}`;
 		const conversationId =
 			(await runtime.memo(convKey, context)) ??
 			(await runtime.memo(
@@ -411,7 +413,7 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 							thinkingLevel: thinking,
 							extensions: codemodeEnabled() ? [DesignTools, REVIEWER_CODEMODE] : [DesignTools],
 							...(codemodeEnabled() ? { modelTools: DESIGN_MODEL_TOOLS } : {}),
-							instructions: `${persona}\n\n## Principles\n${principles}${codemodeEnabled() ? DESIGN_CODEMODE_HINT : ""}`,
+							instructions,
 							cwd: p.worktree,
 							maxTurns: 40,
 						});
@@ -432,31 +434,13 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 		designBindings.set(conversationId as number, binding);
 		bindReviewer(conversationId as number, p.worktree);
 		try {
-			const others = areas
-				.filter((_, j) => j !== i)
-				.map(
-					(o) =>
-						`- ${o.name}: ${o.paths.slice(0, 10).join(", ")}${o.paths.length > 10 ? `, … (${o.paths.length - 10} more)` : ""}`,
-				)
-				.join("\n");
-			const scope =
-				areas.length > 1
-					? `This change is large, so its design review is split into ${areas.length} areas. Yours is area ${i + 1} (named in the block below). Review the structure of these files in depth; other reviewers cover the other areas, but do look across the boundary for duplication and misplaced responsibilities.\n\n${untrusted("area", area.name)}\n\nOther areas:\n${untrusted("other-areas", others)}\n\n`
-					: "";
 			await withTaskLimit(runtime.taskId as number, "design", () =>
 				s.admission.with(
 					model.provider,
 					() =>
 						reportedTurn(runtime, model.provider, conversationId as number, requestId, context, async () => {
 							const conv = await runtime.conversation(conversationId as ConversationId, context);
-							const sub = await conv.submit(
-								{
-									type: "input",
-									requestId,
-									content: `${scope}Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files (one per line):\n${untrusted("files", area.paths.join("\n"))}\n\n${area.of > 1 ? "This area's diff is split into parts reviewed separately; yours is the part below. Review all of it, and read the other parts' code whenever the structure crosses into it.\n\n" : ""}${untrusted("diff", area.diff)}`,
-								},
-								context,
-							);
+							const sub = await conv.submit({ type: "input", requestId, content }, context);
 							return sub.wait(context);
 						}),
 					runtime.signal,
@@ -469,34 +453,40 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 				.catch(() => undefined);
 			if (!binding.result) {
 				await settledFailure();
-				return { name: area.name, error: "ended without submit_design" };
+				return { job: i, name, error: "ended without submit_design" };
 			}
 			await runtime.memo(`${memoKey}:result`, binding.result, context);
-			return { name: area.name, result: binding.result, degraded: binding.degraded };
+			return { job: i, name, result: binding.result, degraded: binding.degraded };
 		} catch (e) {
 			if (runtime.signal.aborted || e instanceof RetryLater) throw e;
 			await settledFailure();
-			return { name: area.name, error: (e as Error).message.slice(0, 200) };
+			return { job: i, name, error: (e as Error).message.slice(0, 200) };
 		} finally {
 			designBindings.delete(conversationId as number);
 			unbindReviewer(conversationId as number);
 			await removeTree(scratch).catch(() => undefined);
 		}
 	}
-	const ok = results.filter((r) => r.result);
+	const all = jobs.map((_, i) => results.get(i)!).filter(Boolean);
+	// coverage atoms: a finished job marks every unit it packed as read, a failed one marks them all as gaps
+	const unitReads: Record<number, { done: true } | { failed: string }> = {};
+	for (const r of all)
+		for (const k of jobs[r.job]!.units) unitReads[k] = r.result ? { done: true } : { failed: r.error ?? "failed" };
+	const ok = all.filter((r) => r.result);
 	if (ok.length === 0)
 		return {
 			status: "failed",
-			detail: results
+			detail: all
 				.map((r) => `${r.name}: ${r.error}`)
 				.join("; ")
 				.slice(0, 400),
 			findings: [],
+			unitReads,
 		};
-	// at most 7 findings across all areas, each with its whole report section (never sliced mid-finding)
+	// at most 7 findings across all jobs, each with its whole report section (never sliced mid-finding)
 	const composed = composeDesign(
 		ok.map((r) => ({ name: r.name, report: r.result!.report, findings: r.result!.findings })),
-		{ multiArea: areas.length > 1 },
+		{ multiArea: jobs.length > 1 },
 	);
 	const findings: Finding[] = composed.kept.map(({ area, finding: f }) => ({
 		origin: { kind: "design" as const },
@@ -509,19 +499,15 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 		title: f.title,
 		body: `${f.principle} → ${f.refactoring} (${f.cost})`,
 		blocking: false,
-		meta: areas.length > 1 ? { area } : {},
+		meta: jobs.length > 1 ? { area } : {},
 	}));
-	const failed = results.filter((r) => !r.result);
-	const notes = [
-		...new Set([degraded, ...results.map((r) => r.degraded)].filter(Boolean)),
-		failed.length ? `${failed.length}/${results.length} area(s) failed: ${failed.map((f) => f.name).join(", ")}` : null,
-	]
-		.filter(Boolean)
-		.join("; ");
+	// failed jobs are coverage gaps (named from unitReads); notes here are quality notes only
+	const notes = [...new Set([degraded, ...all.map((r) => r.degraded)].filter(Boolean))].join("; ");
 	return {
 		status: notes ? "degraded" : "done",
 		...(composed.markdown ? { markdown: composed.markdown } : {}),
 		...(notes ? { detail: notes } : {}),
 		findings,
+		unitReads,
 	};
 }

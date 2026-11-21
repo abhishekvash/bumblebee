@@ -394,3 +394,41 @@ export async function homeUnit(
 
 /** Units in plan order that `stage` reads (a dispatch helper; coverage uses the same sets). */
 export const codeUnits = (plan: ReviewPlan) => plan.units.flatMap((u, k) => (u.aux ? [] : [k]));
+
+/** Several units' filtered sections packed for one conversation (design, LLM checks). */
+export type Packed = {
+	units: number[];
+	names: string[];
+	paths: string[];
+	text: string;
+	ranges: Record<string, [number, number][]>;
+};
+
+/**
+ * Pack consecutive units' `keep`-filtered sections into jobs of at most `budget` characters. A unit's sections are
+ * never split (a unit is the coverage atom); a unit whose filtered text alone exceeds the budget is a job of its own.
+ */
+export async function packUnits(
+	p: { mirror: string; headSha: string; plan: ReviewPlan },
+	indices: readonly number[],
+	keep: (path: string) => boolean,
+	budget = p.plan.budget,
+): Promise<Packed[]> {
+	const jobs: Packed[] = [];
+	for (const k of indices) {
+		const u = p.plan.units[k]!;
+		const d = await unitDiff(p, u, keep);
+		if (!d.text) continue;
+		const area = p.plan.areas[u.area]!;
+		const name = u.of > 1 ? `${area.name} (part ${u.part + 1} of ${u.of})` : area.name;
+		const cur = jobs.at(-1);
+		if (cur && cur.text.length + d.text.length <= budget) {
+			cur.units.push(k);
+			cur.names.push(name);
+			for (const f of d.paths) if (!cur.paths.includes(f)) cur.paths.push(f);
+			for (const [f, r] of Object.entries(d.ranges)) cur.ranges[f] = [...(cur.ranges[f] ?? []), ...r];
+			cur.text += d.text;
+		} else jobs.push({ units: [k], names: [name], paths: [...d.paths], text: d.text, ranges: { ...d.ranges } });
+	}
+	return jobs;
+}
