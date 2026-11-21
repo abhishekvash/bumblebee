@@ -360,7 +360,7 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	if (coverage.length) warnings.push(`> ⚠️ **Not fully reviewed:** ${coverage.join("; ")}`);
 	if (d?.consolidateFailed)
 		warnings.push(`> ⚠️ Opus consolidation failed; findings placed by severity: ${clean(d.consolidateFailed)}`);
-	if (s.checks?.failed.length) warnings.push(`> ⚠️ Focused check(s) failed: ${s.checks.failed.map(clean).join(", ")}`);
+	// a failed focused check is named by the coverage line (and a blocking one by the gate)
 	if (s.stackNudge) warnings.push(`> 💡 ${clean(s.stackNudge)}`);
 	if (s.configErrors?.length)
 		warnings.push(
