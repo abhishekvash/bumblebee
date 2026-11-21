@@ -110,7 +110,7 @@ export async function runChecks(
 	};
 	toolDir(a.scratch);
 	for (const check of a.checks) {
-		const deterministic = !!check.rule && !check.llm;
+		const deterministic = (!!check.rule || !!check.invalid) && !check.llm;
 		const scope = deterministic && check.blocking ? (a.prPaths ?? a.deltaPaths) : a.deltaPaths;
 		const files = scope.filter((p) => matchesAny(p, check.paths));
 		if (files.length === 0) continue;
@@ -118,9 +118,10 @@ export async function runChecks(
 			out.failed.push(`${check.name}: ${detail}`);
 			if (deterministic && check.blocking) out.failedBlocking.push({ name: check.name, detail });
 		};
-		// a configured rule that is missing on base must not silently turn into an AI check (or nothing)
-		if (check.rule && !check.ruleYaml) {
-			fail(`rule file ${check.rule} not found on base`);
+		// a configured rule that is missing on base (or `llm: false` without one) must not silently turn into an AI
+		// check, or nothing
+		if (check.invalid || (check.rule && !check.ruleYaml)) {
+			fail(check.invalid ?? `rule file ${check.rule} not found on base`);
 			continue;
 		}
 		const origin = { kind: "check" as const, check: check.name, deterministic };

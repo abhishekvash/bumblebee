@@ -27,7 +27,7 @@ import { Workspace } from "./git/workspace.ts";
 import { GitHubApp } from "./github/app.ts";
 import type { GitHubPort } from "./github/client.ts";
 import { isBotUser, type PrSnapshot } from "./github/events.ts";
-import { mountWebhooks } from "./github/webhooks.ts";
+import { mountWebhooks, postDraftCheck } from "./github/webhooks.ts";
 import { log } from "./log.ts";
 import { Admission } from "./models/admission.ts";
 import { createBumblebeeModels, LOGIN_PROVIDERS } from "./models/index.ts";
@@ -173,7 +173,7 @@ export async function startServer(config: Config): Promise<void> {
 	};
 	setReconcileHooks({
 		pass: async () => {
-			await reconcilePass(harness, app, settings, (e) => runEffect(app, e));
+			await reconcilePass(harness, app, settings, (e) => runEffect(app, harness, e));
 			// scheduled maintenance: worktrees left by reviews that failed before saving `prepared`, stale OSV DB
 			// (7 days: far longer than any live or sleeping review keeps its worktree)
 			const removed = await workspace.prune(WORKTREE_MAX_AGE_MS).catch((e: Error) => {
@@ -228,7 +228,7 @@ export async function startServer(config: Config): Promise<void> {
 			};
 		},
 		"refresh-osv": async () => refreshOsv(),
-		reconcile: async () => reconcilePass(harness, app, settings, (e) => runEffect(app, e)),
+		reconcile: async () => reconcilePass(harness, app, settings, (e) => runEffect(app, harness, e)),
 	});
 	const login = serveLogin(config.paths.adminSocket.replace(/admin\.sock$/, "login.sock"), models, LOGIN_PROVIDERS);
 
@@ -250,7 +250,7 @@ export async function startServer(config: Config): Promise<void> {
 		botLogin: config.BB_BOT_LOGIN,
 		log,
 		context: ctx,
-		onEffect: (e) => void runEffect(app, e),
+		onEffect: (e) => void runEffect(app, harness, e),
 	});
 	const server = serve({ fetch: http.fetch, port: config.BB_PORT, hostname: config.BB_HOST }, (info) =>
 		log.info({ port: info.port, paused: settings.paused }, "bumblebee listening"),
@@ -281,21 +281,9 @@ export async function startServer(config: Config): Promise<void> {
  * Post-commit route effects for paths other than the webhook handler (reconcile), and the webhook's `onEffect` for
  * kinds it doesn't handle itself. Mirrors `runEffect` in github/webhooks.ts for the GitHub-only effects.
  */
-async function runEffect(app: GitHubApp, e: Effect): Promise<void> {
+async function runEffect(app: GitHubApp, harness: Harness, e: Effect): Promise<void> {
 	if (e.kind === "neutral_check") {
-		const { owner, repo } = parsePrKey(e.pr);
-		const gh = app.installation(e.installationId);
-		const ext = `${e.pr}:draft:${e.headSha}`;
-		if (!(await gh.findCheckRun(owner, repo, e.headSha, ext, "Bumblebee")))
-			await gh.createCheckRun(owner, repo, {
-				headSha: e.headSha,
-				externalId: ext,
-				name: "Bumblebee",
-				status: "completed",
-				conclusion: "neutral",
-				title: e.title,
-				summary: e.summary,
-			});
+		await postDraftCheck(app, harness, ctx, e);
 	} else if (e.kind === "react") {
 		const { owner, repo } = parsePrKey(e.pr);
 		await app.installation(e.installationId).addReaction(owner, repo, e.commentId, e.reaction, e.on);

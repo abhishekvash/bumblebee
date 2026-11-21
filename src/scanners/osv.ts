@@ -125,7 +125,11 @@ async function scanTree(
 		"source",
 		"--format",
 		"json",
+		// fully offline: no transitive resolution against registries (PR manifests can name private packages); the
+		// vulnerability DB is the local snapshot
+		"--offline",
 		"--offline-vulnerabilities",
+		"--no-resolve",
 		...(config !== undefined ? ["--config", config] : []),
 		"-r",
 		dir,

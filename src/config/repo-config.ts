@@ -43,7 +43,14 @@ const CheckFrontmatter = z.object({
 	rule: z.string().optional(),
 	llm: z.boolean().default(true),
 });
-export type CheckDef = z.infer<typeof CheckFrontmatter> & { file: string; instructions: string; ruleYaml?: string };
+export type CheckDef = z.infer<typeof CheckFrontmatter> & {
+	file: string;
+	instructions: string;
+	ruleYaml?: string;
+	/** Defined but unusable (missing rule file, `llm: false` without a rule): runChecks fails it, so a blocking one
+	 * fails the gate instead of disappearing. */
+	invalid?: string;
+};
 
 export type BaseConfig = {
 	readonly config: RepoConfig;
@@ -125,11 +132,13 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 		if (yaml !== undefined) {
 			const parsed = RepoConfigSchema.safeParse(yaml);
 			if (parsed.success) config = parsed.data;
-			else
+			else {
 				errors.push(
 					`.bumblebee/config.yml: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
 				);
-		}
+				config = salvage(yaml);
+			}
+		} else config = { ...config, ai: false };
 	}
 	const checks: CheckDef[] = [];
 	const checkFiles = dev ? await devList(".bumblebee/checks") : await listTree(mirror, baseSha, ".bumblebee/checks");
@@ -155,10 +164,22 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 			const rulePath = fm.data.rule.startsWith("./") ? `.bumblebee/checks/${fm.data.rule.slice(2)}` : fm.data.rule;
 			ruleYaml = await read(rulePath);
 			if (ruleYaml === undefined) {
-				// running it without its rule would silently turn it into a different (LLM) check
+				// running it without its rule would silently turn it into a different (LLM) check; keep the definition so
+				// runChecks fails it (a blocking one fails the gate)
 				errors.push(`${file}: rule file ${fm.data.rule} not found on base; check not run`);
+				checks.push({
+					...fm.data,
+					file,
+					instructions: body.trim(),
+					invalid: `rule file ${fm.data.rule} not found on base`,
+				});
 				continue;
 			}
+		} else if (!fm.data.llm) {
+			// `llm: false` means "deterministic", which needs a rule; don't turn it into an LLM check
+			errors.push(`${file}: llm: false needs a rule file; check not run`);
+			checks.push({ ...fm.data, file, instructions: body.trim(), invalid: "llm: false without a rule file" });
+			continue;
 		}
 		checks.push({ ...fm.data, file, instructions: body.trim(), ...(ruleYaml !== undefined ? { ruleYaml } : {}) });
 	}
@@ -176,6 +197,19 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 		ocrRuleJson: await showFile(mirror, baseSha, ".opencodereview/rule.json"),
 		scannerFiles,
 	};
+}
+
+/**
+ * An invalid config file: keep every top-level field that validates on its own and default the rest, but fail closed
+ * on AI. AI stays enabled only when `ai` itself is present and valid; a repo that opted out with `ai: false` keeps
+ * its opt-out even when another field is broken, and an unreadable `ai` means no AI.
+ */
+function salvage(yaml: unknown): RepoConfig {
+	const raw = yaml && typeof yaml === "object" && !Array.isArray(yaml) ? (yaml as Record<string, unknown>) : {};
+	const kept: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(raw)) if (RepoConfigSchema.safeParse({ [k]: v }).success) kept[k] = v;
+	const config = RepoConfigSchema.parse(kept);
+	return { ...config, ai: "ai" in kept ? config.ai : false };
 }
 
 /** Minimal glob → RegExp (supports **, *, ?, {a,b}). Case-sensitive, matched against repo-relative paths. */
@@ -196,10 +230,11 @@ export function globToRegExp(glob: string): RegExp {
 				re += "\\{"; // unmatched: literal
 				continue;
 			}
+			// each alternative is a glob itself (`{*.ts,src/**}`)
 			re += `(?:${glob
 				.slice(i + 1, end)
 				.split(",")
-				.map((s) => s.replace(/[.+^$()|[\]\\]/g, "\\$&"))
+				.map((s) => globToRegExp(s).source.slice(1, -1))
 				.join("|")})`;
 			i = end;
 		} else re += c.replace(/[.+^$()|[\]\\]/g, "\\$&");

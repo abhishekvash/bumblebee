@@ -110,16 +110,17 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 			}
 		}
 	}
-	// Config comes from a commit the PR author can't change in this PR. For a stacked PR the base is the parent PR's
-	// branch (unmerged, same author), so read config from the default branch instead.
-	// If the default branch can't be resolved, fail: falling back to the merge base would trust the parent PR's branch.
-	const configSha = stacked
-		? (
-				await git(co.mirror, ["rev-parse", "--verify", `refs/bb/base/${i.defaultBranch}^{commit}`]).catch(() => {
-					throw new Error(`can't resolve the default branch ${i.defaultBranch} to read trusted config`);
-				})
-			).trim()
-		: co.mergeBase;
+	// Config (policy: checks, scanner config, exclude, ai) comes from a commit the PR author can't change in this PR:
+	// the CURRENT tip of the target branch, so a check added after the PR branched applies to it too. The merge base
+	// is only for diffs and baselines. For a stacked PR the target is the parent PR's branch (unmerged, same author), so
+	// read config from the default branch instead. If the branch can't be resolved, fail: never fall back to a ref the
+	// PR author controls.
+	const policyBranch = stacked ? i.defaultBranch : i.baseRef;
+	const configSha = (
+		await git(co.mirror, ["rev-parse", "--verify", `refs/bb/base/${policyBranch}^{commit}`]).catch(() => {
+			throw new Error(`can't resolve ${policyBranch} to read trusted config`);
+		})
+	).trim();
 	const base = await loadBaseConfig(co.mirror, configSha);
 	const { fileWeights, generatedByHeader, planAreas } = await import("./areas.ts");
 	const weights = await fileWeights(co.mirror, deltaFrom, i.headSha).catch(() => []);

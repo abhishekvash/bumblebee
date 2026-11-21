@@ -126,40 +126,52 @@ export function mountWebhooks(http: Hono, deps: WebhookDeps): void {
 }
 
 /** Draft-check writes, serialized per PR so concurrent deliveries can't both miss the lookup and create twice. */
-const draftLocks = new Map<string, Promise<unknown>>();
-
 async function runEffect(deps: WebhookDeps, e: Effect): Promise<void> {
-	if (e.kind === "neutral_check") {
-		const prev = draftLocks.get(e.pr) ?? Promise.resolve();
-		const next = prev.catch(() => undefined).then(() => draftCheck(deps, e));
-		const tail = next.catch(() => undefined);
-		draftLocks.set(e.pr, tail);
-		void tail.then(() => {
-			if (draftLocks.get(e.pr) === tail) draftLocks.delete(e.pr);
-		});
-		await next;
-	} else if (e.kind === "react") {
+	if (e.kind === "neutral_check") await postDraftCheck(deps.app, deps.harness, deps.context, e);
+	else if (e.kind === "react") {
 		const { owner, repo } = parsePrKey(e.pr);
 		await deps.app.installation(e.installationId).addReaction(owner, repo, e.commentId, e.reaction, e.on);
 	} else deps.onEffect?.(e);
 }
 
-async function draftCheck(deps: WebhookDeps, e: Extract<Effect, { kind: "neutral_check" }>): Promise<void> {
-	// fence: the PR may have been marked ready (or pushed) since this effect was produced
-	const st = await deps.harness.snapshot(PrStateDoc, e.pr, deps.context);
-	if (!st?.draft || st.closed || st.headSha !== e.headSha) return;
-	const { owner, repo } = parsePrKey(e.pr);
-	const gh = deps.app.installation(e.installationId);
-	const ext = `${e.pr}:draft:${e.headSha}`;
-	const existing = await gh.findCheckRun(owner, repo, e.headSha, ext, "Bumblebee");
-	if (!existing)
-		await gh.createCheckRun(owner, repo, {
-			headSha: e.headSha,
-			externalId: ext,
-			name: "Bumblebee",
-			status: "completed",
-			conclusion: "neutral",
-			title: e.title,
-			summary: e.summary,
+/**
+ * The draft placeholder check. It has its own name (`Bumblebee (draft)`), never the gate's: GitHub keeps one result
+ * per check name per commit, so a late placeholder must not be able to override the real review's gate. Serialized
+ * per PR and fenced on the current state (the PR may have been marked ready or pushed since the effect was made);
+ * every caller (webhooks, reconcile) goes through here.
+ */
+const draftLocks = new Map<string, Promise<unknown>>();
+export const DRAFT_CHECK_NAME = "Bumblebee (draft)";
+export function postDraftCheck(
+	app: GitHubApp,
+	harness: Harness,
+	context: Context,
+	e: Extract<Effect, { kind: "neutral_check" }>,
+): Promise<void> {
+	const prev = draftLocks.get(e.pr) ?? Promise.resolve();
+	const next = prev
+		.catch(() => undefined)
+		.then(async () => {
+			const st = await harness.snapshot(PrStateDoc, e.pr, context);
+			if (!st?.draft || st.closed || st.headSha !== e.headSha) return;
+			const { owner, repo } = parsePrKey(e.pr);
+			const gh = app.installation(e.installationId);
+			const ext = `${e.pr}:draft:${e.headSha}`;
+			if (!(await gh.findCheckRun(owner, repo, e.headSha, ext, DRAFT_CHECK_NAME)))
+				await gh.createCheckRun(owner, repo, {
+					headSha: e.headSha,
+					externalId: ext,
+					name: DRAFT_CHECK_NAME,
+					status: "completed",
+					conclusion: "neutral",
+					title: e.title,
+					summary: e.summary,
+				});
 		});
+	const tail = next.catch(() => undefined);
+	draftLocks.set(e.pr, tail);
+	void tail.then(() => {
+		if (draftLocks.get(e.pr) === tail) draftLocks.delete(e.pr);
+	});
+	return next;
 }

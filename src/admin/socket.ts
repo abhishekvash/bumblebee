@@ -6,9 +6,10 @@
  * Socket file mode is 0600, and the directory is 0700 and owned by us (checked before binding): only the container
  * user can connect.
  */
-import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, rmSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { dirname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 export type AdminRequest = { readonly id: string; readonly method: string; readonly params?: unknown };
 export type AdminResponse =
@@ -35,40 +36,25 @@ export function preparePrivateDir(dir: string): void {
 }
 
 /**
- * Exclusive per-data-dir lock (O_EXCL pid file). A stale lock (its pid is gone) is taken over. Held for the life of
- * the process; removed on exit. Call before opening storage or unlinking socket paths.
+ * Exclusive per-data-dir lock, held for the life of the process. It's an OS lock on a small SQLite file (exclusive
+ * locking mode, one open transaction): the kernel releases it when the process dies, however it dies, so there's no
+ * stale-PID guessing, no create-then-write race, and processes in different PID namespaces (two containers on one
+ * volume) still exclude each other. Call before opening storage or unlinking socket paths.
  */
+const held: DatabaseSync[] = [];
 export function acquireInstanceLock(path: string): void {
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-	for (let attempt = 0; attempt < 2; attempt++) {
-		try {
-			const fd = openSync(path, "wx", 0o600);
-			writeSync(fd, String(process.pid));
-			closeSync(fd);
-			process.on("exit", () => rmSync(path, { force: true }));
-			return;
-		} catch (e) {
-			if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-			const pid = Number(readFileSync(path, "utf8").trim());
-			if (pid > 0 && pid !== process.pid && isAlive(pid))
-				throw new Error(`another bumblebee server (pid ${pid}) is using this data directory (${path})`);
-			rmSync(path, { force: true }); // stale
-		}
-	}
-	throw new Error(`cannot acquire instance lock ${path}`);
-}
-function isAlive(pid: number): boolean {
+	const db = new DatabaseSync(path, { timeout: 0 });
 	try {
-		process.kill(pid, 0);
+		db.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;");
 	} catch (e) {
-		if ((e as NodeJS.ErrnoException).code !== "EPERM") return false;
+		db.close();
+		if (/locked|busy/i.test((e as Error).message))
+			throw new Error(`another bumblebee server is using this data directory (lock ${path})`);
+		throw e;
 	}
-	// after a container restart the old pid can belong to an unrelated process (e.g. tini): only a node process counts
-	try {
-		return readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("node");
-	} catch {
-		return true; // no procfs (macOS): trust the signal check
-	}
+	chmodSync(path, 0o600);
+	held.push(db); // keep a reference: the lock lasts as long as the handle
 }
 
 /**
@@ -84,6 +70,11 @@ export function readLines(socket: Socket, onLine: (line: string) => void): void 
 		while (nl >= 0) {
 			const line = buffer.slice(0, nl);
 			buffer = buffer.slice(nl + 1);
+			// the cap applies to complete lines too, in bytes
+			if (Buffer.byteLength(line) > MAX_FRAME_BYTES) {
+				socket.destroy();
+				return;
+			}
 			try {
 				if (line.trim()) onLine(line);
 			} catch {
@@ -92,7 +83,7 @@ export function readLines(socket: Socket, onLine: (line: string) => void): void 
 			}
 			nl = buffer.indexOf("\n");
 		}
-		if (buffer.length > MAX_FRAME_BYTES) socket.destroy();
+		if (Buffer.byteLength(buffer) > MAX_FRAME_BYTES) socket.destroy();
 	});
 }
 
@@ -103,7 +94,10 @@ export function serveAdmin(path: string, handlers: AdminHandlers): Server {
 	rmSync(path, { force: true });
 	const server = createServer((socket) => {
 		let inFlight = 0;
-		socket.setTimeout(IDLE_MS, () => socket.destroy());
+		// idle = nothing in flight: a long admin request (refresh-osv, ~30 min) keeps its connection
+		socket.setTimeout(IDLE_MS, () => {
+			if (inFlight === 0) socket.destroy();
+		});
 		socket.on("error", () => socket.destroy());
 		readLines(socket, (line) => {
 			if (inFlight >= MAX_IN_FLIGHT) {

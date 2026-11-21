@@ -16,6 +16,11 @@ import type { GitHubPort, ReviewComment } from "./client.ts";
 type Commit = <T>(change: (tx: Tx) => T | Promise<T>, context: Context) => Promise<T>;
 type Snapshot = (key: string) => Promise<Readonly<Outbox> | undefined>;
 
+/** Outbox doc key of one run. Shared with cleanup paths that must find this run's intents. */
+export const outboxKey = (runKey: string, runId: string) => `${runKey}@${runId}`;
+/** Check Run external_id of one run. Shared with cleanup paths that must find this run's check. */
+export const checkExternalId = (runKey: string, runId: string) => `${runKey}:${runId}`;
+
 export class Publisher {
 	readonly #gh: GitHubPort;
 	readonly #owner: string;
@@ -45,7 +50,7 @@ export class Publisher {
 		this.#repo = a.repo;
 		this.#number = a.number;
 		// task-unique: a rerun of the same generation (command, rerequest, waiver) must not reuse done intents
-		this.#runKey = `${a.runKey}@${a.runId}`;
+		this.#runKey = outboxKey(a.runKey, a.runId);
 		this.#runId = a.runId;
 		this.#commit = a.commit;
 		this.#snapshot = a.snapshot;
@@ -95,7 +100,7 @@ export class Publisher {
 
 	/** Check Run: created once per run (external_id, made run-unique with the run id), updated in place. */
 	async ensureCheck(headSha: string, externalId: string, title: string, summary: string): Promise<number> {
-		externalId = `${externalId}:${this.#runId}`;
+		externalId = checkExternalId(externalId, this.#runId);
 		summary = redactSecrets(summary);
 		title = redactSecrets(title);
 		const r = await this.#intent(

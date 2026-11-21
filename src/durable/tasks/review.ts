@@ -10,7 +10,7 @@ import { defineDocFamily, defineTask, type Tx } from "@earendil-works/pi-durable
 import { RetryLater } from "../../agents/subagent.ts";
 import { matchesAny } from "../../config/repo-config.ts";
 import { AnchorMap, toReviewComment } from "../../github/diff.ts";
-import { Publisher } from "../../github/outbox.ts";
+import { checkExternalId, outboxKey, Publisher } from "../../github/outbox.ts";
 import { type Aggregated, aggregate } from "../../review/aggregate.ts";
 import { fingerprint, isDeterministic, originKey } from "../../review/finding.ts";
 import {
@@ -168,6 +168,7 @@ async function superseded(runtime: RT, input: ReviewInput, context: Context): Pr
  * generation (manual re-review, check rerequest, post-waiver gate), which must create its own check and intents.
  */
 const runKeyFor = (runtime: RT, input: ReviewInput) => `${input.pr}:${input.generation}.${runtime.taskId}`;
+const runIdFor = (runtime: RT, input: ReviewInput) => `${input.generation}.${runtime.taskId}`;
 
 function publisherFor(runtime: RT, input: ReviewInput, context: Context): Publisher {
 	const s = services();
@@ -179,7 +180,7 @@ function publisherFor(runtime: RT, input: ReviewInput, context: Context): Publis
 		repo,
 		number,
 		runKey,
-		runId: `${input.generation}.${runtime.taskId}`,
+		runId: runIdFor(runtime, input),
 		commit: (change, ctx) =>
 			runtime.commit(async (tx: Tx) => {
 				await change(tx);
@@ -394,7 +395,8 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				mirror: p.mirror,
 				from: p.deltaFrom,
 				head: p.headSha,
-				deltaPaths: p.deltaPaths,
+				// repo `exclude` applies to every check, not only blocking ones
+				deltaPaths: p.deltaPaths.filter((f) => !matchesAny(f, p.base.config.exclude)),
 				title: st?.title ?? "",
 				body: st?.body ?? "",
 				scratch: scratchFor(p.worktree, "checks"),
@@ -739,13 +741,16 @@ async function checkRunIdFor(
 	if (w?.checkRunId) return w.checkRunId;
 	const s = services();
 	if (s.dryRun) return null;
-	const intent = (await runtime.snapshot(OutboxDoc, runKeyFor(runtime, input), context))?.intents["check.create"];
+	// the same keys the Publisher writes (outbox doc per run, run-unique external_id)
+	const runKey = runKeyFor(runtime, input);
+	const runId = runIdFor(runtime, input);
+	const intent = (await runtime.snapshot(OutboxDoc, outboxKey(runKey, runId), context))?.intents["check.create"];
 	if (!intent) return null;
 	if (intent.state === "done") return ((intent.result as { id?: number } | null)?.id as number | undefined) ?? null;
 	const { owner, repo } = parsePrKey(input.pr);
 	const found = await s
 		.github(input.installationId)
-		.findCheckRun(owner, repo, input.headSha, runKeyFor(runtime, input), "Bumblebee");
+		.findCheckRun(owner, repo, input.headSha, checkExternalId(runKey, runId), "Bumblebee");
 	return found?.id ?? null;
 }
 
