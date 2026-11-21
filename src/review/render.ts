@@ -174,6 +174,10 @@ export type SummaryInput = {
 	stackNudge?: string;
 	/** The size policy (review plan): a large PR's note, a refused PR's headline, a forced review's cost. */
 	size?: SizeNote;
+	/** Coverage gaps: units a stage should have read and didn't (review plan §3.3). */
+	gaps?: readonly { stage: string; units: number[]; paths: string[]; reason: string }[];
+	/** OCR exclusions the Opus hunter read instead (telemetry). */
+	ocrNotes?: readonly { path: string; reason: string }[];
 	areas?: readonly { name: string; files: number; lines: number }[];
 	/** Generated/lock/build files the AI reviewers skipped. */
 	skippedFiles?: readonly string[];
@@ -360,6 +364,31 @@ export function renderSize(n: SizeNote): string {
 	].join("");
 }
 
+/**
+ * Coverage gaps in words. `short`: at most 5 stage entries, each with at most 3 names and "+N more" (the summary);
+ * `full`: every gap with every path (the check run).
+ */
+export function gapSummary(gaps: readonly { stage: string; paths: string[]; units: number[]; reason: string }[]): {
+	short: string[];
+	full: string[];
+} {
+	const byStage = new Map<string, typeof gaps>();
+	for (const g of gaps) byStage.set(g.stage, [...(byStage.get(g.stage) ?? []), g]);
+	const stages = [...byStage.entries()];
+	const short = stages.slice(0, 5).map(([stage, gs]) => {
+		const paths = [...new Set(gs.flatMap((g) => g.paths))];
+		const reasons = [...new Set(gs.map((g) => g.reason))];
+		const names = paths.slice(0, 3).map(code).join(", ");
+		return `${stage} didn't read ${paths.length} file(s) (${names}${paths.length > 3 ? `, +${paths.length - 3} more` : ""}): ${clean(reasons.slice(0, 2).join("; ").slice(0, 200))}${reasons.length > 2 ? "; …" : ""}`;
+	});
+	if (stages.length > 5) short.push(`+${stages.length - 5} more stage(s) (listed in the check run)`);
+	const full = gaps.map(
+		(g) =>
+			`- ${g.stage}: ${clean(g.reason)}: ${g.paths.map(code).join(", ")}${g.units.length ? ` (${g.units.length} unit(s))` : ""}`,
+	);
+	return { short, full };
+}
+
 export function renderSummary(s: SummaryInput): { summary: string; checkText: string } {
 	const prUrl = `https://github.com/${s.pr.owner}/${s.pr.repo}/pull/${s.pr.number}`;
 	const d = s.funnel;
@@ -390,15 +419,18 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	// limit) is named here, never silent. Excluded and generated files are skipped on purpose (listed in the telemetry).
 	const coverage: string[] = [];
 	if (s.ai.status === "failed") coverage.push(`the AI review failed${s.ai.detail ? ` (${clean(s.ai.detail)})` : ""}`);
-	else if (s.ai.status === "done" && s.ai.detail) coverage.push(`AI review incomplete: ${clean(s.ai.detail)}`);
+	// what a stage should have read and didn't, from the review plan: grouped by stage, names capped (the full list
+	// is in the check run)
+	const gapLines = gapSummary(s.gaps ?? []);
+	coverage.push(...gapLines.short);
 	if (d && (d.verifyStatus === "failed" || d.verifyStatus === "partial") && !s.ai.detail?.includes("verifier"))
 		coverage.push(`Opus verifier ${d.verifyStatus}: ${clean(d.verifyDetail ?? "")}`);
 	if (d?.unanswered)
 		coverage.push(`${d.unanswered} claim(s) the Opus verifier didn't answer (listed in the check run)`);
 	if (s.checks?.failed.length)
 		coverage.push(`focused check(s) that didn't complete: ${s.checks.failed.map(clean).join(", ")}`);
-	if (s.design && (s.design.status === "failed" || s.design.status === "degraded"))
-		coverage.push(`design review ${s.design.status}${s.design.detail ? `: ${clean(s.design.detail)}` : ""}`);
+	if (s.design?.status === "failed" && !s.gaps?.some((g) => g.stage === "design review"))
+		coverage.push(`design review failed${s.design.detail ? `: ${clean(s.design.detail)}` : ""}`);
 	const warnings: string[] = [];
 	const sizeLine = s.size ? renderSize(s.size) : undefined;
 	if (sizeLine) warnings.push(sizeLine);
@@ -462,6 +494,15 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 		);
 	if (d?.merged) ran.push(`- ${d.merged} duplicate finding(s) merged across reviewers.`);
 	if (s.checks?.ran.length) ran.push(`- Focused checks: ${s.checks.ran.map((c) => `✅ ${clean(c)}`).join(", ")}`);
+	if (s.design?.status === "degraded" && s.design.detail)
+		ran.push(`- Design review degraded: ${clean(s.design.detail)}`);
+	if (s.ocrNotes?.length)
+		ran.push(
+			`- OCR skipped ${s.ocrNotes.length} file(s) the Opus hunter read: ${s.ocrNotes
+				.slice(0, 5)
+				.map((n) => `${code(n.path)} (${clean(n.reason)})`)
+				.join(", ")}${s.ocrNotes.length > 5 ? `, +${s.ocrNotes.length - 5} more` : ""}.`,
+		);
 	ran.push(
 		coverage.length
 			? `- Coverage: not fully reviewed:\n${coverage.map((c) => `  - ${c}`).join("\n")}`
@@ -482,6 +523,8 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	const fixedLen = [...head, ...warnings, ...scanners, ...telemetry, ...footer].join("\n").length;
 	let budget = MAX_SUMMARY - fixedLen - 1000; // the count line and section headings
 	const check: CheckSection[] = [];
+	if (gapLines.full.length)
+		check.push({ title: "Not fully reviewed", count: gapLines.full.length, units: gapLines.full, weight: 4 });
 
 	// fix before merge: findings with a live inline comment, would-be-inline ones that couldn't be anchored, and
 	// blocking ones (the summary is rebuilt every run, so this comes from the ledger)

@@ -14,6 +14,7 @@ import { checkExternalId, outboxKey, Publisher } from "../../github/outbox.ts";
 import { limitTask, unlimitTask } from "../../models/task-limit.ts";
 import { type Aggregated, aggregate } from "../../review/aggregate.ts";
 import type { ChecksOutcome } from "../../review/checks.ts";
+import { type Coverage, planCoverage } from "../../review/coverage.ts";
 import { fingerprint, isDeterministic, originKey } from "../../review/finding.ts";
 import {
 	claimsFor,
@@ -81,8 +82,10 @@ type Work = {
 	funnel: FunnelWork | null;
 	conclusion: string | null;
 	posted: number;
-	/** The AI review ran on this head (false: it failed). Only a covered head advances lastReviewedSha. */
-	aiCovered?: boolean;
+	/** The review plan's coverage (gaps, unread paths, per-origin re-read paths), from the ai phase. */
+	coverage?: Coverage;
+	/** Code paths no reviewer read this run (set at publish; finish stores them on the PR). */
+	unread?: string[];
 	/** When the review started (prepare), for a forced review's actual time. */
 	startedAt?: number;
 	/** The size policy's outcome for this review (plan §3.8). */
@@ -453,8 +456,8 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					readers ? ocrStage(runtime, p, context) : Promise.resolve(null),
 					stage(runtime, "checks", context, () => runChecks(runtime, checksInput, context)),
 					refused
-						? Promise.resolve({
-								status: "skipped" as const,
+						? Promise.resolve<Work["design"]>({
+								status: "skipped",
 								detail: "the PR is too large for an automatic review",
 								findings: [],
 							})
@@ -493,6 +496,42 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					x.design = design;
 					x.funnel = fw;
 					x.size = { kind: sizeKind, ...(forcedBy && tooLarge ? { forcedBy } : {}) };
+					// one coverage check: every unit read by every stage that should read it (plan §3.3)
+					x.coverage = planCoverage({
+						plan: p.plan,
+						aiOn,
+						refused,
+						hunt: {
+							state: !aiOn
+								? { kind: "off", why: "AI off" }
+								: refused
+									? { kind: "skipped", why: "too large" }
+									: !hunted || hunted.status === "skipped"
+										? { kind: "skipped", why: hunted?.detail ?? "nothing to read" }
+										: { kind: "ran" },
+							...(hunted?.unitReads ? { reads: hunted.unitReads } : {}),
+						},
+						design: {
+							state:
+								!design || design.status === "disabled"
+									? { kind: "off", why: design?.detail ?? "disabled" }
+									: design.status === "skipped"
+										? { kind: "skipped", why: design.detail ?? "skipped" }
+										: design.status === "failed" && !design.unitReads
+											? { kind: "failed", why: design.detail ?? "failed" }
+											: { kind: "ran" },
+							...(design?.unitReads ? { reads: design.unitReads } : {}),
+						},
+						checks: [...new Set([...Object.keys(checks?.reads ?? {}), ...Object.keys(checks?.scanned ?? {})])].map(
+							(origin) => ({
+								name: origin.replace(/^check:/, ""),
+								reads: checks?.reads?.[origin] ?? {},
+								...(checks?.matched?.[origin] ? { files: checks.matched[origin] } : {}),
+								...(checks?.scanned?.[origin] ? { scanned: checks.scanned[origin] } : {}),
+							}),
+						),
+						ocr,
+					});
 				});
 			} finally {
 				unlimitTask(runtime.taskId as number);
@@ -537,6 +576,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				prPaths: new Set(p.changedPaths),
 				checkCoverage: new Map(Object.entries(w.checks?.coverage ?? {}).map(([k, v]) => [k, new Set(v)] as const)),
 				reranOrigins: new Set([...(w.ai?.ranOrigins ?? []), ...(w.checks?.ranOrigins ?? [])]),
+				...(w.coverage ? { reread: w.coverage.reread } : {}),
 			});
 
 			// 3. publish: inline comments → threads → resolve fixed → summary → check
@@ -706,6 +746,8 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 						}
 					: {}),
 				...(w.checks ? { checks: { ran: w.checks.ran, failed: w.checks.failed } } : {}),
+				...(w.coverage?.gaps.length ? { gaps: w.coverage.gaps } : {}),
+				...(w.coverage?.ocrNotes.length ? { ocrNotes: w.coverage.ocrNotes } : {}),
 				...(fsum ? { funnel: fsum } : {}),
 				...(p.plan.stackNudge ? { stackNudge: p.plan.stackNudge } : {}),
 				...(sizeNote ? { size: sizeNote } : {}),
@@ -755,7 +797,9 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				// the AI review covered this head only if it ran: a failed review (or a failed Opus hunter in the funnel) must
 				// not advance lastReviewedSha, or the next push would review only its own delta and the missed files never
 				// get a look. A partial one does advance (most files were reviewed).
-				ww.aiCovered = w.size?.kind !== "refused" && w.ai?.status !== "failed" && w.funnel?.hunt?.status !== "failed";
+				// paths no reviewer read are carried into the next incremental review (read whole, from the merge base),
+				// instead of holding lastReviewedSha back and re-reviewing the whole PR on every push
+				ww.unread = w.coverage?.unread ?? [];
 				wd.json = JSON.stringify(ww);
 				return { status: "running", checkpoint: { phase: "finish" } };
 			}, context);
@@ -774,10 +818,11 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					st.generation === input.generation &&
 					st.epoch === input.epoch &&
 					w?.conclusion &&
-					w.conclusion !== "disabled" &&
-					w.aiCovered !== false
-				)
+					w.conclusion !== "disabled"
+				) {
 					st.lastReviewedSha = input.headSha;
+					st.unreadPaths = w?.unread ?? [];
+				}
 				await releaseSlot(tx, input.pr, runtime.taskId as number, s.settings);
 				return {
 					status: "terminal",

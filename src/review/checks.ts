@@ -39,6 +39,8 @@ export type ChecksOutcome = {
 	reads?: Record<string, Record<number, { done: true } | { failed: string }>>;
 	/** Rule-backed LLM checks: the files ast-grep scanned this run (a hitless file counts as re-read). */
 	scanned?: Record<string, string[]>;
+	/** LLM checks: the matching files their units hold (what a coverage gap names). */
+	matched?: Record<string, string[]>;
 };
 
 export type CheckJob = {
@@ -154,6 +156,7 @@ export async function runChecks(
 		incomplete: [],
 		reads: {},
 		scanned: {},
+		matched: {},
 	};
 	toolDir(a.scratch);
 	const checkStates: CheckState[] = [];
@@ -248,6 +251,8 @@ export async function runChecks(
 			if (hits.length === 0) {
 				out.ran.push(`${check.name} (ast-grep, 0 hits)`);
 				out.ranOrigins.push(`check:${check.name}`);
+				// ast-grep re-read every scanned file: a finding on one that no longer matches can be possibly fixed
+				out.scanned![`check:${check.name}`] = headFiles;
 				continue;
 			}
 		}
@@ -257,6 +262,7 @@ export async function runChecks(
 		}
 		const st = await checkJobs(planCtx, check, files, hits, auxFor(check));
 		if (check.ruleYaml) out.scanned![`check:${check.name}`] = st.scanned;
+		out.matched![`check:${check.name}`] = st.scanned;
 		checkStates.push(st);
 	}
 	// every LLM check job in one pool (admission slots still cap provider concurrency); a failed job gets one more
