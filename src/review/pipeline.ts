@@ -51,6 +51,8 @@ export type Prepared = {
 	baseSha: string;
 	changedPaths: string[];
 	deltaPaths: string[];
+	/** Incremental only: paths the delta touched that left the PR (fully reverted). */
+	revertedPaths?: string[];
 	deltaFrom: string;
 	incremental: boolean;
 	diff: string;
@@ -98,6 +100,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 	let incremental = false;
 	let deltaFrom = co.mergeBase;
 	let deltaPaths = changedPaths;
+	let revertedPaths: string[] = [];
 	if (!i.full && i.lastReviewedSha && i.lastReviewedSha !== i.headSha) {
 		const { isAncestor } = await import("../git/workspace.ts");
 		if (await isAncestor(co.mirror, i.lastReviewedSha, i.headSha)) {
@@ -107,6 +110,9 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 				incremental = true;
 				deltaFrom = i.lastReviewedSha;
 				deltaPaths = delta.filter((p) => changedPaths.includes(p));
+				// paths the delta touched that are no longer in the PR (fully reverted): nothing to review there, but
+				// their open ledger entries are reconciled (aggregate's `prPaths`)
+				revertedPaths = delta.filter((p) => !changedPaths.includes(p));
 			}
 		}
 	}
@@ -153,6 +159,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		baseSha: i.baseSha,
 		changedPaths,
 		deltaPaths,
+		...(revertedPaths.length ? { revertedPaths } : {}),
 		deltaFrom,
 		incremental,
 		diff,

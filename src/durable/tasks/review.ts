@@ -93,6 +93,8 @@ type Work = {
 	funnel: FunnelWork | null;
 	conclusion: string | null;
 	posted: number;
+	/** The AI review ran on this head (false: it failed). Only a covered head advances lastReviewedSha. */
+	aiCovered?: boolean;
 };
 const EMPTY_WORK: Work = {
 	prepared: null,
@@ -568,8 +570,11 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			for (const pl of agg.all) {
 				const f = pl.finding;
 				const prev = nextLedger[pl.fp];
-				const commentId = posted.get(pl.fp) ?? prev?.commentId ?? null;
 				const shownInSummary = agg.summaryOnly.some((x) => x.fp === pl.fp) || rejectedFps.has(pl.fp);
+				// a finding that comes back (was fixed) and is now summary-only has no live comment: its old thread is
+				// resolved, so it must be listed in the summary again rather than counted as "already commented"
+				const reopened = prev?.status === "fixed";
+				const commentId = posted.get(pl.fp) ?? (reopened && shownInSummary ? null : (prev?.commentId ?? null));
 				nextLedger[pl.fp] = {
 					fp: pl.fp,
 					origin: originKey(f.origin),
@@ -588,8 +593,10 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					commentId,
 					threadId: commentId
 						? (threadByComment.get(commentId)?.id ?? prev?.threadId ?? null)
-						: (prev?.threadId ?? null),
-					inSummary: prev?.inSummary || shownInSummary,
+						: reopened
+							? null
+							: (prev?.threadId ?? null),
+					inSummary: reopened ? shownInSummary : prev?.inSummary || shownInSummary,
 					waiver: prev?.waiver ?? null,
 					suppressedBy: prev?.suppressedBy ?? null,
 				};
@@ -677,7 +684,14 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				const merged: Record<string, LedgerEntry> = { ...current };
 				for (const [fp, e] of Object.entries(nextLedger)) {
 					const cur = current[fp];
-					const changedMeanwhile = cur && cur.status !== ledger[fp]?.status;
+					// a status change, or a new waiver/suppression record on an already waived/suppressed entry (a repeated
+					// waiver with a new reason), made while we were publishing
+					const was = ledger[fp];
+					const changedMeanwhile =
+						cur &&
+						(cur.status !== was?.status ||
+							cur.waiver?.at !== was?.waiver?.at ||
+							cur.suppressedBy !== was?.suppressedBy);
 					merged[fp] =
 						cur && changedMeanwhile && (cur.status === "waived" || cur.status === "suppressed")
 							? { ...e, status: cur.status, waiver: cur.waiver, suppressedBy: cur.suppressedBy }
@@ -688,6 +702,9 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				const ww = JSON.parse(wd.json) as Work;
 				ww.conclusion = gate.conclusion;
 				ww.posted = posted.size;
+				// the AI review covered this head only if it ran: a failed or partial one must not advance
+				// lastReviewedSha, or the next push would review only its own delta and the missed files never get a look
+				ww.aiCovered = w.ai?.status !== "failed";
 				wd.json = JSON.stringify(ww);
 				return { status: "running", checkpoint: { phase: "finish" } };
 			}, context);
@@ -706,7 +723,8 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					st.generation === input.generation &&
 					st.epoch === input.epoch &&
 					w?.conclusion &&
-					w.conclusion !== "disabled"
+					w.conclusion !== "disabled" &&
+					w.aiCovered !== false
 				)
 					st.lastReviewedSha = input.headSha;
 				await releaseSlot(tx, input.pr, runtime.taskId as number, s.settings);

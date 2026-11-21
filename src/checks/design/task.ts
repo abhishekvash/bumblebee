@@ -23,6 +23,7 @@ import { codemodeEnabled, REVIEWER_CODEMODE } from "../../agents/codemode.ts";
 import { untrusted } from "../../agents/prompts.ts";
 import { RetryLater } from "../../agents/subagent.ts";
 import { bindReviewer, grepTool, listFilesTool, readFileTool, unbindReviewer } from "../../agents/tools.ts";
+import { matchesAny } from "../../config/repo-config.ts";
 import { commitValue } from "../../durable/util.ts";
 import { git, isAncestor, showFile } from "../../git/workspace.ts";
 import { buildSnapshot, loadSnapshot, search } from "../../index/embed.ts";
@@ -290,7 +291,10 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 	if (!p.base.config.ai) return { status: "disabled", detail: "ai: false in repo config", findings: [] };
 	const s = services();
 	const isSource = (f: string) => /\.(ts|tsx|js|jsx|mjs|py|go)$/.test(f);
-	const files = p.deltaPaths.filter(isSource);
+	// the same filtering the area planner applies (repo exclude, generated/lock/build files), also when the PR is
+	// small enough to be one area
+	const skipped = new Set(p.areas?.skipped ?? []);
+	const files = p.deltaPaths.filter((f) => isSource(f) && !skipped.has(f) && !matchesAny(f, p.base.config.exclude));
 	if (files.length === 0) return { status: "skipped", detail: "no source files changed", findings: [] };
 	const snapshotDir = join(s.config.paths.index, p.repo.replace("/", "__"));
 	// 1. triage on the PR diff (jev.py runs in the worktree: base...HEAD)

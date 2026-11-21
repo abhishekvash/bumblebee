@@ -180,6 +180,9 @@ export function aggregate(input: AggregateInput): Aggregated {
 		else if (e.deterministic && e.origin.startsWith("check:") && input.reranOrigins.has(e.origin)) {
 			const scanned = input.checkCoverage?.get(e.origin);
 			if (gone || (scanned ? scanned.has(e.path) : input.deltaPaths.has(e.path))) fixed.push(e.fp);
+		} else if (!e.deterministic && gone && e.side !== "LEFT") {
+			// an AI finding on a file the PR no longer changes (fully reverted): the code it was about is gone
+			fixed.push(e.fp);
 		} else if (
 			!e.deterministic &&
 			input.deltaPaths.has(e.path) &&
