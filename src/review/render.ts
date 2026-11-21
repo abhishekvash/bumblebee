@@ -181,6 +181,7 @@ export type SummaryInput = {
 /** Row caps of the summary's lists; what doesn't fit (cap or size) is listed in the check run. */
 const FIX_ROWS = 50;
 const WORTH_ROWS = 25;
+const CHECK_BUDGET = 55_000;
 const FIXED_ROWS = 20;
 const GATE_SCOPE =
 	"It checks only blocking scanners (secrets, new vulnerable dependencies, curated security rules) and blocking focused checks. AI findings are advisory and never block.";
@@ -222,21 +223,81 @@ function byImportance(rows: readonly FunnelRow[]): FunnelRow[] {
 	);
 }
 
-/** File-grouped rows (input already ordered by `byFile`): a bold path line, then one line per finding. */
+/**
+ * File-grouped rows (input already ordered by `byFile`): a bold path line, then one line per finding. One entry per
+ * finding (a file's first finding carries its path line), so a list can be cut between findings.
+ */
 function groupedLines(rows: readonly FunnelRow[]): string[] {
 	const out: string[] = [];
 	let file: string | undefined;
 	for (const r of rows) {
+		const row = `- ${ICON[r.severity] ?? ""} **${clean(r.title)}** · L${r.line} · ${r.source}${r.note ? ` · ${r.note}` : ""}`;
 		if (r.path !== file) {
-			if (file !== undefined) out.push("");
-			out.push(`**${code(r.path)}**`);
+			out.push(`${file !== undefined ? "\n" : ""}**${code(r.path)}**\n${row}`);
 			file = r.path;
-		}
-		out.push(
-			`- ${ICON[r.severity] ?? ""} **${clean(r.title)}** · L${r.line} · ${r.source}${r.note ? ` · ${r.note}` : ""}`,
-		);
+		} else out.push(row);
 	}
 	return out;
+}
+
+/** Markdown split into units that never cut a `<details>` block apart. */
+function blockUnits(md: string): string[] {
+	const units: string[] = [];
+	let cur: string[] = [];
+	let depth = 0;
+	for (const line of md.split("\n")) {
+		cur.push(line);
+		depth += (line.match(/<details>/g) ?? []).length - (line.match(/<\/details>/g) ?? []).length;
+		if (depth <= 0) {
+			units.push(cur.join("\n"));
+			cur = [];
+			depth = 0;
+		}
+	}
+	if (cur.length) units.push(cur.join("\n"));
+	return units;
+}
+
+/** A check-run section: its header and full count always appear; `weight` is its share of the space. */
+type CheckSection = { title: string; count: number; units: string[]; weight: number };
+
+/**
+ * The check run's text within `budget`. Every section keeps its header and count; the space for rows is shared by
+ * weight (a section that needs less than its share gives the rest back), and each section is cut between rows with
+ * "…N more not shown". Sections appear in the given order (most important first).
+ */
+function fitSections(sections: readonly CheckSection[], budget: number): string {
+	const xs = sections.filter((x) => x.count > 0 || x.units.length > 0);
+	const head = (x: CheckSection) => `## ${x.title} (${x.count})`;
+	const TAIL = 80;
+	let left = budget - xs.reduce((n, x) => n + head(x).length + 2 + TAIL + 2, 0);
+	const need = xs.map((x) => x.units.reduce((n, u) => n + u.length + 1, 0));
+	const alloc = xs.map(() => 0);
+	let active = xs.map((_, i) => i).filter((i) => need[i]! > 0);
+	while (active.length && left > 0) {
+		const total = active.reduce((n, i) => n + xs[i]!.weight, 0);
+		const fits = active.filter((i) => need[i]! <= (left * xs[i]!.weight) / total);
+		if (fits.length === 0) {
+			for (const i of active) alloc[i] = Math.floor((left * xs[i]!.weight) / total);
+			break;
+		}
+		for (const i of fits) {
+			alloc[i] = need[i]!;
+			left -= need[i]!;
+		}
+		active = active.filter((i) => !fits.includes(i));
+	}
+	const out: string[] = [];
+	xs.forEach((x, i) => {
+		let used = 0;
+		let shown = 0;
+		while (shown < x.units.length && used + x.units[shown]!.length + 1 <= alloc[i]!)
+			used += x.units[shown++]!.length + 1;
+		out.push(head(x), "", ...x.units.slice(0, shown));
+		if (shown < x.units.length) out.push(`…${x.units.length - shown} more not shown (check run size limit).`);
+		out.push("");
+	});
+	return out.join("\n");
 }
 
 /**
@@ -360,7 +421,7 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	// --- lists, filled against what is left of the budget, in priority order (each cut only between rows)
 	const fixedLen = [...head, ...warnings, ...scanners, ...telemetry, ...footer].join("\n").length;
 	let budget = MAX_SUMMARY - fixedLen - 1000; // the count line and section headings
-	const check: string[] = [];
+	const check: CheckSection[] = [];
 
 	// fix before merge: findings with a live inline comment, would-be-inline ones that couldn't be anchored, and
 	// blocking ones (the summary is rebuilt every run, so this comes from the ledger)
@@ -387,12 +448,12 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	);
 	budget -= fixFit.text.length;
 	if (fix.length > fixFit.shown)
-		check.push(
-			`## Fix before merge: the rest (${fix.length - fixFit.shown})`,
-			"",
-			...fix.slice(fixFit.shown).map(fixRow),
-			"",
-		);
+		check.push({
+			title: "Fix before merge: the rest",
+			count: fix.length - fixFit.shown,
+			units: fix.slice(fixFit.shown).map(fixRow),
+			weight: 5,
+		});
 
 	// choose the most important rows first, then group the chosen ones by file for display
 	const worth = byImportance(d?.review ?? []);
@@ -401,30 +462,37 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	);
 	budget -= worthFit.text.length;
 	if (worth.length > worthFit.shown)
-		check.push(
-			`## Worth a look: the rest (${worth.length - worthFit.shown})`,
-			"",
-			...groupedLines(byFile(worth.slice(worthFit.shown))),
-			"",
-		);
+		check.push({
+			title: "Worth a look: the rest",
+			count: worth.length - worthFit.shown,
+			units: groupedLines(byFile(worth.slice(worthFit.shown))),
+			weight: 4,
+		});
 	if (d?.minor.length)
-		check.push(`## Minor and unverified (${d.minor.length})`, "", ...groupedLines(byFile(d.minor)), "");
+		check.push({
+			title: "Minor and unverified",
+			count: d.minor.length,
+			units: groupedLines(byFile(byImportance(d.minor))),
+			weight: 3,
+		});
 	if (d?.unchecked.length)
-		check.push(
-			`## Not checked by the verifier (${d.unchecked.length})`,
-			"",
-			...byFile(d.unchecked).map((r) => `- ${code(`${r.path}:${r.line}`)} · ${r.source} said: “${clean(r.title)}”`),
-			"",
-		);
+		check.push({
+			title: "Not checked by the verifier",
+			count: d.unchecked.length,
+			units: byImportance(d.unchecked).map(
+				(r) => `- ${ICON[r.severity] ?? ""} ${code(`${r.path}:${r.line}`)} · ${r.source} said: “${clean(r.title)}”`,
+			),
+			weight: 3,
+		});
 	if (d?.refuted.length)
-		check.push(
-			`## Refuted by Opus (${d.refuted.length})`,
-			"",
-			...byFile(d.refuted).map(
+		check.push({
+			title: "Refuted by Opus",
+			count: d.refuted.length,
+			units: byFile(d.refuted).map(
 				(r) => `- **${clean(r.title)}** · ${code(`${r.path}:${r.line}`)} · ${r.source} · ${clean(r.note ?? "refuted")}`,
 			),
-			"",
-		);
+			weight: 2,
+		});
 
 	let design: string[] = [];
 	if (s.design) {
@@ -437,7 +505,10 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 				budget -= md.length + 200;
 			} else {
 				design.push("The design findings are too long for this comment; they are in the check run.");
-				check.push("## Design", "", md, "");
+				// counted in findings (one folded line each), cut only between blocks
+				const units = blockUnits(md).filter((u) => u.trim() !== "");
+				const findings = (md.match(/<details><summary>\[/g) ?? []).length;
+				check.push({ title: "Design findings", count: findings || units.length, units, weight: 2 });
 			}
 		} else design.push(`${s.design.status}${s.design.detail ? `: ${clean(s.design.detail)}` : ""}`);
 	}
@@ -448,7 +519,12 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 		const f = fitRows(es, FIXED_ROWS, budget, (xs, more) => [...xs.map(row), ...(more ? [MORE(more)] : [])].join("\n"));
 		budget -= f.text.length;
 		if (es.length > f.shown)
-			check.push(`## ${title}: the rest (${es.length - f.shown})`, "", ...es.slice(f.shown).map(row), "");
+			check.push({
+				title: `${title}: the rest`,
+				count: es.length - f.shown,
+				units: es.slice(f.shown).map(row),
+				weight: 1,
+			});
 		return ["", `### ${title}`, f.text];
 	};
 	const fixedNow = fixedList("Fixed since last review", "✅", s.fixedNow);
@@ -476,7 +552,8 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 		const cut = summary.lastIndexOf("\n", MAX_SUMMARY);
 		summary = `${summary.slice(0, cut)}\n\n…truncated, see the Bumblebee check run.\n${runMarker(s.runId)}`;
 	}
-	return { summary, checkText: redactSecrets(check.join("\n")) };
+	// the check run's text field holds 65 535 characters; leave room for the scanner lines and redaction
+	return { summary, checkText: redactSecrets(fitSections(check, CHECK_BUDGET)) };
 }
 
 export function renderCheck(
