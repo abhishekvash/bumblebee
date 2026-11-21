@@ -63,10 +63,12 @@ independent concerns get a nudge to stack. Stacked PRs read their config from th
   vendor/, plans/, rules/osv-probe/ and the lockfile.
 
 ## Open items
-1. **Triage the second self-review** (`eval/results/self-review/run2-review.md`): the remaining real highs include
-   redaction gaps (reply answers, token-only URLs, npm tokens), invalid config re-enabling AI, the PID-file instance
-   lock race, the draft neutral check sharing the gate's check name, learnings force-reset, RetryLater replay,
-   `@bumblebee atlas` stub.
+1. **Second self-review triage: done** (2026-11-21). Fixed every real inline finding and the mediums that touch
+   security, the gate, durability and publishing (see `git log` from "Publishing/replies" onward). The rest of the
+   ~112 confirmed mediums and ~83 lows (performance, edge cases, prompt wording) are not done; they're in
+   `eval/results/self-review/run2-review.md` under "Worth a look".
+   - `@bumblebee atlas` is disabled ("pages aren't available yet") until the page builder exists.
+   - Grouped AI threads: a reply names which finding it's about; the thread resolves only when all are closed.
 2. Lower-value leftovers from the fixer reports:
    - redact secrets in reviewer *inputs*;
    - persist rate-limit cooldowns across restarts;
@@ -76,6 +78,10 @@ independent concerns get a nudge to stack. Stacked PRs read their config from th
    about 2 weeks, measure fixed vs dismissed comments, then step 13.
 - Dropped: a fail-safe for two PRs sharing one head commit (decided not needed).
 - Later, maybe: network isolation for tools (bubblewrap/nsjail); scanners run offline already, OCR needs the network.
+
+## How we review changes now
+No more Bumblebee self-review runs (cost, rate limits). Changes are reviewed by a separate Opus agent reading the diff
+and the code.
 
 ## Gotchas
 - Dev tools read `~/.pi/agent/auth.json` in place (`BB_CREDENTIALS`). Never copy credentials.
