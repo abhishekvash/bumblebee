@@ -2,6 +2,7 @@
  * Boot: services → Harness (all task kinds registered) → repair → reconciler task → HTTP + admin sockets.
  */
 import { mkdirSync, statSync } from "node:fs";
+import { Server as HttpServer } from "node:http";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createRegistry, defineExtension, Harness, type Storage, type TaskId } from "@earendil-works/pi-durable";
@@ -264,6 +265,13 @@ export async function startServer(config: Config): Promise<void> {
 	const server = serve({ fetch: http.fetch, port: config.BB_PORT, hostname: config.BB_HOST }, (info) =>
 		log.info({ port: info.port, paused: settings.paused }, "bumblebee listening"),
 	);
+	// The ingress reuses idle upstream connections (Caddy: `keepalive 60s` in deploy/Caddyfile; cloudflared: 90s by
+	// default). Node must keep them open longer than either, or the proxy can send a webhook POST on a socket Node just
+	// closed and answer GitHub with a 502 (POSTs aren't retried).
+	if (server instanceof HttpServer) {
+		server.keepAliveTimeout = 100_000;
+		server.headersTimeout = 101_000;
+	}
 
 	let stopping = false;
 	const shutdown = async (signal: string) => {

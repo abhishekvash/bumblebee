@@ -18,7 +18,12 @@
 		request_body {
 			max_size 25MB
 		}
-		reverse_proxy bumblebee:3000
+		reverse_proxy bumblebee:3000 {
+			# must stay below Node's keepAliveTimeout (100s, src/server.ts); Caddy's default is 2m
+			transport http {
+				keepalive 60s
+			}
+		}
 	}
 	handle {
 		respond 404
