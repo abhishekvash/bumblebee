@@ -406,7 +406,9 @@ Bounds and sources:
 4. **Expected set**: plan code paths with `will_review = true`.
 5. **Fixtures.** The V4 fixtures are built from the real `run_manifest` records in `~/.opencodereview/sessions`
    (1.13.6, keys only, as Fable read them). The parser is checked on where the CLI JSON puts `manifest` in 1.13.13
-   (`output.go:352-371`). One real JSON is captured on the next permitted eval run.
+   (`output.go:352-371`). There are no evals any more. The real shape is checked without a model in **V12**, then
+   confirmed by the pilot: for the first pilot reviews the server logs the OCR envelope's keys and coverage counts
+   (no comment text).
 6. **Timeout.** `--timeout` is OCR's budget for its concurrent tasks (`ocr review --help`). Bumblebee also derives its
    kill deadline from it (`ocr-review.ts:177`). The formula is `clamp(30 + 3 × units, 30, 180)` minutes, overridden by
    `BB_OCR_TIMEOUT_MIN`.
@@ -521,7 +523,24 @@ Delete:
 - `reviewerInstructions` (`prompts.ts:24`), and the `batch` and `lead` roles (`models/index.ts:24,72,74`);
 - `atlasContext` (`atlas/context.ts:54`) and whatever only it uses (history and blast-radius helpers, if `rg` shows
   no other user). `graphFor`, `buildImportGraph` and `whoUses` stay;
-- `eval/run.ts` and `eval/compare.ts`. Their results stay in `eval/results/` and `eval/RESULTS.md`.
+- **The whole eval harness** (the user: "we don't need evals anymore"):
+  - `eval/run.ts`, `eval/compare.ts`, `eval/funnel.ts`, `eval/mine.ts`, `eval/build-known.ts` and `eval/cases/`;
+  - `"eval"` in `tsconfig.json`'s `include`.
+
+  `eval/results/` and `eval/RESULTS.md` stay as historical records: the self-review reports and plan reviews live
+  there.
+- **Code in `src/` that exists only for the harness:**
+  - the exports of `applyFunnel` (`funnel.ts`), and of `ocrFindings` and `OcrComment` (`ocr-review.ts`): only eval
+    imported them from outside their module, so they become module-private;
+  - `hunt`'s unused `diff?` parameter (`hunt.ts:165-166`, "kept so older callers still type-check");
+  - `hunt`'s no-units fallback planned for `eval/funnel.ts`. After this round `hunt` requires units.
+
+  Checked and kept, because they have users in `src/`:
+  - `devCredentials` (`dryrun.ts:139`);
+  - `HuntTools`, `VerifyTools`, `ConsolidateTools`, `REVIEWER_CODEMODE` and `ReviewerTools` (registered in
+    `server.ts`);
+  - the CLI dry-run flags (`--dry-run`, `--local`, `--state`, `--show-prompt`, `--no-ai` …), which are developer
+    tools, not eval paths.
 
 Keep:
 - `reviewerInput` and the `main` role (checks with `model: deep`);
@@ -533,10 +552,19 @@ Config: `pipeline` (enum unchanged) and `lead` still parse. The removed-option b
 warnings for `pipeline: legacy` and `lead: true`. It runs on both the valid and the salvaged path.
 
 Docs and comments to update:
-- `docs/setup.md:99` and `:131` (the `eval/run.ts` line);
-- `src/atlas/README.md:16`;
+- `docs/setup.md:99` (`| legacy`) and `:131` (the "quality eval" command line, removed);
+- `src/atlas/README.md:16`: the atlas A/B "run `eval/run.ts` with and without atlas context" goes with
+  `atlasContext`. The README says the context section was retired, and that a future A/B would come from pilot data;
+- `src/config/repo-config.ts:25`: the `lead` comment cites `eval/RESULTS.md`. It becomes "Retired in round 4;
+  parsed only to warn";
 - `funnel.ts:8`, `models/index.ts:10`, `subagent.ts:161`, `admission.ts:2`;
-- `eval/RESULTS.md:44` and the HANDOFF: the lead decision is reversed.
+- `eval/RESULTS.md:44`: add a dated note at the top that the harness was deleted in round 4, and that the lead
+  decision was reversed;
+- HANDOFF:
+  - drop "Results: `eval/RESULTS.md`" as a living source; keep the `eval/results/` report paths as history;
+  - state that evals are gone, and that quality is now judged on the pilot;
+  - keep the self-review snapshot recipe (`HANDOFF.md:59-62`, a CLI dry run, not the harness) only as a record. Self-
+    review runs already stopped.
 
 ## 4. Per stage: what changes
 
@@ -551,8 +579,7 @@ Docs and comments to update:
   - the consolidator runs with its budget (§3.7).
 - **`hunt`:**
   - units plus slices, full-input keys, retry once, `reads`;
-  - with no units (for `eval/funnel.ts`), the fallback is one unit over `changedPaths`, through the plan's own
-    splitting.
+  - it requires units (the eval-only no-units fallback is removed with the harness).
 - **Design:** packed source jobs, the four keys, `pool`, retry once, `reads`, and a state (off, skipped by triage or
   no source, failed, ran). The 7-finding cap is unchanged.
 - **Checks:**
@@ -622,8 +649,9 @@ Docs and comments to update:
     about twice as long (forced 40 ≈ 12 h); "large" reviews of ≤8 units keep both slots, because a 1-slot limit would
     stretch them from ~75 min to ~2.5 h.*
 13. **No old-checkpoint compatibility.** Nothing is deployed.
-14. **Legacy first**, with `atlasContext`, `eval/run.ts` and `eval/compare.ts` deleted. *User decision: confirm
-    deleting the round-1 eval harness and the atlas context section; neither runs in the funnel.*
+14. **Legacy first**, with `atlasContext` and the **whole eval harness** deleted (user decision: "we don't need evals
+    anymore"). `eval/results/` and `eval/RESULTS.md` stay as records. Every "check on the next eval run" item is
+    replaced by a model-free check or the pilot.
 15. **Oversized concerns are still split in path order** (Muse M6.1 not taken). Path order keeps directories
     together. This repo's giant concern is `src/`, with imports across all its subdirectories, so any size cut
     crosses edges. The slices make those edges cheap context. Re-splitting by import BFS is a later refinement if the
@@ -631,12 +659,15 @@ Docs and comments to update:
 
 ## 7. Risks
 
-- **The cost model is an estimate**, fitted to one run (run 2). V11 and the first real large review should check it;
+- **The cost model is an estimate**, fitted to one run (run 2). Every review's telemetry records the actual Opus
+  conversations, minutes and list price next to the plan's estimate, and forced summaries show both. The model is
+  recalibrated from the pilot's first large reviews;
   the nudge's numbers come from it.
 - **Inventory throw.** See decision 5.
 - **Carried paths re-read whole files from the merge base.** That is more characters than the delta, but bounded by
   the unread set. If a file always fails (the model refuses it), it is named every push.
-- **The OCR manifest and preview shapes** are taken from source plus old session logs, not yet a 1.13.13 live run.
+- **The OCR manifest and preview shapes** are taken from source plus old session logs. They are checked without a
+  model in V12, and confirmed by the pilot's logged envelope keys.
   The parser tolerates missing parts, and falls back to the run status.
 - **Interface slices are approximate:** they don't see DI, events, URLs or dynamic dispatch, and the graph is capped.
 - **More Sol conversations on one ChatGPT account:** design 3 + checks 2 + OCR's own 4. Rate limits become
@@ -700,7 +731,10 @@ The snapshot repo is built as in §2.1. Each script imports `src/` and runs with
 - **V8. Carry-forward.** A fake `PrState.unreadPaths`, through `prepare`'s universe logic on a 2-commit range,
   gives carried areas diffed from the merge base. They are ignored on a full review.
 - **V9. Legacy retirement.**
-  - `rg 'aiReview|runLead|leadTurn|LeadDoc|leadConversationId|ocrPlan|batchGroups|reviewerInstructions|atlasContext|"batch"|"lead"|eval/(run|compare)'`
+  - `rg 'aiReview|runLead|leadTurn|LeadDoc|leadConversationId|ocrPlan|batchGroups|reviewerInstructions|atlasContext|"batch"|"lead"|eval/'`
+    over `src/`, `docs/`, `tsconfig.json` and `package.json` shows no leftovers. Only historical mentions of
+    `eval/results/` remain, in the HANDOFF.
+  - `ls eval` shows only `RESULTS.md` and `results/`.
     shows no leftovers.
   - A config with `pipeline: legacy` and `lead: true` gives the warnings on both the valid and the salvaged path.
 - **V10. Fairness.** Timed fake `fn`s through the per-task limit and `Admission` with a cap of 2:
@@ -710,6 +744,18 @@ The snapshot repo is built as in §2.1. Each script imports `src/` and runs with
 - **V11. Consolidator.** For synthetic finding sets of 8 and 40 units (72 per unit, rows rendered by `describe`):
   print the group count and the largest prompt, which must be ≤ 600k. 8 units must be one pass. Also measure the real
   rendered row size, to confirm the 1k-per-row estimate.
+- **V12. OCR shapes, model-free.**
+  1. `ocr review --preview --format json` (no LLM) on scratch repos: a normal file, a `.md`, a binary file, a deleted
+     file, a path matched by `--exclude`, and a large single-line JSON (the case where Fable saw a hang). Record every
+     `exclude_reason`, and check the 180 s timeout path.
+  2. `ocr review --format json` on a range whose files are **all** excluded by type, with `HOME` pointed at an empty
+     directory (no provider configured, so no model can be called). That captures a real 1.13.13 envelope: `status`,
+     `manifest.terminal_state = skipped`, `coverage.excluded`. My planning attempt was refused by the sandbox, so
+     this needs the user's approval.
+  3. Run the parser over the 5 real `run_manifest` records in `~/.opencodereview/sessions` (1.13.6) and over the two
+     captures above.
+  4. Anything still unseen from a live review (the `failed` and `waived` entries in 1.13.13) is checked by the pilot's
+     logged envelope keys.
 - **Every commit:** `npx tsc --noEmit` and `npx biome check src` are clean.
 
 ## 9. Ordered checklist (phase 2, after an explicit go; one commit per item, tsc and biome clean)
@@ -733,19 +779,20 @@ The snapshot repo is built as in §2.1. Each script imports `src/` and runs with
    - The hunter and design read `plan.areas` paths as a stopgap until steps 4 and 5.
 
    V1, V2, V3, V6, V8.
-4. **Hunter on units, with slices**: keys, retry, `reads`, the eval fallback. V5.
+4. **Hunter on units, with slices**: keys, retry, `reads`. V5.
 5. **Design on packed units**: four keys, `pool`, retry, state and `reads`.
 6. **Checks on packed units**: hits batched by characters, aux units, shared pool, retry, no check memo, `status`,
    `reads`. V7.
-7. **OCR**: preview, manifest, the reason table, timeout. Run V4 on the OCR cases.
+7. **OCR**: preview, manifest, the reason table, timeout, and pilot logging of the envelope keys. V4 (OCR cases),
+   V12.
 8. **Consolidator budget**: group and final passes. V11.
 9. **Coverage**: `StageState`, `expectedUnits`, `planCoverage`, the capped render, `reread`, `unreadPaths` in
    `finish`, the nudge estimate and the too-large headline. V4.
 10. **Docs**:
     - `docs/setup.md`: the env vars, the ceiling and its cost, the router slot, fairness, OCR coverage wording;
     - `docs/checks.md`: rule checks and broad checks vs skipped files;
-    - HANDOFF and `eval/RESULTS.md`.
-11. **Final pass.** tsc and biome, V1–V11 on the final tree, and a short results note appended here.
+    - HANDOFF and the `eval/RESULTS.md` note (§3.10).
+11. **Final pass.** tsc and biome, V1–V12 on the final tree, and a short results note appended here.
 
 ## 10. Review responses
 
