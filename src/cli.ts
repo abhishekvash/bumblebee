@@ -132,6 +132,7 @@ async function main(): Promise<void> {
 				return;
 			}
 			// PR and model text reach the terminal: strip control characters so escape sequences can't take effect
+			// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point
 			const out = (t: string) => console.log(t.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, ""));
 			for (const c of capture) {
 				if (c.event === "summary") out(`\n━━━━ sticky summary ━━━━\n${c.data}`);
