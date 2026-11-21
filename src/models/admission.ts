@@ -1,5 +1,5 @@
 /**
- * Admission controller per provider account: every model-using unit of work (subagent run, lead turn, reply,
+ * Admission controller per provider account: every model-using unit of work (subagent run, design turn, reply,
  * classifier call) acquires a slot here first.
  *   - concurrency cap per provider;
  *   - 429/rate-limit → cooldown with remembered reset time (circuit open for that provider);

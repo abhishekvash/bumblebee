@@ -158,7 +158,7 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 		// a rerun that reuses a finished request doesn't run the tools again: restore what they recorded
 		const requestId = `${spec.key}:${tag}:${route}`;
 		await restoreBinding(runtime, conversationId, binding, requestId, context);
-		// --show-prompt: every subagent's prompt, in both pipelines
+		// --show-prompt: every subagent's prompt
 		if (dryRun?.showPrompt)
 			dryRun.sink("prompts", [{ key: spec.key, instructions: spec.instructions, input: spec.input }]);
 		try {

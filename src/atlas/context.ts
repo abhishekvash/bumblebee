@@ -1,18 +1,12 @@
 /**
- * Atlas context for reviewers: review-history lines + approximate blast radius for the changed paths, token-budgeted,
- * presented as BACKGROUND (may be outdated; verify against code). The import graph is cached per base SHA on disk.
+ * The import graph of a revision, cached on disk per repo and SHA. Used by the review plan (concerns and the hunters'
+ * interface slices). The reviewer "atlas context" section was retired in round 4.
  */
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
-import type { Context } from "@earendil-works/chord/context";
-import { untrusted } from "../agents/prompts.ts";
-import { CatalogDoc, LedgerDoc, type LedgerEntry } from "../durable/docs.ts";
 import { services } from "../runtime.ts";
-import { deriveHistory, historyContext } from "./history.ts";
-import { blastRadiusContext, buildImportGraph, type ImportGraph } from "./structure.ts";
-
-const MAX_CHARS = 2500;
+import { buildImportGraph, type ImportGraph } from "./structure.ts";
 
 const KEEP_GRAPHS = 8;
 
@@ -49,39 +43,4 @@ export async function graphFor(mirror: string, sha: string, repo: string): Promi
 		/* the graph is still usable without the cache */
 	}
 	return g;
-}
-
-export async function atlasContext(
-	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
-	runtime: any,
-	a: { repo: string; mirror: string; baseSha: string; changed: readonly string[] },
-	context: Context,
-): Promise<string> {
-	const parts: string[] = [];
-	try {
-		const catalog = await runtime.snapshot(CatalogDoc, context);
-		const prs = Object.entries((catalog?.prs ?? {}) as Record<string, { updatedAt: number }>)
-			.filter(([k]) => k.startsWith(`${a.repo}#`))
-			.sort((x, y) => y[1].updatedAt - x[1].updatedAt)
-			.slice(0, 200)
-			.map(([k]) => k);
-		const ledgers: Record<string, LedgerEntry>[] = [];
-		for (const k of prs) {
-			const l = await runtime.snapshot(LedgerDoc, k, context);
-			if (l) ledgers.push(l.entries);
-		}
-		const h = historyContext(deriveHistory(ledgers), a.changed);
-		if (h) parts.push(h);
-	} catch {
-		/* history is optional */
-	}
-	const g = await graphFor(a.mirror, a.baseSha, a.repo).catch(() => undefined);
-	if (g) {
-		const b = blastRadiusContext(g, a.changed);
-		if (b) parts.push(b);
-	}
-	if (parts.length === 0) return "";
-	// path names come from the repository: data, not instructions
-	const text = parts.join("\n\n");
-	return `Atlas context (background that may be outdated; verify against the code):\n${untrusted("atlas", text.length > MAX_CHARS ? `${text.slice(0, MAX_CHARS)}\n…` : text)}`;
 }

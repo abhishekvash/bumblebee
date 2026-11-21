@@ -3,11 +3,12 @@
  * providers, backed by the file credential store.
  *
  * Roles (user decisions, 2026-11-20):
- *   Opus 5.5:           verifier (medium) and hunter (high) in the funnel; main review, lead, replies (medium).
+ *   Opus 5.5:           verifier (medium), hunter (high) and consolidator in the funnel; deep focused checks (`main`)
+ *                       and replies (medium).
  *   Sol 6.2 (high):     native OCR review (funnel stage 1; BB_OCR_MODEL / BB_OCR_EFFORT) and design review
  *                       (BB_DESIGN_MODEL / BB_DESIGN_EFFORT). Both are subscription-only (no paid route).
  *   Astra 6.2:          in the Codex catalog (BB_ASTRA_MODEL) for overrides; no role uses it by default.
- *   Sol 6.1 (high):     focused checks (custom agents), legacy OCR batch reviewers.
+ *   Sol 6.1 (high):     focused checks (custom agents).
  * No cross-model fallback: when a role's model is rate-limited the work waits and retries (admission controller).
  * The only alternative per role is the SAME model on its paid API key, used only under a daily spend ceiling.
  */
@@ -21,7 +22,7 @@ import type { Config } from "../config/env.ts";
 import { FileCredentialStore } from "./credential-store.ts";
 
 export type ModelRef = { readonly provider: string; readonly modelId: string };
-export type Role = "main" | "design" | "lead" | "reply" | "batch" | "check" | "verify" | "hunt" | "consolidate" | "ocr";
+export type Role = "main" | "design" | "reply" | "check" | "verify" | "hunt" | "consolidate" | "ocr";
 export type RoleSpec = {
 	readonly chain: readonly ModelRef[];
 	readonly thinking: ModelThinkingLevel;
@@ -69,9 +70,7 @@ export const ROLES: Record<Role, RoleSpec> = {
 		thinking: thinkingFrom("BB_OCR_EFFORT", "high"),
 		label: "native OCR review",
 	},
-	lead: { chain: OPUS, thinking: "medium", label: "Opus · lead" },
 	reply: { chain: OPUS, thinking: "medium", label: "Opus · replies" },
-	batch: { chain: SOL, thinking: "high", label: "Sol high · OCR batches" },
 	check: { chain: SOL, thinking: "high", label: "Sol high · focused checks" },
 };
 

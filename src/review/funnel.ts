@@ -5,7 +5,7 @@
  *   stage 2: the Opus verifier checks OCR, check and linter claims against the code (facts, quotes, reach × impact).
  * Placement: confirmed at or above minSeverity → inline; confirmed below it or unverified → the summary's review list;
  * refuted with checked quotes → filtered, listed with the quote. Security and blocking findings bypass stage 2.
- * `pipeline: legacy` keeps the older Opus main + Sol batches review.
+ * (`pipeline: legacy` was retired in round 4; the funnel is the only pipeline.)
  */
 import type { Context } from "@earendil-works/chord/context";
 import { applyConsolidation, type ConsolidateOutcome, consolidate } from "../agents/consolidate.ts";
@@ -171,7 +171,7 @@ const HUNT_CAP_PER_AREA = { confirmed: 16, unverified: 8 };
  * Apply verifier checks to stage-1 findings (rewrites keep the original fingerprint via meta.fpTitle) and add the
  * hunter's findings that OCR didn't already report (an overlap marks the OCR finding as found by both).
  */
-export function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null | undefined): Finding[] {
+function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null | undefined): Finding[] {
 	if (!fw) return [...findings];
 	const out = findings.map((f): Finding => {
 		const c = fw.verify?.checks[fingerprint(f)];

@@ -100,7 +100,6 @@ export function reduce(
 				state.epoch++;
 				state.closed = false;
 				state.merged = false;
-				state.leadConversationId = null;
 			}
 			// a PR reopened as a draft (or converted) waits for `ready`
 			if (event.action === "draft" || (reopen && snap.draft)) {

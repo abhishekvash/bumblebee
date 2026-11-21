@@ -1,6 +1,6 @@
 # Bumblebee: handoff (2026-11-21)
 
-Read this first when picking the work up again. Plan: `PLAN.md` (approved). Results: `eval/RESULTS.md` and `eval/results/`.
+Read this first when picking the work up again. Plan: `PLAN.md` (approved). Round 4: `plans/r4-review-plan.md`.
 Ops: `docs/setup.md`, `docs/scanners.md`, `docs/checks.md`.
 
 ## State
@@ -46,24 +46,15 @@ independent concerns get a nudge to stack. Stacked PRs read their config from th
     OpenAI's "try again in Ns" on rate limits.
 - Astra 6.2 was tested on PR #38: 7/9 known issues, same as Sol, but a different 7, at about $13. Not used by default.
 
-## Eval highlights
-- PR #38 (bare-minimum-theory): Sol 6.2 high finds 7/9 known issues. The funnel keeps 7/7 visible and 4 inline, with
-  0 wrongly refuted, across 2 runs.
-- monorepo #1759: 6/8 of the human reviewer's comments. #1775: the reviewer's P2, plus 2 issues fixed in later
-  commits. Reports: `eval/results/demo-17{59,75}.md`.
-- Self-review of the whole repo (`eval/results/self-review/`): about 545 raw findings. Six Opus fixers (one per area)
-  validated and fixed them; their reports are `fix-*-report.md`. The cross-area hand-offs were then applied on main.
-- Second self-review after the fixes (`eval/results/self-review/run2-review.md`, 74 min, ~$27 list price): 24 inline
-  findings (17 high, 7 medium), 572 open in total, mostly low. Some highs are artefacts of the snapshot, which left
-  out the lockfile, vendor/, spikes/ and rules/osv-probe (findings 1, 2, 15). Fixed since: `--json` crash
-  (BB_LOG_LEVEL=silent), OCR login lost on container recreation (now `/data/ocr-home`), OSV refresh stamp read from the
-  wrong place. To rerun:
-  `node src/cli.ts review local/bumblebee#1 --dry-run --local <snapshot repo> --state <file.sqlite> --out <report.md>`.
-  Build the snapshot repo with `main` = an empty commit and `refs/pull/1/head` = the repo minus eval/, spikes/,
-  vendor/, plans/, rules/osv-probe/ and the lockfile.
+## Past evaluations (deleted in round 4)
+Eval results, the eval harness and the self-review reports (run 1, run 2, the fixer reports, the product audit, the
+round-3 and round-4 plan reviews) were deleted in round 4; they are in git history before the commit "Retire legacy
+pipeline and evals" (e.g. `git show <that commit>^:eval/RESULTS.md`). Highlights: PR #38, Sol 6.2 high found 7/9
+known issues and the funnel kept 7/7 visible; monorepo #1759, 6/8 of the human reviewer's comments; the second
+self-review of this repo (8 areas) took 74 min and cost about $27 list price. Quality is now judged on the pilot.
 
 ## Open items
-0. **Round 3 (2026-11-21): done and merged.** Product audit `eval/results/self-review/audit-product.md` →
+0. **Round 3 (2026-11-21): done and merged.** Product audit (in git history) →
    17 code fixes (`plans/r3-fixes.md`, reviewed: `r3-fixes-review.md`), product changes (`plans/r3-product.md`,
    reviewed twice: `r3-product-review.md`, `r3-product-review2.md`). fallow, ruff and hadolint removed (0 actionable
    findings in every run). Rule from the user: filtering findings is fine; not reading part of the change because of
@@ -74,8 +65,8 @@ independent concerns get a nudge to stack. Stacked PRs read their config from th
    (open M3 in `r3-product-review2.md`). Retire the legacy pipeline if nothing needs it.
 1. **Second self-review triage: done** (2026-11-21). Fixed every real inline finding and the mediums that touch
    security, the gate, durability and publishing (see `git log` from "Publishing/replies" onward). The rest of the
-   ~112 confirmed mediums and ~83 lows (performance, edge cases, prompt wording) are not done; they're in
-   `eval/results/self-review/run2-review.md` under "Worth a look".
+   ~112 confirmed mediums and ~83 lows (performance, edge cases, prompt wording) are not done; they're in git history
+   (`run2-review.md`, under "Worth a look").
    - `@bumblebee atlas` is disabled ("pages aren't available yet") until the page builder exists.
    - Grouped AI threads: a reply names which finding it's about; the thread resolves only when all are closed.
 2. Lower-value leftovers from the fixer reports:
@@ -92,8 +83,8 @@ No more Bumblebee self-review runs (cost, rate limits). Changes are reviewed by 
 and the code. Worker agents (audits, fixers, reviewers) always run as Orca workers (`orca orchestration worker-start`),
 never pi subagents or ad-hoc CLI runs.
 
-Product audit of the review output: `eval/results/self-review/audit-product.md` (verdicts for every backlog item,
-ranked product recommendations, a validated fix list of 17 items).
+The product audit of the review output (verdicts for every backlog item, ranked product recommendations, a validated
+fix list of 17 items) is in git history.
 
 ## Review output (round 3 product changes, `plans/r3-product.md`)
 - Sticky summary: merge gate line (covers blocking scanners and checks only; AI is advisory), warnings, a count line,
@@ -109,7 +100,7 @@ ranked product recommendations, a validated fix list of 17 items).
   `security`; `degraded × specific` is low. Hunter evidence reaches the consolidator like verified OCR.
 - Input coverage: no reviewer's diff is cut any more. `splitDiff` (review/diff-budget.ts) splits a diff that doesn't
   fit a prompt at files, hunks, then lines, and the hunter, design, LLM focused checks (also every ast-grep match, in
-  batches of 200) and legacy aiReview run one conversation per part. Anything still not read (a failed stage, part
+  batches of 200) run one conversation per part (round 4 replaces this with one review plan per PR). Anything still not read (a failed stage, part
   or chunk, unanswered claims) is named in the summary's "Not fully reviewed" warning. At this repo's size (~17k
   lines, 8 areas) the hunter and design need no extra conversations; a focused check covering every file needs 7.
 - `exclude` (docs/setup.md) is the way to mark vendored or reference code; betterleaks still scans it. This repo has

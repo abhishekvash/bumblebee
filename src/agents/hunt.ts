@@ -162,8 +162,6 @@ export async function hunt(
 		 * conversation over every changed path.
 		 */
 		areas?: readonly HuntArea[];
-		/** Unused: every area's prompt diff comes from `diffFor` (kept so older callers still type-check). */
-		diff?: string;
 		diffFor: (paths: readonly string[]) => Promise<string>;
 		/** The commit messages of the reviewed range (intent the hunter checks against the code). */
 		commits?: () => Promise<string>;

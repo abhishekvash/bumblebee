@@ -39,11 +39,8 @@ function aiLabel(f: Finding, reviewer: string): string {
 	const meta = f.meta;
 	if ((meta?.agreedBy as string[] | undefined)?.length === 2) return "AI review (Opus + Sol agree)";
 	switch (reviewer) {
-		case "main":
 		case "hunt":
 			return "AI review (Opus)";
-		case "lead":
-			return "AI review (cross-file)";
 		case "ocr":
 			if (meta?.alsoFoundBy === "opus") return "AI review (Sol + Opus agree)";
 			if (meta?.verify === "confirmed") return "AI review (Sol, verified by Opus)";

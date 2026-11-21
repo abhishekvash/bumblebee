@@ -25,21 +25,12 @@ import {
 	verifyStage,
 } from "../../review/funnel.ts";
 import { computeGate, type GateResult } from "../../review/gate.ts";
-import {
-	type AiOutcome,
-	aiReview,
-	type Prepared,
-	prepare,
-	runChecks,
-	scan,
-	scratchFor,
-} from "../../review/pipeline.ts";
+import { type AiOutcome, type Prepared, prepare, runChecks, scan, scratchFor } from "../../review/pipeline.ts";
 import { redactSecrets } from "../../review/redact.ts";
 import { renderCheck, renderComment, renderSummary } from "../../review/render.ts";
 import { ROOT, services } from "../../runtime.ts";
 import type { ScanResult } from "../../scanners/types.ts";
 import {
-	LeadDoc,
 	LedgerDoc,
 	type LedgerEntry,
 	OutboxDoc,
@@ -417,7 +408,6 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			const w = (await work(runtime, context))!;
 			const p = w.prepared as Prepared;
 			const st = await runtime.snapshot(PrStateDoc, task.input.pr, context);
-			const ledger = (await runtime.snapshot(LedgerDoc, task.input.pr, context))?.entries ?? {};
 			const checksInput = {
 				checks: p.base.checks,
 				worktree: p.worktree,
@@ -436,67 +426,41 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				mergeBase: p.mergeBase,
 				signal: runtime.signal,
 			};
-			if (p.base.config.pipeline === "funnel") {
-				// stage 1 in parallel: native OCR (Sol), focused checks, design review, the blind Opus hunter;
-				// scanners already ran in `scan`
-				const aiOn = task.input.aiEnabled && p.base.config.ai;
-				const pr = { title: st?.title ?? "", body: st?.body ?? "" };
-				const [ocr, checks, design, hunted] = await settleAll([
-					aiOn ? ocrStage(runtime, p, context) : Promise.resolve(null),
-					stage(runtime, "checks", context, () => runChecks(runtime, checksInput, context)),
-					stage(runtime, "design", context, () => runDesign(runtime, p, task.input, context)),
-					aiOn ? stage(runtime, "hunt", context, () => huntStage(runtime, p, pr, context)) : Promise.resolve(null),
-				]);
-				// stage 2: the Opus verifier checks OCR, check and linter claims against the code
-				const claims = claimsFor((w.scans ?? []) as ScanResult[], ocr, checks);
-				const verified = aiOn
-					? await stage(runtime, "verify", context, () => verifyStage(runtime, p, pr, claims, context))
-					: null;
-				const fw: FunnelWork = { verify: verified, hunt: hunted };
-				// stage 3: the zoom-out pass over everything that survived, from every source
-				if (aiOn) {
-					const nonSecurity = ((w.scans ?? []) as ScanResult[])
-						.filter((s) => !s.security)
-						.flatMap((s) => s.findings)
-						.filter((f) => f.meta?.preexisting !== true);
-					const pool = finalizeFunnel(
-						[...(ocr?.findings ?? []), ...(checks?.findings ?? []), ...(design?.findings ?? []), ...nonSecurity],
-						fw,
-					);
-					fw.consolidate = await stage(runtime, "consolidate", context, () =>
-						consolidateStage(runtime, p, pr, pool, context),
-					);
-				}
-				await saveWork(runtime, context, "publish", (x) => {
-					x.ai = { ...funnelOutcome(ocr, fw), findings: [...(ocr?.findings ?? [])] };
-					x.checks = checks;
-					x.design = design;
-					x.funnel = fw;
-				});
-				return;
-			}
-			const [ai, checks] = await settleAll([
-				stage(runtime, "ai", context, () =>
-					aiReview(
-						runtime,
-						p,
-						{ title: st?.title ?? "", body: st?.body ?? "", aiEnabled: task.input.aiEnabled },
-						ledger,
-						scratchFor(p.worktree, "ai"),
-						context,
-					),
-				),
+			// stage 1 in parallel: native OCR (Sol), focused checks, design review, the blind Opus hunter;
+			// scanners already ran in `scan`
+			const aiOn = task.input.aiEnabled && p.base.config.ai;
+			const pr = { title: st?.title ?? "", body: st?.body ?? "" };
+			const [ocr, checks, design, hunted] = await settleAll([
+				aiOn ? ocrStage(runtime, p, context) : Promise.resolve(null),
 				stage(runtime, "checks", context, () => runChecks(runtime, checksInput, context)),
+				stage(runtime, "design", context, () => runDesign(runtime, p, task.input, context)),
+				aiOn ? stage(runtime, "hunt", context, () => huntStage(runtime, p, pr, context)) : Promise.resolve(null),
 			]);
-			if (ai.status === "done" && p.base.config.lead)
-				await runLead(runtime, p, task.input, ai, ledger, st?.title ?? "", st?.body ?? "", context);
-			const design = await stage(runtime, "design", context, () => runDesign(runtime, p, task.input, context));
-			if (services().dryRun && ai.prompts) services().dryRun!.sink("prompts", ai.prompts);
-			const { prompts: _p, ...aiStored } = ai;
+			// stage 2: the Opus verifier checks OCR, check and linter claims against the code
+			const claims = claimsFor((w.scans ?? []) as ScanResult[], ocr, checks);
+			const verified = aiOn
+				? await stage(runtime, "verify", context, () => verifyStage(runtime, p, pr, claims, context))
+				: null;
+			const fw: FunnelWork = { verify: verified, hunt: hunted };
+			// stage 3: the zoom-out pass over everything that survived, from every source
+			if (aiOn) {
+				const nonSecurity = ((w.scans ?? []) as ScanResult[])
+					.filter((s) => !s.security)
+					.flatMap((s) => s.findings)
+					.filter((f) => f.meta?.preexisting !== true);
+				const pool = finalizeFunnel(
+					[...(ocr?.findings ?? []), ...(checks?.findings ?? []), ...(design?.findings ?? []), ...nonSecurity],
+					fw,
+				);
+				fw.consolidate = await stage(runtime, "consolidate", context, () =>
+					consolidateStage(runtime, p, pr, pool, context),
+				);
+			}
 			await saveWork(runtime, context, "publish", (x) => {
-				x.ai = aiStored as AiOutcome;
+				x.ai = { ...funnelOutcome(ocr, fw), findings: [...(ocr?.findings ?? [])] };
 				x.checks = checks;
 				x.design = design;
+				x.funnel = fw;
 			});
 		}),
 
@@ -839,82 +803,6 @@ async function finishSuperseded(runtime: RT, input: ReviewInput, context: Contex
 	await runtime.commit(async (tx: Tx) => {
 		await releaseSlot(tx, input.pr, runtime.taskId as number, services().settings);
 		return { status: "terminal", outcome: { status: "aborted", reason: "superseded" } };
-	}, context);
-}
-
-/** Lead pass (opt-in per repo): cross-file findings appended to the AI outcome; failures are notes, not errors. */
-async function runLead(
-	runtime: RT,
-	p: Prepared,
-	input: ReviewInput,
-	ai: AiOutcome,
-	ledger: Readonly<Record<string, LedgerEntry>>,
-	title: string,
-	body: string,
-	context: Context,
-): Promise<void> {
-	const { leadTurn } = await import("../../agents/lead.ts");
-	const { isAncestor } = await import("../../git/workspace.ts");
-	const s = services();
-	const pick = await s.admission.pick("lead");
-	if ("unavailable" in pick) {
-		if (pick.retryAt !== undefined) throw new RetryLater(pick.retryAt, pick.unavailable);
-		return;
-	}
-	const metaDoc = await runtime.snapshot(LeadDoc, input.pr, context);
-	const meta = metaDoc?.json ? JSON.parse(metaDoc.json) : undefined;
-	const headAncestor = meta ? await isAncestor(p.mirror, meta.headSha, p.headSha) : true;
-	const { fitDiff } = await import("../../review/diff-budget.ts");
-	const { prDiff } = await import("../../git/workspace.ts");
-	const stat = fitDiff(await prDiff(p.mirror, p.deltaFrom, p.headSha), 120_000).text;
-	const r = await leadTurn(
-		runtime,
-		{
-			meta,
-			model: pick.model,
-			worktree: p.worktree,
-			allowedPaths: new Set(p.changedPaths),
-			headAncestor,
-			headSha: p.headSha,
-			baseSha: p.baseSha,
-			epoch: input.epoch,
-			ledger,
-			batchFindings: ai.findings.map((f) => ({
-				path: f.path,
-				startLine: f.startLine,
-				endLine: f.endLine,
-				severity: f.severity as "medium",
-				category: f.category ?? "",
-				title: f.title,
-				body: f.body,
-			})),
-			diffSummary: stat,
-			title,
-			body,
-		},
-		context,
-	).catch((e: Error) => ({ error: e.message }));
-	if ("error" in r) {
-		ai.detail = `${ai.detail ? `${ai.detail}; ` : ""}lead pass failed: ${r.error.slice(0, 160)}`;
-		return;
-	}
-	for (const f of r.findings)
-		ai.findings.push({
-			origin: { kind: "ai", reviewer: "lead" },
-			rule: f.category || "cross-file",
-			path: f.path,
-			startLine: f.startLine,
-			endLine: f.endLine,
-			severity: f.severity as never,
-			category: f.category,
-			title: f.title,
-			body: f.body,
-			blocking: false,
-		});
-	ai.tokens += r.tokens;
-	ai.usd += r.usd;
-	await runtime.commit(async (tx: Tx) => {
-		(await tx.doc(LeadDoc, input.pr, null)).json = JSON.stringify(r.meta);
 	}, context);
 }
 

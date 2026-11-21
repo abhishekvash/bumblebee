@@ -21,7 +21,7 @@ export type OcrReviewOutcome = {
 	seconds: number;
 };
 
-export type OcrComment = {
+type OcrComment = {
 	path: string;
 	start_line: number;
 	end_line?: number;
@@ -233,7 +233,7 @@ function validComment(c: unknown): c is OcrComment {
 }
 
 /** OCR comments (CLI JSON output or session log `review_item_done` entries) as findings. */
-export function ocrFindings(comments: readonly OcrComment[]): Finding[] {
+function ocrFindings(comments: readonly OcrComment[]): Finding[] {
 	// two comments with the same title on the same code text at different lines are distinct findings: number the
 	// repeats, so each gets its own fingerprint (and its own verdict, thread and suppression)
 	const seen = new Map<string, number>();

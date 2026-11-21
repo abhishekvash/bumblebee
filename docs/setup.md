@@ -96,7 +96,6 @@ minSeverity: medium        # AI findings below this go to the summary, not inlin
 maxInline: 15              # optional cap on inline AI comments (off by default)
 exclude: ["vendor/**", "**/generated/**"]   # never reviewed or reported on (see below)
 ai: true
-pipeline: funnel           # funnel (default) | legacy
 checks: { design: true }
 scanners: { zizmor: true, actionlint: false }  # security scanners can't be disabled
 background: "Payments service; money is integer cents."
@@ -128,6 +127,5 @@ and zizmor for workflow security. actionlint (workflow lint) is off unless a rep
 ```sh
 pnpm install && pnpm build:vendor
 BB_TOOLS_DIR=$PWD/.tools node src/cli.ts review owner/repo#123 --dry-run [--show-prompt] [--no-ai]
-node eval/run.ts eval/cases/subset20.json --out eval/results/x.json      # quality eval
 ```
 Dev tools use `~/.pi/agent/auth.json` (or `BB_CREDENTIALS`) **in place** and the `gh` token for reads.
