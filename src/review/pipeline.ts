@@ -14,6 +14,7 @@ import { binResolver, runScanners, scannersFor } from "../scanners/registry.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import { toolDir } from "../tooluser.ts";
 import { runChecks } from "./checks.ts";
+import { splitDiff } from "./diff-budget.ts";
 import type { Finding, Severity } from "./finding.ts";
 import { batchGroups, ocrPlan } from "./ocr.ts";
 import { redactSecrets } from "./redact.ts";
@@ -263,80 +264,93 @@ export async function aiReview(
 	const queue = [...batches];
 	const workers = Array.from({ length: Math.min(MAX_PARALLEL, queue.length) }, async () => {
 		for (let b = queue.shift(); b; b = queue.shift()) {
-			const diff = await prDiff(p.mirror, p.deltaFrom, p.headSha, b.files);
+			// every changed line is read: a batch whose diff doesn't fit one prompt runs in several parts
+			const parts = splitDiff(await prDiff(p.mirror, p.deltaFrom, p.headSha, b.files), 200_000);
 			const instructions = reviewerInstructions({
 				ruleGroup: b.rule,
 				reviewMd: p.base.reviewMd,
 				learningsMd: p.base.learningsMd,
 				background: p.base.config.background,
 			});
-			const input = reviewerInput({
-				title: pr.title,
-				body: pr.body,
-				files: b.files,
-				diff: diff.slice(0, 200_000),
-				ledgerSlice: ledgerSliceFor(b.files, ledger),
-				...(atlas ? { atlas } : {}),
-				...(p.incremental
-					? {
-							incrementalNote: `This is an incremental review: only changes since \`${p.deltaFrom.slice(0, 7)}\` are shown. Read the files for full context.`,
-						}
-					: {}),
-			});
-			results.push({
-				reviewer: "batch",
-				r: await runSubagent(
-					runtime,
-					{
-						key: `ai-${b.id}`,
-						tier: "batch",
-						instructions,
-						input,
-						worktree: p.worktree,
-						allowedPaths: new Set(b.files),
-					},
-					context,
-				),
-			});
+			for (const [k, part] of parts.entries()) {
+				const own = part.paths.filter((f) => b.files.includes(f));
+				const files = own.length ? own : b.files;
+				const input = reviewerInput({
+					title: pr.title,
+					body: pr.body,
+					files,
+					diff: part.text,
+					ledgerSlice: ledgerSliceFor(files, ledger),
+					...(atlas ? { atlas } : {}),
+					...(p.incremental
+						? {
+								incrementalNote: `This is an incremental review: only changes since \`${p.deltaFrom.slice(0, 7)}\` are shown. Read the files for full context.`,
+							}
+						: {}),
+				});
+				results.push({
+					reviewer: "batch",
+					r: await runSubagent(
+						runtime,
+						{
+							key: k === 0 ? `ai-${b.id}` : `ai-${b.id}-p${k}`,
+							tier: "batch",
+							instructions,
+							input,
+							worktree: p.worktree,
+							allowedPaths: new Set(b.files),
+						},
+						context,
+					),
+				});
+			}
 		}
 	});
 	// Opus main reviewer: one whole-PR pass in parallel with the Sol batches (user decision: both run, findings merge).
 	const allFiles = batches.flatMap((b) => b.files);
 	const main = (async () => {
-		const diff = await prDiff(p.mirror, p.deltaFrom, p.headSha, allFiles);
+		const parts = splitDiff(await prDiff(p.mirror, p.deltaFrom, p.headSha, allFiles), 400_000);
 		const instructions = reviewerInstructions({
 			ruleGroup: [...new Set(batches.map((b) => b.rule))].join("\n\n---\n\n").slice(0, 30_000),
 			reviewMd: p.base.reviewMd,
 			learningsMd: p.base.learningsMd,
 			background: p.base.config.background,
 		});
-		const input = reviewerInput({
-			title: pr.title,
-			body: pr.body,
-			files: allFiles,
-			diff: diff.slice(0, 400_000),
-			ledgerSlice: ledgerSliceFor(allFiles, ledger),
-			...(atlas ? { atlas } : {}),
-			...(p.incremental
-				? { incrementalNote: `Incremental review: only changes since \`${p.deltaFrom.slice(0, 7)}\` are shown.` }
-				: {}),
-		});
-		results.push({
-			reviewer: "main",
-			r: await runSubagent(
-				runtime,
-				{
-					key: "ai-main",
-					tier: "main",
-					instructions,
-					input,
-					worktree: p.worktree,
-					allowedPaths: new Set(allFiles),
-					maxTurns: 60,
-				},
-				context,
-			),
-		});
+		// a whole-PR diff larger than one prompt: one main pass per part (every line read)
+		await settleAll(
+			parts.map(async (part, k) => {
+				const input = reviewerInput({
+					title: pr.title,
+					body: pr.body,
+					files: allFiles,
+					diff:
+						parts.length > 1
+							? `[This pull request's diff is split into ${parts.length} parts reviewed separately; this is part ${k + 1}. Review all of it.]\n${part.text}`
+							: part.text,
+					ledgerSlice: ledgerSliceFor(allFiles, ledger),
+					...(atlas ? { atlas } : {}),
+					...(p.incremental
+						? { incrementalNote: `Incremental review: only changes since \`${p.deltaFrom.slice(0, 7)}\` are shown.` }
+						: {}),
+				});
+				results.push({
+					reviewer: "main",
+					r: await runSubagent(
+						runtime,
+						{
+							key: k === 0 ? "ai-main" : `ai-main-p${k}`,
+							tier: "main",
+							instructions,
+							input,
+							worktree: p.worktree,
+							allowedPaths: new Set(allFiles),
+							maxTurns: 60,
+						},
+						context,
+					),
+				});
+			}),
+		);
 	})();
 	await settleAll([...workers, main]);
 	const findings: Finding[] = [];
