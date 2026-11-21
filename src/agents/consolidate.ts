@@ -241,12 +241,18 @@ export async function consolidate(
 	for (const g of note.groups) {
 		const ids = [...new Set(g.ids.filter((i) => i >= 1 && i <= items.length && !seen.has(i)))];
 		if (ids.length === 0) continue;
-		const keep = keeperOf(ids, ids.includes(g.keep) ? g.keep : ids[0]!);
+		let keep = keeperOf(ids, ids.includes(g.keep) ? g.keep : ids[0]!);
 		for (const i of ids) seen.add(i);
 		out.groups++;
 		const floor = ids.some((i) => mustInline(items[i - 1]!, a.minSeverity));
 		const wanted = g.inline && ids.some((i) => mayInline(items[i - 1]!));
 		const inline = wanted || floor;
+		// the comment that gets posted is the keeper's: when the group is inline because of a verified (or floor)
+		// member, an unverified keeper would go inline on someone else's evidence; keep the member that qualifies
+		if (inline) {
+			const qualifies = (i: number) => (floor ? mustInline(items[i - 1]!, a.minSeverity) : mayInline(items[i - 1]!));
+			if (!qualifies(keep)) keep = keeperOf(ids.filter(qualifies), ids.find(qualifies) ?? keep);
+		}
 		if (inline && !g.inline) out.forced++;
 		out.placements[fps[keep - 1]!] = {
 			inline,

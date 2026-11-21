@@ -215,7 +215,12 @@ const WORKFLOW = (p: string) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(p);
 export const actionlint = advisory("actionlint", WORKFLOW, async (ctx, root, files) => {
 	if (files.length === 0) return [];
 	// explicit config (base, or empty) on both sides: never discover a `.github/actionlint.yaml` added by the PR
-	const cfg = await writeTmp(ctx, root, "actionlint.yaml", ctx.baseFiles[".github/actionlint.yaml"] ?? "{}\n");
+	const cfg = await writeTmp(
+		ctx,
+		root,
+		"actionlint.yaml",
+		ctx.baseFiles[".github/actionlint.yaml"] ?? ctx.baseFiles[".github/actionlint.yml"] ?? "{}\n",
+	);
 	const r = await exec(
 		ctx.bin("actionlint"),
 		["-config-file", cfg, "-format", "{{json .}}", "-no-color", "--", ...files],

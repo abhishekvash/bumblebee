@@ -12,7 +12,7 @@ import { exportBase, regularFiles } from "./export.ts";
 import { POLICIES } from "./policy.ts";
 import { exec, type ScanContext, type Scanner, type ScanResult, tail } from "./types.ts";
 
-const CODE = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|java|kt|rb|php|cs|rs|scala|swift|tf|yaml|yml|sh)$/;
+const CODE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|java|kt|rb|php|cs|rs|scala|swift|tf|yaml|yml|sh)$/;
 
 type Pos = { line: number; offset?: number };
 type Result = {
