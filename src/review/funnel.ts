@@ -372,6 +372,7 @@ export function consolidateStage(
 			title: pr.title,
 			minSeverity: p.base.config.minSeverity,
 			...(p.base.config.maxInline !== undefined ? { maxInline: p.base.config.maxInline } : {}),
+			areaOf: areaOfPath(p.plan),
 			anchorable: (() => {
 				const anchors = AnchorMap.fromDiff(p.diff);
 				return (f: Finding) => anchors.anchor(f.path, f.startLine, f.endLine, f.side ?? "RIGHT") !== undefined;
@@ -379,6 +380,22 @@ export function consolidateStage(
 		},
 		context,
 	);
+}
+
+/**
+ * The plan area a finding's path belongs to (consolidator grouping above its budget): its own area, else the area
+ * holding its directory, else "other".
+ */
+function areaOfPath(plan: Prepared["plan"]): (path: string) => string {
+	const byPath = new Map<string, string>();
+	const byDir = new Map<string, string>();
+	for (const a of plan.areas)
+		for (const f of a.paths) {
+			byPath.set(f, a.name);
+			const d = f.split("/").slice(0, -1).join("/");
+			if (!byDir.has(d)) byDir.set(d, a.name);
+		}
+	return (path) => byPath.get(path) ?? byDir.get(path.split("/").slice(0, -1).join("/")) ?? "other";
 }
 
 /** Verifier + hunter + consolidator applied to the raw findings, in that order. */
