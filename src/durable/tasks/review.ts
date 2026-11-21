@@ -641,10 +641,6 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 
 			const st = await runtime.snapshot(PrStateDoc, input.pr, context);
 			const reviewedShas = [...(st?.lastReviewedSha ? [st.lastReviewedSha] : []), input.headSha];
-			const summaryOnly = [
-				...agg.summaryOnly,
-				...agg.inline.flatMap((g) => g.members).filter((m) => rejectedFps.has(m.fp)),
-			];
 			const tokens = (w.ai?.tokens ?? 0) + (w.checks?.tokens ?? 0);
 			const usd = (w.ai?.usd ?? 0) + (w.checks?.usd ?? 0);
 			const shownInLists = allFindings.filter((f) => {
@@ -652,13 +648,13 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				return st !== "suppressed" && st !== "waived";
 			});
 			const fsum = w.funnel ? funnelSummary(shownInLists, w.funnel, p.base.config.minSeverity) : null;
-			const { summary, overflow } = renderSummary({
+			const { summary, checkText } = renderSummary({
 				runId,
 				headSha: input.headSha,
+				pr: { owner, repo, number },
 				gate,
 				scans,
 				posted: posted.size,
-				summaryOnly,
 				openEntries: Object.values(nextLedger).filter((e) => e.status === "open"),
 				fixedNow,
 				possiblyFixed,
@@ -688,12 +684,11 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					? { cost: { tokens, usd, models: w.ai?.models ?? [], fallbackUsed: !!w.ai?.fallbackUsed } }
 					: {}),
 				configErrors: p.base.configErrors,
-				hidden: agg.hidden,
 				reviewedShas,
 			});
 			if (await superseded(runtime, input, context)) return finishSuperseded(runtime, input, context);
 			await pub.upsertSummary(summary, `final.${input.generation}`);
-			const check = renderCheck(gate, scans, overflow);
+			const check = renderCheck(gate, scans, checkText);
 			if (w.checkRunId) await pub.completeCheck(w.checkRunId, gate.conclusion, check.title, check.summary, check.text);
 
 			await runtime.commit(async (tx: Tx) => {

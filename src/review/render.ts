@@ -5,8 +5,8 @@
 import type { LedgerEntry } from "../durable/docs.ts";
 import { POLICY_VERSION } from "../scanners/policy.ts";
 import type { ScanResult } from "../scanners/types.ts";
-import type { CommentGroup, Placed } from "./aggregate.ts";
-import { isDeterministic } from "./finding.ts";
+import type { CommentGroup } from "./aggregate.ts";
+import { type Finding, isDeterministic, SEVERITY_RANK, type Severity } from "./finding.ts";
 import type { GateResult } from "./gate.ts";
 import { redactSecrets } from "./redact.ts";
 import { fenceFor, fitSuggestion } from "./suggestion.ts";
@@ -35,8 +35,8 @@ export const clean = (text: string) => unsuggest(unmark(redactSecrets(text)));
 const ICON: Record<string, string> = { critical: "🔴", high: "🟠", medium: "🟡", low: "🔵", info: "⚪" };
 const MAX_SUMMARY = 60_000;
 
-function aiLabel(p: Placed, reviewer: string): string {
-	const meta = p.finding.meta;
+function aiLabel(f: Finding, reviewer: string): string {
+	const meta = f.meta;
 	if ((meta?.agreedBy as string[] | undefined)?.length === 2) return "AI review (Opus + Sol agree)";
 	switch (reviewer) {
 		case "main":
@@ -53,13 +53,14 @@ function aiLabel(p: Placed, reviewer: string): string {
 	}
 }
 
-function originLabel(p: Placed): string {
-	const o = p.finding.origin;
+/** Who reported a finding, in words. */
+export function sourceLabel(f: Finding): string {
+	const o = f.origin;
 	switch (o.kind) {
 		case "scanner":
 			return o.tool;
 		case "ai":
-			return aiLabel(p, o.reviewer);
+			return aiLabel(f, o.reviewer);
 		case "check":
 			return `check: ${o.check}`;
 		case "design":
@@ -68,7 +69,7 @@ function originLabel(p: Placed): string {
 }
 
 /** A suggestion replaces the commented range: only offer it when the anchor covers exactly the finding's lines. */
-function suggestionApplies(group: CommentGroup, f: Placed["finding"]): boolean {
+function suggestionApplies(group: CommentGroup, f: Finding): boolean {
 	const a = group.anchor;
 	if (a.side !== "RIGHT" || (f.side ?? "RIGHT") !== "RIGHT" || a.path !== f.path) return false;
 	const start = a.kind === "range" ? a.startLine : a.line;
@@ -107,13 +108,14 @@ export function renderComment(group: CommentGroup, runId: string, original?: rea
 		lines.push("", `#### ${ICON[m.finding.severity] ?? ""} ${clean(m.finding.title)}`, "", clean(m.finding.body));
 	lines.push(
 		"",
-		`<sub>${originLabel(first!)} · \`${f.rule}\` · fp ${group.members.map((m) => `\`${m.fp}\``).join(" ")}${isDeterministic(f) ? "" : " · reply to discuss or mark false positive"}</sub>`,
+		`<sub>${sourceLabel(f)} · \`${f.rule}\` · fp ${group.members.map((m) => `\`${m.fp}\``).join(" ")}${isDeterministic(f) ? "" : " · reply to discuss or mark false positive"}</sub>`,
 	);
 	lines.push(runMarker(runId) + fpMarker(group.members.map((m) => m.fp)));
 	return lines.join("\n");
 }
 
-export type FunnelRow = { title: string; path: string; line: number; source: string; note: string };
+/** One row of the funnel's lists. `note`: a short remark (verdict, "not verified", a refutation reason in words). */
+export type FunnelRow = { title: string; path: string; line: number; severity: string; source: string; note?: string };
 export type FunnelSummary = {
 	verifyStatus?: string;
 	verifyDetail?: string;
@@ -127,17 +129,25 @@ export type FunnelSummary = {
 	notInPrompt?: number;
 	merged: number;
 	consolidateFailed?: string;
+	/** Shown in the PR ("Worth a look"): confirmed medium and above, and the hunter's rows. */
 	review: readonly FunnelRow[];
+	/** Check run only: confirmed lows, unverified claims with a verifier title, linter rows. */
+	minor: readonly FunnelRow[];
+	/** Check run only: unverified AI claims the verifier gave no title (the title is the reviewer's first sentence). */
+	unchecked: readonly FunnelRow[];
+	/** Check run only: refuted claims, the reason in words. */
 	refuted: readonly FunnelRow[];
 };
 
 export type SummaryInput = {
 	runId: string;
 	headSha: string;
+	/** For links to inline comments. */
+	pr: { owner: string; repo: string; number: number };
 	gate: GateResult;
 	scans: readonly ScanResult[];
+	/** Inline comments posted by this run. */
 	posted: number;
-	summaryOnly: readonly Placed[];
 	openEntries: readonly LedgerEntry[];
 	fixedNow: readonly LedgerEntry[];
 	possiblyFixed: readonly LedgerEntry[];
@@ -152,155 +162,297 @@ export type SummaryInput = {
 	skippedFiles?: readonly string[];
 	cost?: { tokens: number; usd: number; models: string[]; fallbackUsed?: boolean };
 	configErrors?: readonly string[];
-	hidden: number;
 	reviewedShas: readonly string[];
 };
 
-export function renderSummary(s: SummaryInput): { summary: string; overflow: string } {
-	const out: string[] = [SUMMARY_MARKER, "## 🐝 Bumblebee review", ""];
-	const gateIcon = s.gate.conclusion === "failure" ? "⛔" : s.gate.conclusion === "success" ? "✅" : "⚪";
-	out.push(
-		`**Gate: ${gateIcon} ${s.gate.conclusion}** · head \`${s.headSha.slice(0, 7)}\` · policy \`${POLICY_VERSION}\``,
+/** Row caps of the summary's lists; what doesn't fit (cap or size) is listed in the check run. */
+const FIX_ROWS = 50;
+const WORTH_ROWS = 25;
+const FIXED_ROWS = 20;
+const GATE_SCOPE =
+	"It checks only blocking scanners (secrets, new vulnerable dependencies, curated security rules) and blocking focused checks. AI findings are advisory and never block.";
+const MORE = (n: number) => `- …+${n} more in the check run`;
+
+const rank = (s: string) => SEVERITY_RANK[s as Severity] ?? 0;
+const code = (t: string) => `\`${clean(t).replace(/`/g, "'")}\``;
+
+/** The ledger's origin key in words, short. */
+function originShort(origin: string): string {
+	if (origin.startsWith("scanner:")) return origin.slice(8);
+	if (origin.startsWith("check:")) return `check ${origin.slice(6)}`;
+	if (origin.startsWith("ai:")) return "AI";
+	return origin;
+}
+
+/** Rows ordered for grouping by file: files by their worst severity, then path; rows by severity, then line. */
+function byFile(rows: readonly FunnelRow[]): FunnelRow[] {
+	const worst = new Map<string, number>();
+	for (const r of rows) worst.set(r.path, Math.max(worst.get(r.path) ?? 0, rank(r.severity)));
+	return [...rows].sort(
+		(a, b) =>
+			worst.get(b.path)! - worst.get(a.path)! ||
+			a.path.localeCompare(b.path) ||
+			rank(b.severity) - rank(a.severity) ||
+			a.line - b.line,
 	);
-	if (s.gate.reasons.length) out.push("", ...s.gate.reasons.map((r) => `- ${r}`));
+}
+
+/** File-grouped rows (input already ordered by `byFile`): a bold path line, then one line per finding. */
+function groupedLines(rows: readonly FunnelRow[]): string[] {
+	const out: string[] = [];
+	let file: string | undefined;
+	for (const r of rows) {
+		if (r.path !== file) {
+			if (file !== undefined) out.push("");
+			out.push(`**${code(r.path)}**`);
+			file = r.path;
+		}
+		out.push(
+			`- ${ICON[r.severity] ?? ""} **${clean(r.title)}** · L${r.line} · ${r.source}${r.note ? ` · ${r.note}` : ""}`,
+		);
+	}
+	return out;
+}
+
+/**
+ * The longest prefix of `rows` (at most `cap`) whose rendering fits `budget`. Lists are cut only between rows, and a
+ * cut list ends with "+N more in the check run".
+ */
+function fitRows<T>(
+	rows: readonly T[],
+	cap: number,
+	budget: number,
+	render: (shown: readonly T[], more: number) => string,
+): { text: string; shown: number } {
+	let n = Math.min(cap, rows.length);
+	while (n > 0 && render(rows.slice(0, n), rows.length - n).length > budget) n--;
+	return { text: render(rows.slice(0, n), rows.length - n), shown: n };
+}
+
+export function renderSummary(s: SummaryInput): { summary: string; checkText: string } {
+	const prUrl = `https://github.com/${s.pr.owner}/${s.pr.repo}/pull/${s.pr.number}`;
+	const d = s.funnel;
+
+	// --- fixed parts (bounded)
+	const head: string[] = [SUMMARY_MARKER, "## 🐝 Bumblebee review", ""];
+	const verdict =
+		s.gate.conclusion === "failure"
+			? "**Merge gate: ⛔ blocked.**"
+			: s.gate.conclusion === "success"
+				? "**Merge gate: ✅ passed.**"
+				: "**Merge gate: ⚪ neutral** (paused).";
+	head.push(`${verdict} ${GATE_SCOPE}`);
+	head.push(`<sub>head \`${s.headSha.slice(0, 7)}\` · policy \`${POLICY_VERSION}\`</sub>`);
+	// blocking findings are rows of "Fix before merge"; what's left are scanners and checks that didn't complete
+	const findingReason = (r: string) => s.gate.blocking.some((b) => r.endsWith(`[fp \`${b.fp}\`]`));
+	const gateLines = [
+		...(s.gate.blocking.length
+			? [`- ${s.gate.blocking.length} blocking finding(s), listed under Fix before merge.`]
+			: []),
+		...s.gate.reasons.filter((r) => !findingReason(r)).map((r) => `- ${clean(r)}`),
+	];
+	if (gateLines.length) head.push("", ...gateLines);
 	if (s.gate.waived.length)
-		out.push("", "**Waivers**", ...s.gate.waived.map((w) => `- \`${w.fp}\` waived by @${w.by}: ${w.reason}`));
+		head.push("", "**Waivers**", ...s.gate.waived.map((w) => `- \`${w.fp}\` waived by @${w.by}: ${clean(w.reason)}`));
 
-	out.push("", "### Security scanners", "| scanner | result | findings | time |", "|---|---|---|---|");
-	for (const sc of s.scans) {
-		const icon = sc.completion === "ok" ? "✅" : sc.completion === "skipped" ? "➖" : "❌";
-		out.push(
-			`| ${sc.scanner} | ${icon} ${sc.completion}${sc.detail && sc.completion !== "ok" ? ` (${sc.detail.slice(0, 120)})` : ""} | ${sc.findings.length} | ${(sc.durationMs / 1000).toFixed(1)}s |`,
+	const warnings: string[] = [];
+	if (s.ai.status === "failed") warnings.push(`> ⚠️ AI review failed${s.ai.detail ? `: ${clean(s.ai.detail)}` : ""}`);
+	else if (s.ai.status === "done" && s.ai.detail) warnings.push(`> ⚠️ AI review: ${clean(s.ai.detail)}`);
+	if (d && (d.verifyStatus === "failed" || d.verifyStatus === "partial"))
+		warnings.push(
+			`> ⚠️ Opus verifier ${d.verifyStatus}; the claims it couldn't check are listed in the check run: ${clean(d.verifyDetail ?? "")}`,
 		);
-	}
-
-	const aiLine =
-		s.ai.status === "done"
-			? `${s.ai.reviewers ?? 0} reviewer(s), ${s.ai.findings ?? 0} finding(s)${s.ai.detail ? ` (⚠️ ${s.ai.detail})` : ""}`
-			: s.ai.status === "disabled"
-				? "disabled for this PR (bot author or repo config)"
-				: `${s.ai.status}${s.ai.detail ? `: ${s.ai.detail}` : ""}`;
-	if (s.stackNudge) out.push("", `> 💡 ${s.stackNudge}`);
-	out.push("", `### AI review`, aiLine);
-	if (s.areas?.length)
-		out.push(
-			`Large PR: reviewed in ${s.areas.length} areas (${s.areas.map((a) => `\`${a.name}\` ${a.files} files ~${a.lines} lines`).join(", ")}).`,
-		);
-	if (s.skippedFiles?.length)
-		out.push(
-			`<details><summary>Not AI-reviewed: ${s.skippedFiles.length} generated, lock or build file(s)</summary>\n\n${s.skippedFiles.map((f) => `- \`${f}\``).join("\n")}\n</details>`,
-		);
-	if (s.funnel) {
-		const d = s.funnel;
-		if (d.claims)
-			out.push(
-				`Opus checked ${d.claims} claim(s) from OCR, checks and linters against the code: ${d.confirmed} confirmed, ${d.unverified} unverified, ${d.refutedCount} refuted with quotes.`,
-			);
-		if (d.verifyStatus === "failed" || d.verifyStatus === "partial")
-			out.push(`> ⚠️ Opus verifier ${d.verifyStatus}; unchecked claims are shown as reported: ${d.verifyDetail ?? ""}`);
-		if (d.hunted || d.huntOverlap)
-			out.push(
-				`Opus independent review${d.huntAreas ? ` (${d.huntAreas} areas)` : ""}: ${d.hunted} finding(s), ${d.huntOverlap} also reported by OCR.`,
-			);
-		if (d.notInPrompt)
-			out.push(
-				`${d.notInPrompt} changed file(s) were too large to include in a reviewer's prompt; the reviewer was told to read them directly.`,
-			);
-		if (d.merged) out.push(`${d.merged} duplicate finding(s) merged across reviewers.`);
-		if (d.consolidateFailed)
-			out.push(`> ⚠️ Opus consolidation failed; findings placed by severity: ${d.consolidateFailed}`);
-		const rows = (xs: readonly FunnelRow[]) =>
-			xs.map((r) => `- **${r.title}** · \`${r.path}:${r.line}\` · ${r.source} · ${r.note}`);
-		if (d.review.length)
-			out.push(
-				"",
-				`<details><summary>Worth a look (${d.review.length})</summary>`,
-				"",
-				...rows(d.review),
-				"",
-				"</details>",
-			);
-		if (d.refuted.length)
-			out.push(
-				"",
-				`<details><summary>Refuted by Opus (${d.refuted.length})</summary>`,
-				"",
-				...rows(d.refuted),
-				"",
-				"</details>",
-			);
-	}
-	if (s.checks && (s.checks.ran.length || s.checks.failed.length)) {
-		out.push(
+	if (d?.consolidateFailed)
+		warnings.push(`> ⚠️ Opus consolidation failed; findings placed by severity: ${clean(d.consolidateFailed)}`);
+	if (s.checks?.failed.length) warnings.push(`> ⚠️ Focused check(s) failed: ${s.checks.failed.map(clean).join(", ")}`);
+	if (s.stackNudge) warnings.push(`> 💡 ${clean(s.stackNudge)}`);
+	if (s.configErrors?.length)
+		warnings.push(
 			"",
-			"### Focused checks",
-			...s.checks.ran.map((c) => `- ✅ ${c}`),
-			...s.checks.failed.map((c) => `- ❌ ${c}`),
+			"**Config problems (base branch)**",
+			...s.configErrors.slice(0, 10).map((e) => `- ${clean(e)}`),
+			...(s.configErrors.length > 10 ? [`- …+${s.configErrors.length - 10} more`] : []),
 		);
-	}
-	if (s.design) {
-		out.push("", "### Design");
-		if (s.design.status === "done" || s.design.status === "degraded") {
-			if (s.design.status === "degraded") out.push(`> ⚠️ degraded sweep: ${s.design.detail ?? "partial"}`);
-			out.push(s.design.markdown ?? "_no findings_");
-		} else out.push(`${s.design.status}${s.design.detail ? `: ${s.design.detail}` : ""}`);
-	}
-	out.push(
-		"",
-		`### Findings`,
-		`${s.posted} new inline comment(s) this run · ${s.openEntries.length} open · ${s.hidden} below threshold`,
+
+	const scanRole = (sc: ScanResult) =>
+		!sc.security ? "advisory" : sc.scanner === "opengrep" ? "blocks merge (curated rules)" : "blocks merge";
+	const scanners = [
+		"### Scanners",
+		"| scanner | role | result | findings | time |",
+		"|---|---|---|---|---|",
+		...s.scans.map((sc) => {
+			const icon = sc.completion === "ok" ? "✅" : sc.completion === "skipped" ? "➖" : "❌";
+			const detail = sc.detail && sc.completion !== "ok" ? ` (${clean(sc.detail.slice(0, 120))})` : "";
+			return `| ${sc.scanner} | ${scanRole(sc)} | ${icon} ${sc.completion}${detail} | ${sc.findings.length} | ${(sc.durationMs / 1000).toFixed(1)}s |`;
+		}),
+	];
+
+	// pipeline telemetry: operator data, folded
+	const ran: string[] = [];
+	ran.push(
+		`- AI review: ${
+			s.ai.status === "done"
+				? `${s.ai.reviewers ?? 0} reviewer(s), ${s.ai.findings ?? 0} finding(s)`
+				: s.ai.status === "disabled"
+					? "disabled for this PR (bot author or repo config)"
+					: s.ai.status
+		}`,
 	);
-	if (s.summaryOnly.length) {
-		out.push("", `<details><summary>Not on a commented line (${s.summaryOnly.length})</summary>`, "");
-		for (const p of s.summaryOnly)
-			out.push(
-				`- ${ICON[p.finding.severity]} **${p.finding.title}** — \`${p.finding.path}:${p.finding.startLine}\` (${originLabel(p)}, fp \`${p.fp}\`)`,
-			);
-		out.push("", "</details>");
-	}
-	// summary-only findings from earlier runs that are still open: the summary is rebuilt each run, so list them again
-	const fresh = new Set(s.summaryOnly.map((p) => p.fp));
-	const earlier = s.openEntries.filter((e) => e.commentId === null && e.inSummary && !fresh.has(e.fp));
-	if (earlier.length) {
-		out.push(
-			"",
-			`<details><summary>Still open from earlier reviews, not on a commented line (${earlier.length})</summary>`,
-			"",
+	if (s.areas?.length)
+		ran.push(
+			`- Large PR: reviewed in ${s.areas.length} areas (${s.areas.map((a) => `${code(a.name)} ${a.files} files ~${a.lines} lines`).join(", ")}).`,
 		);
-		for (const e of earlier)
-			out.push(`- ${ICON[e.severity] ?? ""} **${e.title}** — \`${e.path}:${e.startLine}\` (fp \`${e.fp}\`)`);
-		out.push("", "</details>");
+	if (s.skippedFiles?.length) {
+		const shown = s.skippedFiles.slice(0, 50).map((f) => `  - ${code(f)}`);
+		const more = s.skippedFiles.length > 50 ? [`  - …+${s.skippedFiles.length - 50} more`] : [];
+		ran.push(`- Not AI-reviewed: ${s.skippedFiles.length} generated, lock or build file(s)`, ...shown, ...more);
 	}
-	if (s.fixedNow.length)
-		out.push("", "### Fixed since last review", ...s.fixedNow.map((e) => `- ✅ ${e.title} (\`${e.path}\`)`));
-	if (s.possiblyFixed.length)
-		out.push(
-			"",
-			"### Possibly fixed (please confirm)",
-			...s.possiblyFixed.map((e) => `- ❔ ${e.title} (\`${e.path}\`)`),
+	if (d?.claims)
+		ran.push(
+			`- Opus checked ${d.claims} claim(s) from OCR, checks and linters against the code: ${d.confirmed} confirmed, ${d.unverified} unverified, ${d.refutedCount} refuted with quotes.`,
 		);
-	if (s.configErrors?.length) out.push("", "### Config problems (base branch)", ...s.configErrors.map((e) => `- ${e}`));
+	if (d && (d.hunted || d.huntOverlap))
+		ran.push(
+			`- Opus independent review${d.huntAreas ? ` (${d.huntAreas} areas)` : ""}: ${d.hunted} finding(s), ${d.huntOverlap} also reported by OCR.`,
+		);
+	if (d?.notInPrompt)
+		ran.push(
+			`- ${d.notInPrompt} changed file(s) were too large to include in a reviewer's prompt; the reviewer was told to read them directly.`,
+		);
+	if (d?.merged) ran.push(`- ${d.merged} duplicate finding(s) merged across reviewers.`);
+	if (s.checks?.ran.length) ran.push(`- Focused checks: ${s.checks.ran.map((c) => `✅ ${clean(c)}`).join(", ")}`);
+	ran.push(`- ${s.posted} new inline comment(s) this run.`);
 	if (s.cost)
-		out.push(
-			"",
-			`<sub>Cost: ${s.cost.tokens.toLocaleString()} tokens · ~$${s.cost.usd.toFixed(3)} list-price · ${s.cost.models.join(", ")}${s.cost.fallbackUsed ? " · ⚠️ API-key fallback used" : ""}</sub>`,
+		ran.push(
+			`- Cost: ${s.cost.tokens.toLocaleString()} tokens · ~$${s.cost.usd.toFixed(3)} list-price · ${s.cost.models.join(", ")}${s.cost.fallbackUsed ? " · ⚠️ API-key fallback used" : ""}`,
 		);
-	out.push(`<sub>Reviewed: ${s.reviewedShas.map((x) => `\`${x.slice(0, 7)}\``).join(" → ")} · run ${s.runId}</sub>`);
-	out.push(runMarker(s.runId));
-	// model text, verifier quotes and tool diagnostics all land here: redact credentials once, over the whole body
-	const full = redactSecrets(out.join("\n"));
-	if (full.length <= MAX_SUMMARY) return { summary: full, overflow: "" };
-	const cut = full.slice(0, MAX_SUMMARY - 200);
-	return {
-		summary: `${cut}\n\n…truncated, see the Bumblebee check run for the rest.\n${SUMMARY_MARKER}${runMarker(s.runId)}`,
-		overflow: full.slice(MAX_SUMMARY - 200),
+	const telemetry = ["<details><summary>How this review ran</summary>", "", ...ran, "", "</details>"];
+	const footer = [
+		`<sub>Reviewed: ${s.reviewedShas.map((x) => `\`${x.slice(0, 7)}\``).join(" → ")} · run ${s.runId}</sub>`,
+		runMarker(s.runId),
+	];
+
+	// --- lists, filled against what is left of the budget, in priority order (each cut only between rows)
+	const fixedLen = [...head, ...warnings, ...scanners, ...telemetry, ...footer].join("\n").length;
+	let budget = MAX_SUMMARY - fixedLen - 1000; // the count line and section headings
+	const check: string[] = [];
+
+	// fix before merge: findings with a live inline comment, would-be-inline ones that couldn't be anchored, and
+	// blocking ones (the summary is rebuilt every run, so this comes from the ledger)
+	const blocking = new Set(s.gate.blocking.map((b) => b.fp));
+	const fix = s.openEntries
+		.filter((e) => e.commentId !== null || e.inSummary || blocking.has(e.fp))
+		.sort(
+			(a, b) =>
+				Number(blocking.has(b.fp)) - Number(blocking.has(a.fp)) ||
+				rank(b.severity) - rank(a.severity) ||
+				a.path.localeCompare(b.path) ||
+				a.startLine - b.startLine,
+		);
+	const fixRow = (e: LedgerEntry) => {
+		const at = `${e.path}:${e.startLine}`;
+		const where = e.commentId !== null ? `[${code(at)}](${prUrl}#discussion_r${e.commentId})` : code(at);
+		return `- ${blocking.has(e.fp) ? "⛔ " : ""}${ICON[e.severity] ?? ""} **${clean(e.title)}** · ${where} · ${originShort(e.origin)}`;
 	};
+	const fixFit = fitRows(fix, FIX_ROWS, budget, (xs, more) =>
+		[...xs.map(fixRow), ...(more ? [MORE(more)] : [])].join("\n"),
+	);
+	budget -= fixFit.text.length;
+	if (fix.length > fixFit.shown)
+		check.push(
+			`## Fix before merge: the rest (${fix.length - fixFit.shown})`,
+			"",
+			...fix.slice(fixFit.shown).map(fixRow),
+			"",
+		);
+
+	const worth = byFile(d?.review ?? []);
+	const worthFit = fitRows(worth, WORTH_ROWS, budget, (xs, more) =>
+		[...groupedLines(xs), ...(more ? ["", MORE(more)] : [])].join("\n"),
+	);
+	budget -= worthFit.text.length;
+	if (worth.length > worthFit.shown)
+		check.push(
+			`## Worth a look: the rest (${worth.length - worthFit.shown})`,
+			"",
+			...groupedLines(worth.slice(worthFit.shown)),
+			"",
+		);
+	if (d?.minor.length)
+		check.push(`## Minor and unverified (${d.minor.length})`, "", ...groupedLines(byFile(d.minor)), "");
+	if (d?.unchecked.length)
+		check.push(
+			`## Not checked by the verifier (${d.unchecked.length})`,
+			"",
+			...byFile(d.unchecked).map((r) => `- ${code(`${r.path}:${r.line}`)} · ${r.source} said: “${clean(r.title)}”`),
+			"",
+		);
+	if (d?.refuted.length)
+		check.push(
+			`## Refuted by Opus (${d.refuted.length})`,
+			"",
+			...byFile(d.refuted).map(
+				(r) => `- **${clean(r.title)}** · ${code(`${r.path}:${r.line}`)} · ${r.source} · ${clean(r.note ?? "refuted")}`,
+			),
+			"",
+		);
+
+	let design: string[] = [];
+	if (s.design) {
+		design = ["### Design"];
+		if (s.design.status === "done" || s.design.status === "degraded") {
+			if (s.design.status === "degraded") design.push(`> ⚠️ degraded sweep: ${clean(s.design.detail ?? "partial")}`);
+			const md = clean(s.design.markdown ?? "_no findings_");
+			if (md.length + 200 <= budget) {
+				design.push(md);
+				budget -= md.length + 200;
+			} else {
+				design.push("The design findings are too long for this comment; they are in the check run.");
+				check.push("## Design", "", md, "");
+			}
+		} else design.push(`${s.design.status}${s.design.detail ? `: ${clean(s.design.detail)}` : ""}`);
+	}
+
+	const fixedList = (title: string, icon: string, es: readonly LedgerEntry[]) => {
+		if (!es.length) return [];
+		const row = (e: LedgerEntry) => `- ${icon} ${clean(e.title)} (${code(e.path)})`;
+		const f = fitRows(es, FIXED_ROWS, budget, (xs, more) => [...xs.map(row), ...(more ? [MORE(more)] : [])].join("\n"));
+		budget -= f.text.length;
+		if (es.length > f.shown)
+			check.push(`## ${title}: the rest (${es.length - f.shown})`, "", ...es.slice(f.shown).map(row), "");
+		return ["", `### ${title}`, f.text];
+	};
+	const fixedNow = fixedList("Fixed since last review", "✅", s.fixedNow);
+	const possibly = fixedList("Possibly fixed (please confirm)", "❔", s.possiblyFixed);
+
+	const inCheck =
+		(d ? d.minor.length + d.unchecked.length + d.refuted.length : 0) +
+		(fix.length - fixFit.shown) +
+		(worth.length - worthFit.shown);
+	const counts = `**${fix.length} to fix before merge** · ${worth.length} worth a look${inCheck ? ` · ${inCheck} more in the check run` : ""}`;
+
+	const out = [...head];
+	if (warnings.length) out.push("", ...warnings);
+	out.push("", counts);
+	if (fix.length) out.push("", `### Fix before merge (${fix.length})`, fixFit.text);
+	if (worth.length)
+		out.push("", `<details><summary>Worth a look (${worth.length})</summary>`, "", worthFit.text, "", "</details>");
+	if (design.length) out.push("", ...design);
+	out.push(...fixedNow, ...possibly, "", ...scanners, "", ...telemetry, "", ...footer);
+	// rows were cleaned one by one; this is the backstop over the whole body
+	let summary = redactSecrets(out.join("\n"));
+	if (summary.length > MAX_SUMMARY + 4000) {
+		// never expected (the lists are budgeted): cut at a line, keep the run marker
+		const cut = summary.lastIndexOf("\n", MAX_SUMMARY);
+		summary = `${summary.slice(0, cut)}\n\n…truncated, see the Bumblebee check run.\n${runMarker(s.runId)}`;
+	}
+	return { summary, checkText: redactSecrets(check.join("\n")) };
 }
 
 export function renderCheck(
 	gate: GateResult,
 	scans: readonly ScanResult[],
-	overflow: string,
+	checkText: string,
 ): { title: string; summary: string; text: string } {
 	const title =
 		gate.conclusion === "failure"
@@ -311,11 +463,13 @@ export function renderCheck(
 	const summary = cap(
 		redactSecrets([`Policy \`${POLICY_VERSION}\``, "", ...gate.reasons.map((r) => `- ${r}`)].join("\n")),
 	);
+	const role = (s: ScanResult) => (s.security ? "blocking" : "advisory");
 	const text = cap(
 		redactSecrets(
-			[scans.map((s) => `- ${s.scanner}: ${s.completion}, ${s.findings.length} finding(s)`).join("\n"), overflow].join(
-				"\n\n",
-			),
+			[
+				scans.map((s) => `- ${s.scanner} (${role(s)}): ${s.completion}, ${s.findings.length} finding(s)`).join("\n"),
+				checkText,
+			].join("\n\n"),
 		),
 	);
 	return { title, summary, text };

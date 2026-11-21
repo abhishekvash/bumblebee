@@ -18,12 +18,11 @@ import { RetryLater } from "../models/admission.ts";
 import { ROLES } from "../models/index.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import type { ChecksOutcome } from "./checks.ts";
-import { type Finding, fingerprint, originKey, SEVERITY_RANK, type Severity } from "./finding.ts";
+import { type Finding, fingerprint, SEVERITY_RANK, type Severity } from "./finding.ts";
 import { type OcrReviewOutcome, ocrReview } from "./ocr-review.ts";
 import type { AiOutcome, Prepared } from "./pipeline.ts";
 import { scratchFor } from "./pipeline.ts";
-import { redactSecrets } from "./redact.ts";
-import type { FunnelRow, FunnelSummary } from "./render.ts";
+import { type FunnelRow, type FunnelSummary, sourceLabel } from "./render.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: runtime generics
 type RT = any;
@@ -322,35 +321,57 @@ export function funnelOutcome(ocr: OcrReviewOutcome | null, fw: FunnelWork): AiO
 	};
 }
 
-/** Summary data: counts, the review list (unverified, or confirmed below minSeverity), and refuted claims with quotes. */
+/** A refutation in words, pointing at the code that refutes the claim (the quote itself is not published). */
+function refutationWords(f: Finding): string {
+	const at = typeof f.meta?.refutedAt === "string" ? ` \`${f.meta.refutedAt}\`` : "";
+	switch (f.meta?.refutation) {
+		case "handled_at":
+			return `already handled${at ? ` at${at}` : ""}`;
+		case "not_a_defect":
+			return `intended behaviour${at ? `, see${at}` : ""}`;
+		default:
+			return `refuted${at ? `, see${at}` : ""}`;
+	}
+}
+
+/**
+ * Summary data: counts, and the funnel's non-inline findings in tiers. Only `review` (confirmed medium and above, and
+ * the hunter's rows) is shown in the PR; confirmed lows, unverified claims and linter rows, claims the verifier never
+ * titled, and refuted claims go to the check run.
+ */
 export function funnelSummary(findings: readonly Finding[], fw: FunnelWork, minSeverity: Severity): FunnelSummary {
-	const row = (f: Finding, note: string): FunnelRow => ({
+	const row = (f: Finding, note?: string): FunnelRow => ({
 		title: f.title,
 		path: f.path,
 		line: f.startLine,
-		source: originKey(f.origin),
-		note,
+		severity: f.severity,
+		source: sourceLabel(f).replace(/^AI review \((.*)\)$/, "$1"),
+		...(note ? { note } : {}),
 	});
 	const v = (f: Finding) => f.meta?.verify;
 	const placed = (f: Finding) => f.meta?.placement as string | undefined;
-	const review = findings
-		.filter(
-			(f) =>
-				!f.blocking &&
-				v(f) !== "refuted" &&
-				f.origin.kind !== "design" &&
-				(placed(f) === "summary" ||
-					(placed(f) === undefined &&
-						(v(f) === "unverified" ||
-							(v(f) === "confirmed" && SEVERITY_RANK[f.severity] < SEVERITY_RANK[minSeverity])))),
-		)
-		.map((f) => row(f, v(f) === "unverified" ? "unverified" : `${v(f) ?? "reported"}, ${f.severity}`));
-	const refuted = findings
-		.filter((f) => v(f) === "refuted")
-		// the quote is source text from the PR: redact credentials before it is published
-		.map((f) =>
-			row(f, `${String(f.meta?.refutation ?? "refuted")}: ${redactSecrets(String(f.meta?.quote ?? "")).slice(0, 160)}`),
-		);
+	const listed = findings.filter(
+		(f) =>
+			!f.blocking &&
+			v(f) !== "refuted" &&
+			f.origin.kind !== "design" &&
+			(placed(f) === "summary" ||
+				(placed(f) === undefined &&
+					(v(f) === "unverified" || (v(f) === "confirmed" && SEVERITY_RANK[f.severity] < SEVERITY_RANK[minSeverity])))),
+	);
+	const review: FunnelRow[] = [];
+	const minor: FunnelRow[] = [];
+	const unchecked: FunnelRow[] = [];
+	for (const f of listed) {
+		const hunter = f.origin.kind === "ai" && f.origin.reviewer === "hunt";
+		if (hunter) review.push(row(f, v(f) === "confirmed" ? undefined : "not verified"));
+		else if (f.origin.kind !== "scanner" && v(f) === "confirmed" && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.medium)
+			review.push(row(f));
+		// an AI claim the verifier gave no title: its "title" is the reviewer's first sentence, shown as a quote
+		else if (f.origin.kind === "ai" && v(f) === "unverified" && f.meta?.verifierTitle !== true) unchecked.push(row(f));
+		else minor.push(row(f, v(f) === "unverified" ? "unverified" : undefined));
+	}
+	const refuted = findings.filter((f) => v(f) === "refuted").map((f) => row(f, refutationWords(f)));
 	const checks = Object.values(fw.verify?.checks ?? {});
 	return {
 		...(fw.verify
@@ -369,6 +390,8 @@ export function funnelSummary(findings: readonly Finding[], fw: FunnelWork, minS
 			? { consolidateFailed: fw.consolidate.detail ?? "failed" }
 			: {}),
 		review,
+		minor,
+		unchecked,
 		refuted,
 	};
 }
