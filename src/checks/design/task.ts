@@ -27,7 +27,7 @@ import { matchesAny } from "../../config/repo-config.ts";
 import { commitValue } from "../../durable/util.ts";
 import { git, isAncestor, showFile } from "../../git/workspace.ts";
 import { buildSnapshot, loadSnapshot, search } from "../../index/embed.ts";
-import { fitDiff } from "../../review/diff-budget.ts";
+import { splitDiff } from "../../review/diff-budget.ts";
 import type { Finding } from "../../review/finding.ts";
 import type { Prepared } from "../../review/pipeline.ts";
 import { ROOT, services } from "../../runtime.ts";
@@ -271,6 +271,8 @@ async function blobRange(mirror: string, sha: string, path: string, start: numbe
 
 // biome-ignore lint/suspicious/noExplicitAny: runtime generics
 type RT = any;
+/** The diff one design conversation reads; a bigger area is reviewed in several parts. */
+const DESIGN_DIFF_BUDGET = 150_000;
 type DesignOutcome = {
 	status: "done" | "skipped" | "degraded" | "failed" | "disabled";
 	markdown?: string;
@@ -335,11 +337,35 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 	}
 	const model = pick.model;
 	const thinking = pick.thinking;
-	const areas = (
+	const planned = (
 		p.areas && p.areas.areas.length > 1 ? p.areas.areas : [{ name: "the whole change", paths: files, lines: 0 }]
 	)
 		.map((a) => ({ name: a.name, paths: a.paths.filter(isSource) }))
 		.filter((a) => a.paths.length > 0);
+	// every changed line is read: an area whose diff doesn't fit one prompt is reviewed in several parts (split at
+	// files, then hunks), one conversation each
+	const areas: { name: string; paths: string[]; diff: string; of: number }[] = [];
+	for (const a of planned) {
+		const diff = await git(p.mirror, [
+			"--literal-pathspecs",
+			"diff",
+			"--no-color",
+			"-M",
+			`${p.deltaFrom}..${p.headSha}`,
+			"--",
+			...a.paths,
+		]);
+		const split = splitDiff(diff, DESIGN_DIFF_BUDGET);
+		for (const [k, d] of split.entries()) {
+			const own = d.paths.filter((f) => a.paths.includes(f));
+			areas.push({
+				name: split.length > 1 ? `${a.name} (part ${k + 1} of ${split.length})` : a.name,
+				paths: own.length ? own : a.paths,
+				diff: d.text,
+				of: split.length,
+			});
+		}
+	}
 	const persona = await fs.readFile(join(DIR, "persona.md"), "utf8");
 	const principles = await fs.readFile(join(DIR, "principles.md"), "utf8");
 	const results: {
@@ -355,7 +381,7 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 			for (let job = queue.shift(); job; job = queue.shift()) results.push(await designArea(job.area, job.i));
 		}),
 	);
-	async function designArea(area: { name: string; paths: string[] }, i: number): Promise<(typeof results)[number]> {
+	async function designArea(area: (typeof areas)[number], i: number): Promise<(typeof results)[number]> {
 		const scratch = join(p.worktree, "..", `${p.worktree.split("/").pop()}.design-${i}`);
 		toolDir(scratch);
 		const memoKey = areas.length > 1 ? `design:conv:${i}` : "design:conv";
@@ -403,15 +429,6 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 		designBindings.set(conversationId as number, binding);
 		bindReviewer(conversationId as number, p.worktree);
 		try {
-			const diff = await git(p.mirror, [
-				"--literal-pathspecs",
-				"diff",
-				"--no-color",
-				"-M",
-				`${p.deltaFrom}..${p.headSha}`,
-				"--",
-				...area.paths,
-			]);
 			const others = areas
 				.filter((_, j) => j !== i)
 				.map(
@@ -432,7 +449,7 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 							{
 								type: "input",
 								requestId,
-								content: `${scope}Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files (one per line):\n${untrusted("files", area.paths.join("\n"))}\n\n${untrusted("diff", fitDiff(diff, 150_000).text)}`,
+								content: `${scope}Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files (one per line):\n${untrusted("files", area.paths.join("\n"))}\n\n${area.of > 1 ? "This area's diff is split into parts reviewed separately; yours is the part below. Review all of it, and read the other parts' code whenever the structure crosses into it.\n\n" : ""}${untrusted("diff", area.diff)}`,
 							},
 							context,
 						);
