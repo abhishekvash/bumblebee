@@ -1,9 +1,7 @@
 /**
  * Advisory scanners (never block; their completion failures are notes, not gate failures). Scope rule (user decision,
  * 2026-11-20): general lint and type checking belong to the repo's own CI, so Bumblebee only runs analysis whose
- * findings need triage: security, complexity, duplication.
- *   ruff (S: security rules only) for Python · zizmor (workflow security) · hadolint (Dockerfiles) ·
- *   fallow audit for JS/TS (complexity and duplication only; dead code is lint).
+ * findings need triage: zizmor (GitHub Actions workflow security).
  *   actionlint (workflow lint) is off by default; a repo can enable it with `scanners: { actionlint: true }`.
  * Each runs only on changed files of its kind, and only findings on lines that are NEW versus merge-base count:
  * pre-existing debt is filtered by re-running on the base copy of the same files and diffing by rule + line text.
@@ -51,8 +49,6 @@ function advisory(
 	name: string,
 	select: (p: string) => boolean,
 	runOn: (ctx: ScanContext, root: string, files: string[]) => Promise<Raw[] | { error: string }>,
-	/** The tool does its own new-vs-base attribution: skip exporting and re-running the base copy. */
-	opts: { ownBaseline?: boolean } = {},
 ): Scanner {
 	return {
 		name,
@@ -70,7 +66,7 @@ function advisory(
 			});
 			const headFiles = await regularFiles(ctx.worktree, ctx.changedPaths.filter(select));
 			const baseRoot = join(ctx.scratch, "base");
-			const exported = opts.ownBaseline ? { files: [] } : await exportBase(ctx, headFiles, baseRoot);
+			const exported = await exportBase(ctx, headFiles, baseRoot);
 			if ("error" in exported) return failed(exported.error);
 			const baseFiles = exported.files;
 			const [head, base] = await Promise.all([
@@ -126,92 +122,6 @@ const rel = (root: string, p: string) => {
 	const q = norm(p);
 	return q.startsWith(`${r}/`) ? q.slice(r.length + 1) : q.replace(/^\.\//, "");
 };
-
-// ── ruff (Python): flake8-bandit (S) + bugbear (B) ─────────────────────────
-export const ruff = advisory(
-	"ruff",
-	(p) => p.endsWith(".py"),
-	async (ctx, root, files) => {
-		if (files.length === 0) return [];
-		const cfg = ctx.baseFiles["ruff.toml"];
-		const args = [
-			"check",
-			"--select",
-			"S",
-			"--output-format",
-			"json",
-			"--no-cache",
-			"--exit-zero",
-			// ignore files come from the checkout (the PR can edit .gitignore): never let them hide a changed file
-			"--no-respect-gitignore",
-			"--no-force-exclude",
-			...(cfg !== undefined ? ["--config", await writeTmp(ctx, root, "ruff.toml", cfg)] : ["--isolated"]),
-			"--",
-			...files,
-		];
-		const r = await exec(ctx.bin("ruff"), args, { cwd: root, timeoutMs: 120_000, signal: ctx.signal });
-		if (r.spawnError || r.code !== 0) return { error: r.spawnError ?? `exit ${r.code}: ${tail(r.stderr)}` };
-		type R = {
-			code: string;
-			filename: string;
-			location: { row: number };
-			end_location: { row: number };
-			message: string;
-			url?: string;
-		};
-		return (JSON.parse(r.stdout || "[]") as R[]).map((x) => ({
-			rule: x.code,
-			path: rel(root, x.filename),
-			startLine: x.location.row,
-			endLine: x.end_location.row,
-			severity: x.code.startsWith("S") ? "medium" : "low",
-			title: `${x.code}: ${x.message}`,
-			body: `${x.message}${x.url ? ` ([docs](${x.url}))` : ""}`,
-			category: x.code.startsWith("S") ? "security" : "bug-risk",
-		}));
-	},
-);
-
-// ── hadolint (Dockerfiles) ─────────────────────────────────────────────────
-export const hadolint = advisory(
-	"hadolint",
-	(p) => /(^|\/)(Dockerfile|Containerfile)([.-][\w.-]+)?$|\.dockerfile$/i.test(p),
-	async (ctx, root, files) => {
-		const out: Raw[] = [];
-		if (files.length === 0) return out;
-		// always an explicit config (base, or an empty one) so a `.hadolint.yaml` added by the PR is never discovered
-		const cfg = await writeTmp(ctx, root, "hadolint.yaml", ctx.baseFiles[".hadolint.yaml"] ?? "{}\n");
-		for (const f of files) {
-			const r = await exec(ctx.bin("hadolint"), ["--no-fail", "-f", "json", "-c", cfg, "--", f], {
-				cwd: root,
-				timeoutMs: 60_000,
-				signal: ctx.signal,
-			});
-			if (r.spawnError) return { error: r.spawnError };
-			// --no-fail already maps lint findings to exit 0; any other exit is an invocation or input error
-			if (r.code !== 0) return { error: `exit ${r.code}: ${tail(r.stderr)}` };
-			type R = { code: string; file: string; line: number; level: string; message: string };
-			let parsed: R[];
-			try {
-				parsed = JSON.parse(r.stdout || "[]") as R[];
-			} catch {
-				return { error: `bad JSON: ${tail(r.stdout)}` };
-			}
-			for (const x of parsed)
-				out.push({
-					rule: x.code,
-					path: f,
-					startLine: x.line,
-					endLine: x.line,
-					severity: x.level === "error" ? "medium" : "low",
-					title: `${x.code}: ${x.message}`,
-					body: `${x.message} ([${x.code}](https://github.com/hadolint/hadolint/wiki/${x.code}))`,
-					category: "container",
-				});
-		}
-		return out;
-	},
-);
 
 // ── actionlint (workflow correctness + some injection) ──────────────────────
 const WORKFLOW = (p: string) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(p);
@@ -292,69 +202,6 @@ export const zizmor = advisory("zizmor", WORKFLOW, async (ctx, root, files) => {
 	return out;
 });
 
-// ── fallow audit (JS/TS changed-files gate: dead code, complexity, duplication) ──
-export const fallow = advisory(
-	"fallow",
-	(p) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(p) && !/\.d\.ts$/.test(p),
-	async (ctx, root, files) => {
-		// fallow analyses the whole project graph; only meaningful at head (root === worktree). Base copies of single
-		// files have no project around them, so base runs return nothing and every head finding counts as new.
-		if (root !== ctx.worktree || files.length === 0) return [];
-		// explicit empty config: a fallow config added or changed by the PR must not change what is reported
-		const cfg = await writeTmp(ctx, root, "fallowrc.json", "{}\n");
-		const r = await exec(
-			ctx.bin("fallow"),
-			["audit", "--no-cache", "--format", "json", "--changed-since", ctx.mergeBase, "-c", cfg],
-			{ cwd: root, timeoutMs: 300_000, signal: ctx.signal },
-		);
-		if (r.spawnError) return { error: r.spawnError };
-		const start = r.stdout.indexOf("{");
-		if (start < 0) return r.code === 0 ? [] : { error: `exit ${r.code}: ${tail(r.stderr)}` };
-		let data: unknown;
-		try {
-			data = JSON.parse(r.stdout.slice(start));
-		} catch {
-			return { error: `bad JSON: ${tail(r.stdout)}` };
-		}
-		const out: Raw[] = [];
-		const changed = new Set(files);
-		// fallow audit JSON (schema 14): the gate is already new-only (`attribution.gate`); collect located issues from
-		// dead_code.<kind>[] (path, line, export_name/…), complexity / duplication sections when present.
-		const d = data as {
-			dead_code?: Record<string, unknown>;
-			complexity?: { findings?: unknown[] };
-			duplication?: { clone_groups?: unknown[] };
-		};
-		const add = (kind: string, o: Record<string, unknown>) => {
-			const path = (o.path ?? o.file) as string | undefined;
-			const line = Number(o.line ?? o.start_line ?? 0);
-			if (!path || !line) return;
-			const p = rel(root, path);
-			if (!changed.has(p)) return;
-			const what = (o.export_name ?? o.member_name ?? o.name ?? o.function ?? o.symbol ?? "") as string;
-			const label = kind.replace(/_/g, " ").replace(/s$/, "");
-			out.push({
-				rule: `fallow.${kind}`,
-				path: p,
-				startLine: line,
-				endLine: Number(o.end_line ?? line),
-				severity: "low",
-				title: `${label}${what ? `: \`${what}\`` : ""}`,
-				body: `fallow: ${label}${what ? ` \`${what}\`` : ""}${o.cyclomatic ? ` (cyclomatic ${o.cyclomatic})` : ""}.`,
-				category: "maintainability",
-			});
-		};
-		// dead code (unused exports, files, dependencies) is lint: the repo's CI owns it
-		for (const o of d.complexity?.findings ?? [])
-			if (o && typeof o === "object") add("complexity", o as Record<string, unknown>);
-		for (const g of d.duplication?.clone_groups ?? [])
-			for (const o of (g as { instances?: unknown[] }).instances ?? [])
-				if (o && typeof o === "object") add("duplication", o as Record<string, unknown>);
-		return out;
-	},
-	{ ownBaseline: true },
-);
-
 /** Stage a config file in scratch; head and base runs get separate copies so concurrent runs never share a file. */
 async function writeTmp(ctx: ScanContext, root: string, name: string, content: string): Promise<string> {
 	const dir = join(ctx.scratch, root === ctx.worktree ? "cfg-head" : "cfg-base");
@@ -364,7 +211,7 @@ async function writeTmp(ctx: ScanContext, root: string, name: string, content: s
 	return p;
 }
 
-export const ADVISORY_SCANNERS: readonly Scanner[] = [ruff, hadolint, actionlint, zizmor, fallow];
+export const ADVISORY_SCANNERS: readonly Scanner[] = [actionlint, zizmor];
 
 /** Advisory scanners that only run when a repo opts in (`scanners: { <name>: true }` in .bumblebee/config.yml). */
 export const OPT_IN_SCANNERS: ReadonlySet<string> = new Set(["actionlint"]);

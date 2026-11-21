@@ -80,11 +80,8 @@ docker compose exec bumblebee node src/cli.ts status                # shows whic
 | betterleaks | 1.10.1 | sha256 from upstream `checksums.txt` |
 | osv-scanner | 2.7.1 | sha256 from upstream `osv-scanner_SHA256SUMS` |
 | opengrep | 2.0.0 | sha256 recorded by us (upstream publishes sigstore sig/cert only) |
-| ruff | 0.17.6 | sha256 from upstream `.sha256` |
 | actionlint | 1.7.12 | sha256 from upstream `checksums.txt` |
-| hadolint | 2.15.1 | sha256 recorded by us (GPL-3.0, unmodified binary) |
 | zizmor | 1.32.0 | sha256 recorded by us |
-| fallow | 3.44.0 | npm version pin (self-verifies its signed native binary) |
 | ast-grep | 0.51.3 | npm version pin (lockfile) |
 | open-code-review (ocr) | 1.13.13 | npm version pin |
 | Claude Code CLI | 2.1.328 | npm version pin; auto-update disabled |
@@ -101,14 +98,13 @@ exclude: ["**/generated/**"]
 ai: true
 pipeline: funnel           # funnel (default) | legacy
 checks: { design: true }
-scanners: { fallow: true, ruff: true, hadolint: true, zizmor: true, actionlint: false }  # security scanners can't be disabled
+scanners: { zizmor: true, actionlint: false }  # security scanners can't be disabled
 background: "Payments service; money is integer cents."
 ```
 
 Scope: general lint and type checking belong to the repo's own CI, not to Bumblebee. Bumblebee only runs analysis
 whose findings need triage and noise control: secrets, vulnerable dependencies, curated security rules (blocking),
-ruff's security rules (`S`) for Python, fallow's complexity and duplication for JS/TS (not dead code), zizmor for
-workflow security, and hadolint for Dockerfiles. actionlint (workflow lint) is off unless a repo turns it on.
+and zizmor for workflow security. actionlint (workflow lint) is off unless a repo turns it on.
 - `.bumblebee/review.md`: free-form review notes for this repo (system prompt).
 - `.bumblebee/learnings.md`: accepted learnings (maintained via the rolling `bumblebee/learnings` PR).
 - `.bumblebee/checks/*.md`: focused checks. See `docs/checks.md`.

@@ -272,16 +272,20 @@ export async function verifyClaims(
 			out.reruns++;
 			const again = await runChunk(i, items, true);
 			if (again.status === "done") {
-				out.tokens += r.usage.tokens;
-				out.usd += r.usage.usd;
 				// keep the retry only when it answers at least as many claims and read at least as many of them
 				const better =
 					r.status !== "done" ||
 					!noteOf(r) ||
 					(answered(again, items.length).size >= answered(r, items.length).size &&
 						citedReads(again, items) >= citedReads(r, items));
-				if (better) r = again;
-				else {
+				// each attempt is counted once: the one kept in `r` is added below, the other one here
+				if (better) {
+					if (r.status === "done") {
+						out.tokens += r.usage.tokens;
+						out.usd += r.usage.usd;
+					}
+					r = again;
+				} else {
 					out.tokens += again.usage.tokens;
 					out.usd += again.usage.usd;
 				}

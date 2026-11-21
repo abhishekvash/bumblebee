@@ -49,11 +49,39 @@ rules:
     message: Shell command built from interpolated input. Use execFile/spawn with an argument array.
     metadata: { category: security, cwe: "CWE-78", confidence: HIGH }
     pattern-either:
-      - pattern: $CP.exec(`...${$X}...`, ...)
-      - pattern: $CP.exec(`...${$X}...`)
-      - pattern: $CP.execSync(`...${$X}...`, ...)
-      - pattern: $CP.execSync(`...${$X}...`)
+      # method calls only on a receiver that is child_process or shelljs: `regex.exec(`${s}`)` and `db.exec(...)` are
+      # not shells. The receiver is bound to its import (any alias), or else recognised by its conventional name.
+      - patterns:
+          - pattern-either:
+              - pattern: $CP.exec(`...${$X}...`, ...)
+              - pattern: $CP.exec(`...${$X}...`)
+              - pattern: $CP.execSync(`...${$X}...`, ...)
+              - pattern: $CP.execSync(`...${$X}...`)
+          - pattern-either:
+              - patterns:
+                  - pattern-inside: |
+                      import * as $CP from "$M"
+                      ...
+                  - metavariable-regex: { metavariable: $M, regex: ^(node:)?child_process$|^shelljs$ }
+              - patterns:
+                  - pattern-inside: |
+                      import $CP from "$M"
+                      ...
+                  - metavariable-regex: { metavariable: $M, regex: ^(node:)?child_process$|^shelljs$ }
+              - patterns:
+                  - pattern-inside: |
+                      const $CP = require("$M")
+                      ...
+                  - metavariable-regex: { metavariable: $M, regex: ^(node:)?child_process$|^shelljs$ }
+              - patterns:
+                  - pattern: $CP.$F(...)
+                  - metavariable-regex:
+                      metavariable: $CP
+                      regex: ^(cp|childProcess|child_process|childProc|proc|shell|shelljs|require\(\s*["'](node:)?child_process["']\s*\))$
+      # bare calls stay unconstrained: `const exec = promisify(require("child_process").exec)` is the common idiom
       - pattern: exec(`...${$X}...`, ...)
+      - pattern: exec(`...${$X}...`)
+      - pattern: execSync(`...${$X}...`, ...)
       - pattern: execSync(`...${$X}...`)
   - id: bumblebee.blocking.ts.tls-verify-disabled
     languages: [typescript, javascript]

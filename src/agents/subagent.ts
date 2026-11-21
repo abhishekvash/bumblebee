@@ -57,9 +57,25 @@ export type SubagentResult =
 // biome-ignore lint/suspicious/noExplicitAny: task runtime generics are irrelevant here
 type AnyRuntime = TaskRuntime<any, any, any, any>;
 
+/** Attempts per subagent run (model picks, including retries after a failure). */
+const MAX_ATTEMPTS = 4;
+
 export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, context: Context): Promise<SubagentResult> {
 	const { admission, log, dryRun } = services();
 	const tried = new Set<string>();
+	const used = new Set<string>();
+	let lastError = "";
+	// A transient failure (5xx, reset, timeout) retries the SAME provider once after a short backoff, so one blip doesn't
+	// jump to the paid fallback (or end as "not configured" when there is none). A second transient failure on it
+	// leaves it excluded: a provider that stays down then moves on to the next one in the chain, as before.
+	const retriedTransient = new Set<string>();
+	const retrySame = async (provider: string, attempt: number) => {
+		if (retriedTransient.has(provider)) return;
+		retriedTransient.add(provider);
+		tried.delete(provider);
+		// no wait after the last attempt: nothing follows it
+		if (attempt < MAX_ATTEMPTS - 1) await sleep(2000 * (attempt + 1), undefined, { signal: runtime.signal });
+	};
 	// A request that SETTLED as a failure must not be replayed: its requestId is idempotent, so a rerun (after a
 	// RetryLater sleep or a crash) would get the old failure back without calling the model, report it again and open
 	// a fresh cooldown, forever. Each settled failure bumps a durable round, which is part of every key below; only
@@ -84,7 +100,7 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 		await runtime.memo(doneKey, JSON.parse(JSON.stringify(r)) as any, context);
 		return r;
 	};
-	for (let attempt = 0; attempt < 4; attempt++) {
+	for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
 		const pick = await admission.pick(spec.tier, tried);
 		if ("unavailable" in pick) {
 			// No cross-model fallback (user decision): wait for the role's model. Short cooldowns wait in-process;
@@ -100,10 +116,14 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 				}
 				throw new RetryLater(pick.retryAt, pick.unavailable);
 			}
-			return { status: "unavailable", detail: pick.unavailable };
+			return {
+				status: "unavailable",
+				detail: lastError ? `${pick.unavailable}; last: ${lastError}` : pick.unavailable,
+			};
 		}
 		const { model, fallback, thinking } = pick;
 		tried.add(model.provider);
+		used.add(model.provider);
 		// durable conversation id per (key, attempt, route): a rerun after a crash reuses it only when admission picked
 		// the same provider and model again, so the conversation always runs on the route that was admitted
 		const route = `${model.provider}/${model.modelId}`;
@@ -199,22 +219,100 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 					conversationId,
 				});
 			await settledFailure();
+			lastError = `${route}: ${reason} ${detail}`;
+			if (kind === "transient") {
+				await retrySame(model.provider, attempt);
+				continue;
+			}
 			if (kind === "rate_limit" || kind === "billing" || kind === "auth" || reason === "model_error") continue;
 			return { status: "failed", detail: `${model.provider}/${model.modelId}: ${reason} ${detail}` };
 		} catch (e) {
 			const msg = e instanceof Error ? e.message : String(e);
 			if (runtime.signal.aborted) throw e;
-			// the circuit opened while this call queued: pick again (it reports the cooldown when nothing else is usable)
-			if (e instanceof ProviderCooling) continue;
+			// the circuit opened while this call queued, so the provider never ran: pick again without excluding it (pick
+			// reports the cooldown when nothing else is usable)
+			if (e instanceof ProviderCooling) {
+				tried.delete(model.provider);
+				continue;
+			}
 			const kind = admission.report(model.provider, { ok: false, message: msg });
 			log.warn({ key: spec.key, provider: model.provider, kind, msg }, "subagent error");
-			if (kind === "rate_limit" || kind === "billing" || kind === "auth" || kind === "transient") continue;
+			lastError = `${route}: ${msg.slice(0, 300)}`;
+			if (kind === "transient") {
+				await retrySame(model.provider, attempt);
+				continue;
+			}
+			if (kind === "rate_limit" || kind === "billing" || kind === "auth") continue;
 			return { status: "failed", detail: msg };
 		} finally {
 			unbindReviewer(conversationId);
 		}
 	}
-	return { status: "unavailable", detail: `all providers failed: ${[...tried].join(", ")}` };
+	return {
+		status: "unavailable",
+		detail: `all attempts failed (${[...used].join(", ")})${lastError ? `; last: ${lastError}` : ""}`,
+	};
+}
+
+/** Tokens and list-price USD a conversation has used so far (cumulative). */
+export async function conversationUsage(
+	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
+	runtime: any,
+	conversationId: number,
+	context: Context,
+): Promise<{ tokens: number; usd: number }> {
+	const usage = await runtime.snapshot(UsageDoc, conversationId as ConversationId, context);
+	const models = Object.values(
+		(usage?.models ?? {}) as Record<string, { totalTokens: number; cost: { total: number } }>,
+	);
+	return { tokens: models.reduce((s, m) => s + m.totalTokens, 0), usd: models.reduce((s, m) => s + m.cost.total, 0) };
+}
+
+/**
+ * Run one conversation turn and report its outcome to admission, as `runSubagent` does: spend counts toward the daily
+ * API budget, and a rate-limit, billing or auth failure opens the provider's circuit. Errors are reported, then
+ * rethrown. Call it inside `admission.with`, so a queued call sees a circuit this one opened.
+ *
+ * `requestId` is the turn's idempotent request id. A rerun that submits it again gets the old settled result back
+ * without calling the model; reporting that again would re-open a stale cooldown (measured from now) and count the
+ * conversation's spend twice. So each request is reported at most once (a durable marker; a crash between the report
+ * and the marker reports it twice, once).
+ */
+export async function reportedTurn<T extends { status: string }>(
+	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
+	runtime: any,
+	provider: string,
+	conversationId: number,
+	requestId: string,
+	context: Context,
+	turn: () => Promise<T>,
+): Promise<T> {
+	const { admission } = services();
+	const marker = `reported:${requestId}`;
+	const replayed = !!(await runtime.memo(marker, context));
+	let result: T;
+	try {
+		result = await turn();
+	} catch (e) {
+		if (!runtime.signal?.aborted && !replayed) {
+			admission.report(provider, { ok: false, message: e instanceof Error ? e.message : String(e) });
+			await runtime.memo(marker, true, context);
+		}
+		throw e;
+	}
+	if (replayed) return result;
+	const { usd } = await conversationUsage(runtime, conversationId, context);
+	if (result.status === "done") admission.report(provider, { ok: true, usd });
+	else {
+		const r = result as { reason?: string; detail?: unknown };
+		admission.report(provider, {
+			ok: false,
+			message: `${r.reason ?? "unanswered"} ${JSON.stringify(r.detail ?? "").slice(0, 400)}`,
+			usd,
+		});
+	}
+	await runtime.memo(marker, true, context);
+	return result;
 }
 
 /**

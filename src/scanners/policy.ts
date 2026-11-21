@@ -5,7 +5,7 @@
  */
 import type { Severity } from "../review/finding.ts";
 
-export const POLICY_VERSION = "2026-11-21.1";
+export const POLICY_VERSION = "2026-11-21.2";
 
 export type ScannerPolicy = {
 	readonly security: boolean;
@@ -43,9 +43,6 @@ export const POLICIES: Record<string, ScannerPolicy> = {
 		description: "Focused checks with a deterministic rule and `blocking: true` block.",
 	},
 	zizmor: { security: false, blocks: () => false, description: "Advisory (plan M4)." },
-	fallow: { security: false, blocks: () => false, description: "Advisory." },
-	ruff: { security: false, blocks: () => false, description: "Advisory." },
-	hadolint: { security: false, blocks: () => false, description: "Advisory." },
 	actionlint: { security: false, blocks: () => false, description: "Advisory." },
 };
 

@@ -18,8 +18,8 @@ Ops: `docs/setup.md`, `docs/scanners.md`, `docs/checks.md`.
 
 ## Pipeline: the funnel, which is the default (`pipeline: funnel`)
 Stage 1, in parallel:
-- scanners: betterleaks, osv and opengrep can block. ruff (security rules), fallow (complexity and duplication),
-  hadolint and zizmor are advisory. actionlint is opt-in. General lint and type checking stay in the repo's own CI.
+- scanners: betterleaks, osv and opengrep can block. zizmor is advisory, actionlint is opt-in. (fallow, ruff and
+  hadolint were removed: no actionable findings in any run.) General lint and type checking stay in the repo's own CI.
 - native OCR review on Sol 6.2 high;
 - per-repo focused checks;
 - design review on Sol 6.2 high, one reviewer per area on big PRs;
@@ -73,7 +73,6 @@ independent concerns get a nudge to stack. Stacked PRs read their config from th
    - redact secrets in reviewer *inputs*;
    - persist rate-limit cooldowns across restarts;
    - router snapshot ordering fence;
-   - fallow noise (complexity findings flood the summary list).
 3. Then: create the GitHub App, deploy (4 vCPU / 8 GB / 80 GB), pilot advisory-only on 1–2 monorepo services for
    about 2 weeks, measure fixed vs dismissed comments, then step 13.
 - Dropped: a fail-safe for two PRs sharing one head commit (decided not needed).

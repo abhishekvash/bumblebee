@@ -29,7 +29,7 @@ const SKIP =
 
 /** Generated artifacts by name: OpenAPI specs and generated client types, protobuf output, GraphQL codegen. */
 const GENERATED_NAME =
-	/(^|\/)(openapi|swagger)\.(json|ya?ml)$|(^|\/)(api-types|schema\.generated|graphql\.generated)\.(ts|d\.ts)$|\.(pb\.go|pb\.ts|_pb2\.py|g\.dart)$/;
+	/(^|\/)(openapi|swagger)\.(json|ya?ml)$|(^|\/)(api-types|schema\.generated|graphql\.generated)\.(ts|d\.ts)$|\.(pb\.go|pb\.ts|g\.dart)$|_pb2(_grpc)?\.pyi?$/;
 /** Generated artifacts by header marker (checked on the first lines of the file at head). */
 export const GENERATED_HEADER =
 	/@generated|auto-?generated|do not (make direct changes|edit)|code generated .* do not edit/i;

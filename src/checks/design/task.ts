@@ -21,7 +21,7 @@ import { type ConversationId, configure, defineExtension, defineTool, type Tx } 
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
 import { codemodeEnabled, REVIEWER_CODEMODE } from "../../agents/codemode.ts";
 import { untrusted } from "../../agents/prompts.ts";
-import { RetryLater, settleAll } from "../../agents/subagent.ts";
+import { RetryLater, reportedTurn, settleAll } from "../../agents/subagent.ts";
 import { bindReviewer, grepTool, listFilesTool, readFileTool, unbindReviewer } from "../../agents/tools.ts";
 import { matchesAny } from "../../config/repo-config.ts";
 import { commitValue } from "../../durable/util.ts";
@@ -33,6 +33,7 @@ import type { Prepared } from "../../review/pipeline.ts";
 import { ROOT, services } from "../../runtime.ts";
 import { asTool, removeTree, toolDir, toolEnv } from "../../tooluser.ts";
 import { Jev } from "./jev.ts";
+import { composeDesign, type DesignFinding } from "./report.ts";
 
 const run = promisify(execFile);
 const DIR = join(ROOT, "src/checks/design");
@@ -64,15 +65,6 @@ type Binding = {
 	/** design_search results by query id, merged across calls (also persisted to scratch/hits.json). */
 	hits: Map<string, Hit[]>;
 	result?: { report: string; findings: DesignFinding[] };
-};
-type DesignFinding = {
-	lens: string;
-	path: string;
-	line: number;
-	title: string;
-	principle: string;
-	refactoring: string;
-	cost: "small" | "medium" | "large";
 };
 const designBindings = new Map<number, Binding>();
 
@@ -311,11 +303,12 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 	if (triage.tier === "skip")
 		return { status: "skipped", detail: `skipped by triage (structure ${triage.structure ?? "?"})`, findings: [] };
 	// 2. ensure the index is of the current default branch (built lazily; incremental thanks to the vector cache).
-	// For a non-stacked PR the base branch is the default branch and `baseSha` its tip; a stacked PR keeps whatever
-	// default-branch snapshot exists (Prepared does not carry the default branch's SHA).
+	// `defaultSha` is the default branch's tip for every PR. Never seed from a stacked PR's merge base: that commit is on
+	// the parent PR's branch, and the forward-only rule would then refuse every later refresh. A checkpoint from an
+	// older version (no defaultSha) of a stacked PR keeps whatever snapshot exists.
 	let degraded: string | null = null;
 	const current = (await fs.readFile(join(snapshotDir, "current"), "utf8").catch(() => "")).trim();
-	const want = p.stackedOn ? (current ? undefined : p.mergeBase) : p.baseSha;
+	const want = p.defaultSha ?? (p.stackedOn ? undefined : p.baseSha);
 	// only move forward: a review of a PR on an older base must not roll the shared index back
 	const target =
 		want && want !== current && (!current || (await isAncestor(p.mirror, current, want).catch(() => false)))
@@ -368,10 +361,18 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 		const memoKey = areas.length > 1 ? `design:conv:${i}` : "design:conv";
 		const done = (await runtime.memo(`${memoKey}:result`, context)) as Binding["result"] | undefined;
 		if (done) return { name: area.name, result: done };
+		// a turn that settled without a result must not be replayed: its requestId is idempotent, so a rerun would get the
+		// old failure back forever. Each failed round gets a write-once marker and a fresh conversation and request id.
+		const failedKey = (n: number) => `${memoKey}:failed:${n}`;
+		let round = 0;
+		while (await runtime.memo(failedKey(round), context)) round++;
+		const settledFailure = () => runtime.memo(failedKey(round), true, context);
+		const convKey = round ? `${memoKey}:r${round}` : memoKey;
+		const requestId = `design:${p.headSha}:${i}${round ? `:r${round}` : ""}`;
 		const conversationId =
-			(await runtime.memo(memoKey, context)) ??
+			(await runtime.memo(convKey, context)) ??
 			(await runtime.memo(
-				memoKey,
+				convKey,
 				await commitValue(
 					runtime,
 					async (tx: Tx) => {
@@ -424,18 +425,19 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 					: "";
 			await s.admission.with(
 				model.provider,
-				async () => {
-					const conv = await runtime.conversation(conversationId as ConversationId, context);
-					const sub = await conv.submit(
-						{
-							type: "input",
-							requestId: `design:${p.headSha}:${i}`,
-							content: `${scope}Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files (one per line):\n${untrusted("files", area.paths.join("\n"))}\n\n${untrusted("diff", fitDiff(diff, 150_000).text)}`,
-						},
-						context,
-					);
-					await sub.wait(context);
-				},
+				() =>
+					reportedTurn(runtime, model.provider, conversationId as number, requestId, context, async () => {
+						const conv = await runtime.conversation(conversationId as ConversationId, context);
+						const sub = await conv.submit(
+							{
+								type: "input",
+								requestId,
+								content: `${scope}Design review of this change (triage tier: ${triage.tier}${triage.tier === "light" ? ": run the Reuse lens only" : ""}).\nChanged source files (one per line):\n${untrusted("files", area.paths.join("\n"))}\n\n${untrusted("diff", fitDiff(diff, 150_000).text)}`,
+							},
+							context,
+						);
+						return sub.wait(context);
+					}),
 				runtime.signal,
 			);
 			// a rerun after a restart finds the request already answered: the submission was saved before it was acked
@@ -443,11 +445,15 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 				.readFile(join(scratch, "result.json"), "utf8")
 				.then((t) => JSON.parse(t) as Binding["result"])
 				.catch(() => undefined);
-			if (!binding.result) return { name: area.name, error: "ended without submit_design" };
+			if (!binding.result) {
+				await settledFailure();
+				return { name: area.name, error: "ended without submit_design" };
+			}
 			await runtime.memo(`${memoKey}:result`, binding.result, context);
 			return { name: area.name, result: binding.result, degraded: binding.degraded };
 		} catch (e) {
 			if (runtime.signal.aborted || e instanceof RetryLater) throw e;
+			await settledFailure();
 			return { name: area.name, error: (e as Error).message.slice(0, 200) };
 		} finally {
 			designBindings.delete(conversationId as number);
@@ -465,25 +471,24 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 				.slice(0, 400),
 			findings: [],
 		};
-	const findings: Finding[] = ok.flatMap((r) =>
-		r.result!.findings.map((f) => ({
-			origin: { kind: "design" as const },
-			rule: `design.${f.lens.toLowerCase()}`,
-			path: f.path,
-			startLine: f.line,
-			endLine: f.line,
-			severity: "low" as const,
-			category: "design",
-			title: f.title,
-			body: `${f.principle} → ${f.refactoring} (${f.cost})`,
-			blocking: false,
-			meta: areas.length > 1 ? { area: r.name } : {},
-		})),
+	// at most 7 findings across all areas, each with its whole report section (never sliced mid-finding)
+	const composed = composeDesign(
+		ok.map((r) => ({ name: r.name, report: r.result!.report, findings: r.result!.findings })),
+		{ multiArea: areas.length > 1 },
 	);
-	const markdown =
-		areas.length > 1
-			? ok.map((r) => `#### Area: ${r.name}\n\n${r.result!.report.trim()}`).join("\n\n")
-			: ok[0]!.result!.report;
+	const findings: Finding[] = composed.kept.map(({ area, finding: f }) => ({
+		origin: { kind: "design" as const },
+		rule: `design.${f.lens.toLowerCase()}`,
+		path: f.path,
+		startLine: f.line,
+		endLine: f.line,
+		severity: "low" as const,
+		category: "design",
+		title: f.title,
+		body: `${f.principle} → ${f.refactoring} (${f.cost})`,
+		blocking: false,
+		meta: areas.length > 1 ? { area } : {},
+	}));
 	const failed = results.filter((r) => !r.result);
 	const notes = [
 		...new Set([degraded, ...results.map((r) => r.degraded)].filter(Boolean)),
@@ -493,7 +498,7 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 		.join("; ");
 	return {
 		status: notes ? "degraded" : "done",
-		markdown: markdown.slice(0, 20_000),
+		...(composed.markdown ? { markdown: composed.markdown } : {}),
 		...(notes ? { detail: notes } : {}),
 		findings,
 	};

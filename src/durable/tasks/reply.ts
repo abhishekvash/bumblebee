@@ -12,6 +12,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import { type ConversationId, configure, defineTask, type Tx } from "@earendil-works/pi-durable";
 import { untrusted } from "../../agents/prompts.ts";
+import { reportedTurn } from "../../agents/subagent.ts";
 import { bindReviewer, unbindReviewer } from "../../agents/tools.ts";
 import type { Command } from "../../github/events.ts";
 import { redactSecrets } from "../../review/redact.ts";
@@ -243,31 +244,32 @@ If their point reflects a general team convention that future reviews should res
 			try {
 				await s.admission.with(
 					pick.model.provider,
-					async () => {
-						const conv = await runtime.conversation(convId as ConversationId, context);
-						const sub = await conv!.submit(
-							{
-								type: "input",
-								requestId: `reply:${ask.id}`,
-								content: [
-									members.length
-										? `${members.length > 1 ? "Findings in this thread (when classifying, set `finding` to the fp of the one the developer means)" : "Finding under discussion"}:\n${members
-												.map(
-													(m) =>
-														`- fp ${m.fp} (${m.deterministic ? "deterministic scanner" : "AI"}; ${m.origin}): ${m.title} at ${m.path}:${m.startLine}`,
-												)
-												.join("\n")}`
-										: "",
-									threadText ? untrusted("thread", threadText) : "",
-									untrusted(`reply by @${ask.author}${isAuthor ? " (PR author)" : ""}`, question),
-								]
-									.filter(Boolean)
-									.join("\n\n"),
-							},
-							context,
-						);
-						await sub.wait(context);
-					},
+					() =>
+						reportedTurn(runtime, pick.model.provider, convId as number, `reply:${ask.id}`, context, async () => {
+							const conv = await runtime.conversation(convId as ConversationId, context);
+							const sub = await conv!.submit(
+								{
+									type: "input",
+									requestId: `reply:${ask.id}`,
+									content: [
+										members.length
+											? `${members.length > 1 ? "Findings in this thread (when classifying, set `finding` to the fp of the one the developer means)" : "Finding under discussion"}:\n${members
+													.map(
+														(m) =>
+															`- fp ${m.fp} (${m.deterministic ? "deterministic scanner" : "AI"}; ${m.origin}): ${m.title} at ${m.path}:${m.startLine}`,
+													)
+													.join("\n")}`
+											: "",
+										threadText ? untrusted("thread", threadText) : "",
+										untrusted(`reply by @${ask.author}${isAuthor ? " (PR author)" : ""}`, question),
+									]
+										.filter(Boolean)
+										.join("\n\n"),
+								},
+								context,
+							);
+							return sub.wait(context);
+						}),
 					runtime.signal,
 				);
 			} finally {
@@ -322,7 +324,8 @@ If their point reflects a general team convention that future reviews should res
 					.proposeLearning(gh, owner, repo, {
 						lesson: out.lesson,
 						author: ask.author,
-						source: `https://github.com/${owner}/${repo}/pull/${number}#discussion_r${ask.commentId}`,
+						// a command in the PR conversation is an issue comment; only review comments have discussion_r anchors
+						source: `https://github.com/${owner}/${repo}/pull/${number}#${(ask.source ?? "issue") === "review" ? `discussion_r${ask.commentId}` : `issuecomment-${ask.commentId}`}`,
 					})
 					.catch((e: Error) => {
 						s.log.warn({ err: e.message }, "learning proposal failed");

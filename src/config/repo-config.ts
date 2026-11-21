@@ -20,10 +20,6 @@ const RepoConfigSchema = z
 			.object({ design: z.boolean().default(true) })
 			.partial()
 			.default({}),
-		models: z
-			.object({ review: z.enum(["deep", "fast"]).default("deep") })
-			.partial()
-			.default({}),
 		background: z.string().optional(),
 		ai: z.boolean().default(true),
 		/** Lead conversation (cross-file pass). Off by default: eval/RESULTS.md, +1/20 recall for +70% cost. */
@@ -63,6 +59,9 @@ export type BaseConfig = {
 	readonly scannerFiles: Record<string, string>;
 };
 
+/** Scanners Bumblebee no longer runs (no actionable findings); a config that still names them gets a config problem. */
+const REMOVED_SCANNERS = ["fallow", "ruff", "hadolint"] as const;
+
 const SCANNER_FILES = [
 	".gitleaks.toml",
 	".betterleaks.toml",
@@ -71,8 +70,6 @@ const SCANNER_FILES = [
 	".semgrepignore",
 	".checkov.yml",
 	".checkov.yaml",
-	"ruff.toml",
-	".hadolint.yaml",
 	"osv-scanner.toml",
 	".github/actionlint.yaml",
 	".github/actionlint.yml",
@@ -139,6 +136,19 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 				config = salvage(yaml);
 			}
 		} else config = { ...config, ai: false };
+		// removed options: the schema passes unknown keys through, so say they have no effect instead of ignoring them
+		// silently (a schema error would go through salvage() and could turn AI off)
+		if (yaml && typeof yaml === "object" && !Array.isArray(yaml)) {
+			const y = yaml as Record<string, unknown>;
+			if ("models" in y) errors.push(".bumblebee/config.yml: models is not supported (it had no effect); remove it");
+			const sc = y.scanners;
+			if (sc && typeof sc === "object" && !Array.isArray(sc))
+				for (const name of REMOVED_SCANNERS)
+					if (name in sc)
+						errors.push(
+							`.bumblebee/config.yml: scanners.${name} is not supported (the ${name} scanner was removed); remove it`,
+						);
+		}
 	}
 	const checks: CheckDef[] = [];
 	const checkFiles = dev ? await devList(".bumblebee/checks") : await listTree(mirror, baseSha, ".bumblebee/checks");
