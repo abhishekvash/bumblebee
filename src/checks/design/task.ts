@@ -288,6 +288,8 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 	const expected = p.plan.units.flatMap((u, k) => (u.source ? [k] : []));
 	if (expected.length === 0) return { status: "skipped", detail: "no source files changed", findings: [] };
 	const snapshotDir = join(s.config.paths.index, p.repo.replace("/", "__"));
+	// huge generated/lock/excluded files stay out of the triage diff (they could overflow git's output buffer)
+	const skipHuge = p.plan.bigNonCode.length ? ["--", ...p.plan.bigNonCode.map((f) => `:(exclude,literal)${f}`)] : [];
 	// 1. triage on the PR diff (jev.py runs in the worktree: base...HEAD)
 	const triage: { tier: string; structure?: number; reason?: string } =
 		process.env.BB_JEV_IMPL === "py"
@@ -296,8 +298,8 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 					reason: e.message,
 				}))) as { tier: string; structure?: number; reason?: string })
 			: await new Jev(s.models, undefined, s.config.TYPESAFE_API_KEY).triage(
-					await git(p.mirror, ["diff", "--stat", `${p.mergeBase}..${p.headSha}`]),
-					await git(p.mirror, ["diff", "-U0", `${p.mergeBase}..${p.headSha}`]),
+					await git(p.mirror, ["diff", "--stat", `${p.mergeBase}..${p.headSha}`, ...skipHuge]),
+					await git(p.mirror, ["diff", "-U0", `${p.mergeBase}..${p.headSha}`, ...skipHuge]),
 				);
 	if (triage.tier === "skip")
 		return { status: "skipped", detail: `skipped by triage (structure ${triage.structure ?? "?"})`, findings: [] };

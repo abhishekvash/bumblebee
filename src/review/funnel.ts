@@ -157,7 +157,7 @@ export async function huntStage(runtime: RT, p: Prepared, pr: { title: string; b
 				mirror: p.mirror,
 				head: p.headSha,
 				prPaths: p.changedPaths,
-				deltaDiff: await prDiff(p.mirror, p.deltaFrom, p.headSha),
+				deltaDiff: await prDiff(p.mirror, p.deltaFrom, p.headSha, [], p.plan.bigNonCode),
 				graph,
 			}).catch(() => undefined);
 			if (r) {

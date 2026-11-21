@@ -31,6 +31,19 @@ const GENERATED_NAME =
 export const GENERATED_HEADER =
 	/@generated|auto-?generated|do not (make direct changes|edit)|code generated .* do not edit/i;
 
+/** Changed lines above which a generated, lock, build or excluded file is left out of whole-PR diffs. */
+export const HUGE_NON_CODE_LINES = 20_000;
+
+/**
+ * Generated, lock, build or excluded files with a huge change (from `--numstat`, cheap): no reviewer reads them, and
+ * several of them could push a whole-PR diff past git's output buffer, so whole-PR diffs leave them out.
+ */
+export function hugeNonCode(weights: readonly FileWeight[], exclude: (p: string) => boolean): string[] {
+	return weights
+		.filter((w) => w.added + w.deleted > HUGE_NON_CODE_LINES && isSkippable(w.path, exclude))
+		.map((w) => w.path);
+}
+
 export function isSkippable(path: string, exclude: (p: string) => boolean = () => false): boolean {
 	return SKIP.test(path) || GENERATED_NAME.test(path) || exclude(path);
 }

@@ -96,7 +96,6 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 			throw new Error(redactSecrets(e instanceof Error ? e.message : String(e)));
 		});
 	const co = await workspace.checkout(i.fullName, `pr${i.prNumber}-g${i.generation}`, i.headSha, i.baseSha);
-	const diff = await prDiff(co.mirror, co.mergeBase, i.headSha);
 	const changedPaths = await changedPathsOf(co.mirror, co.mergeBase, i.headSha);
 	let incremental = false;
 	let deltaFrom = co.mergeBase;
@@ -136,6 +135,13 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		})
 	).trim();
 	const base = await loadBaseConfig(co.mirror, configSha);
+	// the whole PR's diff (anchors for inline comments) leaves out huge generated, lock or excluded files: no reviewer
+	// reads them, and a few of them could overflow git's output buffer and fail the review on size alone
+	const { fileWeights, hugeNonCode } = await import("./areas.ts");
+	const bigNonCode = hugeNonCode(await fileWeights(co.mirror, co.mergeBase, i.headSha), (p) =>
+		matchesAny(p, base.config.exclude),
+	);
+	const diff = await prDiff(co.mirror, co.mergeBase, i.headSha, [], bigNonCode);
 	// paths no reviewer read last time are reviewed whole (from the merge base), also when this push touches them again:
 	// their earlier changes were never read. A full review reads everything anyway
 	const carried = incremental ? [...new Set(i.unreadPaths ?? [])].filter((p) => changedPaths.includes(p)) : [];
@@ -150,6 +156,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		exclude: base.config.exclude,
 		checks: base.checks,
 		wholeDiffChars: diff.length,
+		bigNonCode,
 		// the import graph is built at head (new files link too); a full-repo parse costs ~30s on a monorepo
 		graph: async () => (await import("../atlas/context.ts")).graphFor(co.mirror, i.headSha, i.fullName),
 	});

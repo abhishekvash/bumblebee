@@ -92,6 +92,8 @@ export type ReviewPlan = {
 	maxUnits: number;
 	nudgeUnits: number;
 	graph: "built" | "unavailable" | "not needed";
+	/** Huge generated/lock/excluded files left out of whole-PR diffs (they are in no code unit). */
+	bigNonCode: string[];
 	stackNudge?: string;
 	/** Above the ceiling: what makes the PR big (top directories by diff size) and the share that is deletions. */
 	top?: { dir: string; chars: number; share: number; units: number }[];
@@ -177,6 +179,8 @@ export type PlanInput = {
 	checks: readonly CheckDef[];
 	/** Characters of the whole PR diff: the import graph is built only for a PR bigger than one unit. */
 	wholeDiffChars: number;
+	/** Huge generated/lock/excluded files (areas.ts hugeNonCode), left out of whole-PR diffs. */
+	bigNonCode?: readonly string[];
 	graph: () => Promise<ImportGraph | undefined>;
 	settings?: PlanSettings;
 };
@@ -218,7 +222,16 @@ export async function buildPlan(i: PlanInput): Promise<ReviewPlan> {
 			if (p) sizeOf.set(p, (sizeOf.get(p) ?? 0) + sec.text.length);
 		}
 	};
-	addSizes(await prDiff(i.mirror, i.from, i.head), deltaSet);
+	// aux candidates first: a huge skipped file is left out of the size diff unless an aux check reads it
+	const aux = new Set<string>();
+	const llmChecks = i.checks.filter((c) => c.llm && !c.invalid && !(c.rule && !c.ruleYaml));
+	const reviewable = delta.filter((p) => !excludedSet.has(p));
+	for (const c of llmChecks) {
+		const matching = reviewable.filter((p) => matchesAny(p, c.paths));
+		if (matching.length && matching.every((p) => skippedSet.has(p))) for (const p of matching) aux.add(p);
+	}
+	const bigNonCode = (i.bigNonCode ?? []).filter((p) => !aux.has(p) && (skippedSet.has(p) || excludedSet.has(p)));
+	addSizes(await prDiff(i.mirror, i.from, i.head, [], bigNonCode), deltaSet);
 	if (carried.length) {
 		const olds = carried.map((p) => weightOf.get(p)?.renamedFrom).filter((x): x is string => !!x);
 		addSizes(await prDiff(i.mirror, i.mergeBase, i.head, [...carried, ...olds]), carriedSet);
@@ -264,13 +277,6 @@ export async function buildPlan(i: PlanInput): Promise<ReviewPlan> {
 
 	// aux areas: skipped files, only for an LLM check whose matching files in this PR are ALL skipped (one aimed at
 	// lockfiles or generated files); a broad check doesn't read them, like every other reviewer
-	const aux = new Set<string>();
-	const llmChecks = i.checks.filter((c) => c.llm && !c.invalid && !(c.rule && !c.ruleYaml));
-	const reviewable = delta.filter((p) => !excludedSet.has(p));
-	for (const c of llmChecks) {
-		const matching = reviewable.filter((p) => matchesAny(p, c.paths));
-		if (matching.length && matching.every((p) => skippedSet.has(p))) for (const p of matching) aux.add(p);
-	}
 	if (aux.size) {
 		const auxPlan = planAreas([...aux].sort().map(fileOf), new Map(), { budget });
 		for (const a of auxPlan.areas)
@@ -335,6 +341,7 @@ export async function buildPlan(i: PlanInput): Promise<ReviewPlan> {
 		maxUnits: settings.maxUnits,
 		nudgeUnits: settings.nudgeUnits,
 		graph,
+		bigNonCode,
 		...(deltaPlan.stackNudge ? { stackNudge: deltaPlan.stackNudge } : {}),
 	};
 	if (size === "tooLarge") {
