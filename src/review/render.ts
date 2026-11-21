@@ -382,10 +382,19 @@ export function gapSummary(gaps: readonly { stage: string; paths: string[]; unit
 		return `${stage} didn't read ${paths.length} file(s) (${names}${paths.length > 3 ? `, +${paths.length - 3} more` : ""}): ${clean(reasons.slice(0, 2).join("; ").slice(0, 200))}${reasons.length > 2 ? "; …" : ""}`;
 	});
 	if (stages.length > 5) short.push(`+${stages.length - 5} more stage(s) (listed in the check run)`);
-	const full = gaps.map(
-		(g) =>
-			`- ${g.stage}: ${clean(g.reason)}: ${g.paths.map(code).join(", ")}${g.units.length ? ` (${g.units.length} unit(s))` : ""}`,
-	);
+	// one row per 20 paths, each with its stage and reason: the check run cuts only between rows, so a big gap
+	// (OCR failing on a forced review) still names its files up to the size limit
+	const full = gaps.flatMap((g) => {
+		const rows: string[] = [];
+		for (let k = 0; k < Math.max(1, g.paths.length); k += 20)
+			rows.push(
+				`- ${g.stage}: ${clean(g.reason)}${g.paths.length > 20 ? ` (${k + 1}–${Math.min(k + 20, g.paths.length)} of ${g.paths.length})` : ""}: ${g.paths
+					.slice(k, k + 20)
+					.map(code)
+					.join(", ")}`,
+			);
+		return rows;
+	});
 	return { short, full };
 }
 
