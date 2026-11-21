@@ -140,7 +140,8 @@ export function planCoverage(i: CoverageInput): Coverage {
 	const codeUnits = plan.units.flatMap((u, k) => (u.aux ? [] : [k]));
 	const codePaths = [...new Set(plan.areas.filter((a) => !a.aux).flatMap((a) => a.paths))];
 	const out: Coverage = { gaps: [], unread: [], reread: {}, ocrNotes: [] };
-	if (!i.aiOn) return out;
+	// AI off: nothing of this review is expected, but files an earlier AI review didn't read stay owed
+	if (!i.aiOn) return { ...out, unread: [...plan.carried] };
 	if (i.refused) return { ...out, unread: codePaths };
 
 	const unitGaps = (
