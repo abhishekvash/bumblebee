@@ -400,7 +400,11 @@ export async function aiReview(
 		usd,
 		models: [...models],
 		fallbackUsed,
-		ranOrigins: [...new Set(results.filter((x) => x.r.status === "done").map((x) => `ai:${x.reviewer}`))],
+		// a reviewer re-reviewed the delta only if every one of its parts finished: a failed part's files weren't read, so
+		// their open findings must not turn "possibly fixed"
+		ranOrigins: [...new Set(results.map((x) => x.reviewer))]
+			.filter((rv) => results.every((x) => x.reviewer !== rv || x.r.status === "done"))
+			.map((rv) => `ai:${rv}`),
 	};
 }
 
