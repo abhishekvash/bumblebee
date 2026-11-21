@@ -581,8 +581,17 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			if (await superseded(runtime, input, context)) return finishSuperseded(runtime, input, context);
 			const { owner, repo, number } = parsePrKey(input.pr);
 			const gh = s.dryRun ? null : s.github(input.installationId);
-			const threads =
-				gh && (posted.size > 0 || agg.fixed.length > 0) ? await gh.reviewThreads(owner, repo, number) : [];
+			// threads are needed to resolve fixed findings, and to leave threads the developer resolved out of "Fix before
+			// merge" (any open finding with a comment); the latter is presentation only, so a failed read isn't fatal
+			const needThreads = posted.size > 0 || agg.fixed.length > 0;
+			const commented = Object.values(ledger).some((e) => e.status === "open" && e.commentId !== null);
+			const threads = !gh
+				? []
+				: needThreads
+					? await gh.reviewThreads(owner, repo, number)
+					: commented
+						? await gh.reviewThreads(owner, repo, number).catch(() => [])
+						: [];
 			const threadByComment = new Map(threads.map((t) => [t.firstCommentId, t]));
 
 			// ledger update (findings this run + fixes)
@@ -659,6 +668,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				runId,
 				headSha: input.headSha,
 				pr: { owner, repo, number },
+				resolvedComments: new Set(threads.filter((t) => t.isResolved).map((t) => t.firstCommentId)),
 				gate,
 				scans,
 				posted: posted.size,

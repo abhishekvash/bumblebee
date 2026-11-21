@@ -155,6 +155,8 @@ export type SummaryInput = {
 	headSha: string;
 	/** For links to inline comments. */
 	pr: { owner: string; repo: string; number: number };
+	/** Root comment ids of review threads resolved in GitHub: those findings leave "Fix before merge" (blocking ones stay). */
+	resolvedComments?: ReadonlySet<number>;
 	gate: GateResult;
 	scans: readonly ScanResult[];
 	/** Inline comments posted by this run. */
@@ -363,8 +365,11 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	// fix before merge: findings with a live inline comment, would-be-inline ones that couldn't be anchored, and
 	// blocking ones (the summary is rebuilt every run, so this comes from the ledger)
 	const blocking = new Set(s.gate.blocking.map((b) => b.fp));
+	const resolved = (e: LedgerEntry) =>
+		e.commentId !== null && !blocking.has(e.fp) && !!s.resolvedComments?.has(e.commentId);
+	const resolvedCount = s.openEntries.filter(resolved).length;
 	const fix = s.openEntries
-		.filter((e) => e.commentId !== null || e.inSummary || blocking.has(e.fp))
+		.filter((e) => (e.commentId !== null || e.inSummary || blocking.has(e.fp)) && !resolved(e))
 		.sort(
 			(a, b) =>
 				Number(blocking.has(b.fp)) - Number(blocking.has(a.fp)) ||
@@ -459,6 +464,7 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	if (warnings.length) out.push("", ...warnings);
 	out.push("", counts);
 	if (fix.length) out.push("", `### Fix before merge (${fix.length})`, fixFit.text);
+	if (resolvedCount) out.push("", `<sub>${resolvedCount} finding(s) whose thread you resolved are not listed.</sub>`);
 	if (worth.length)
 		out.push("", `<details><summary>Worth a look (${worth.length})</summary>`, "", worthFit.text, "", "</details>");
 	if (design.length) out.push("", ...design);
