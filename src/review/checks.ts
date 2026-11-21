@@ -122,6 +122,8 @@ export async function runChecks(
 		scratch: string;
 		astGrepBin: string;
 		aiEnabled: boolean;
+		/** Why LLM checks don't run although AI is on (e.g. the PR is above the size ceiling). */
+		aiSkip?: string;
 	},
 	context: Context,
 ): Promise<ChecksOutcome> {
@@ -223,8 +225,8 @@ export async function runChecks(
 				continue;
 			}
 		}
-		if (!a.aiEnabled) {
-			out.ran.push(`${check.name} (skipped: AI disabled)`);
+		if (!a.aiEnabled || a.aiSkip) {
+			out.ran.push(`${check.name} (skipped: ${a.aiSkip ?? "AI disabled"})`);
 			continue;
 		}
 		// a finished check's result is durable: a phase rerun (durable sleep, crash) must not re-read an empty binding

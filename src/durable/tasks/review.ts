@@ -11,6 +11,7 @@ import { RetryLater, settleAll } from "../../agents/subagent.ts";
 import { matchesAny } from "../../config/repo-config.ts";
 import { AnchorMap, toReviewComment } from "../../github/diff.ts";
 import { checkExternalId, outboxKey, Publisher } from "../../github/outbox.ts";
+import { limitTask, unlimitTask } from "../../models/task-limit.ts";
 import { type Aggregated, aggregate } from "../../review/aggregate.ts";
 import { fingerprint, isDeterministic, originKey } from "../../review/finding.ts";
 import {
@@ -26,8 +27,9 @@ import {
 } from "../../review/funnel.ts";
 import { computeGate, type GateResult } from "../../review/gate.ts";
 import { type AiOutcome, type Prepared, prepare, runChecks, scan, scratchFor } from "../../review/pipeline.ts";
+import { estimate } from "../../review/plan.ts";
 import { redactSecrets } from "../../review/redact.ts";
-import { renderCheck, renderComment, renderSummary } from "../../review/render.ts";
+import { renderCheck, renderComment, renderSummary, type SizeNote } from "../../review/render.ts";
 import { ROOT, services } from "../../runtime.ts";
 import type { ScanResult } from "../../scanners/types.ts";
 import {
@@ -51,8 +53,8 @@ export type ReviewInput = {
 	reason: ReviewReason;
 	full: boolean;
 	aiEnabled: boolean;
-	/** `@bumblebee review --force`: review in full even above the size ceiling (this head only). */
-	force?: boolean;
+	/** `@bumblebee review --force` by this writer: review in full even above the size ceiling (this head only). */
+	force?: string;
 	installationId: number;
 };
 
@@ -88,6 +90,10 @@ type Work = {
 	posted: number;
 	/** The AI review ran on this head (false: it failed). Only a covered head advances lastReviewedSha. */
 	aiCovered?: boolean;
+	/** When the review started (prepare), for a forced review's actual time. */
+	startedAt?: number;
+	/** The size policy's outcome for this review (plan §3.8). */
+	size?: { kind: "normal" | "large" | "refused" | "forced"; forcedBy?: { by: string; via: "label" | "command" } };
 };
 const EMPTY_WORK: Work = {
 	prepared: null,
@@ -372,6 +378,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				generation: input.generation,
 				lastReviewedSha: st?.lastReviewedSha ?? null,
 				full: input.full,
+				...(st?.unreadPaths?.length ? { unreadPaths: st.unreadPaths } : {}),
 				...(token ? { token } : {}),
 			});
 			const pub = publisherFor(runtime, input, context);
@@ -393,6 +400,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			await saveWork(runtime, context, "scan", (w) => {
 				w.prepared = prepared;
 				w.checkRunId = checkRunId;
+				w.startedAt ??= Date.now();
 			});
 		}),
 
@@ -410,60 +418,91 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			const w = (await work(runtime, context))!;
 			const p = w.prepared as Prepared;
 			const st = await runtime.snapshot(PrStateDoc, task.input.pr, context);
-			const checksInput = {
-				checks: p.base.checks,
-				worktree: p.worktree,
-				mirror: p.mirror,
-				from: p.deltaFrom,
-				head: p.headSha,
-				// repo `exclude` applies to every check, not only blocking ones
-				deltaPaths: p.deltaPaths.filter((f) => !matchesAny(f, p.base.config.exclude)),
-				title: st?.title ?? "",
-				body: st?.body ?? "",
-				scratch: scratchFor(p.worktree, "checks"),
-				astGrepBin: astGrepBin(),
-				aiEnabled: task.input.aiEnabled && p.base.config.ai,
-				// blocking checks look at the whole PR (not just the delta) and compare against the merge base
-				prPaths: p.changedPaths.filter((f) => !matchesAny(f, p.base.config.exclude)),
-				mergeBase: p.mergeBase,
-				signal: runtime.signal,
-			};
-			// stage 1 in parallel: native OCR (Sol), focused checks, design review, the blind Opus hunter;
-			// scanners already ran in `scan`
-			const aiOn = task.input.aiEnabled && p.base.config.ai;
-			const pr = { title: st?.title ?? "", body: st?.body ?? "" };
-			const [ocr, checks, design, hunted] = await settleAll([
-				aiOn ? ocrStage(runtime, p, context) : Promise.resolve(null),
-				stage(runtime, "checks", context, () => runChecks(runtime, checksInput, context)),
-				stage(runtime, "design", context, () => runDesign(runtime, p, task.input, context)),
-				aiOn ? stage(runtime, "hunt", context, () => huntStage(runtime, p, pr, context)) : Promise.resolve(null),
-			]);
-			// stage 2: the Opus verifier checks OCR, check and linter claims against the code
-			const claims = claimsFor((w.scans ?? []) as ScanResult[], ocr, checks);
-			const verified = aiOn
-				? await stage(runtime, "verify", context, () => verifyStage(runtime, p, pr, claims, context))
-				: null;
-			const fw: FunnelWork = { verify: verified, hunt: hunted };
-			// stage 3: the zoom-out pass over everything that survived, from every source
-			if (aiOn) {
-				const nonSecurity = ((w.scans ?? []) as ScanResult[])
-					.filter((s) => !s.security)
-					.flatMap((s) => s.findings)
-					.filter((f) => f.meta?.preexisting !== true);
-				const pool = finalizeFunnel(
-					[...(ocr?.findings ?? []), ...(checks?.findings ?? []), ...(design?.findings ?? []), ...nonSecurity],
-					fw,
-				);
-				fw.consolidate = await stage(runtime, "consolidate", context, () =>
-					consolidateStage(runtime, p, pr, pool, context),
-				);
+			// the size policy (plan §3.8): above the ceiling, no per-unit AI stage runs unless a writer forced the review
+			// (`--force` for this head, or the force-review label while it stays); a forced review takes at most one Opus
+			// and one Sol conversation at a time, so other PRs and replies keep a slot
+			const forcedBy = task.input.force
+				? { by: task.input.force, via: "command" as const }
+				: st?.forceLabel
+					? { by: st.forceLabel.by, via: "label" as const }
+					: undefined;
+			const tooLarge = p.plan.size === "tooLarge";
+			const refused = tooLarge && !forcedBy;
+			const sizeKind = refused ? "refused" : tooLarge ? "forced" : p.plan.size === "large" ? "large" : "normal";
+			if (tooLarge && forcedBy) limitTask(runtime.taskId as number);
+			try {
+				const checksInput = {
+					checks: p.base.checks,
+					worktree: p.worktree,
+					mirror: p.mirror,
+					from: p.deltaFrom,
+					head: p.headSha,
+					// repo `exclude` applies to every check, not only blocking ones
+					deltaPaths: p.deltaPaths.filter((f) => !matchesAny(f, p.base.config.exclude)),
+					title: st?.title ?? "",
+					body: st?.body ?? "",
+					scratch: scratchFor(p.worktree, "checks"),
+					astGrepBin: astGrepBin(),
+					aiEnabled: task.input.aiEnabled && p.base.config.ai,
+					...(refused ? { aiSkip: "the PR is too large for an automatic review" } : {}),
+					// blocking checks look at the whole PR (not just the delta) and compare against the merge base
+					prPaths: p.changedPaths.filter((f) => !matchesAny(f, p.base.config.exclude)),
+					mergeBase: p.mergeBase,
+					signal: runtime.signal,
+				};
+				// stage 1 in parallel: native OCR (Sol), focused checks, design review, the blind Opus hunter;
+				// scanners already ran in `scan`
+				const aiOn = task.input.aiEnabled && p.base.config.ai;
+				const readers = aiOn && !refused;
+				const pr = { title: st?.title ?? "", body: st?.body ?? "" };
+				const [ocr, checks, design, hunted] = await settleAll([
+					readers ? ocrStage(runtime, p, context) : Promise.resolve(null),
+					stage(runtime, "checks", context, () => runChecks(runtime, checksInput, context)),
+					refused
+						? Promise.resolve({
+								status: "skipped" as const,
+								detail: "the PR is too large for an automatic review",
+								findings: [],
+							})
+						: stage(runtime, "design", context, () => runDesign(runtime, p, task.input, context)),
+					readers ? stage(runtime, "hunt", context, () => huntStage(runtime, p, pr, context)) : Promise.resolve(null),
+				]);
+				// stage 2: the Opus verifier checks OCR, check and linter claims against the code
+				const claims = claimsFor((w.scans ?? []) as ScanResult[], ocr, checks);
+				const verified = aiOn
+					? await stage(runtime, "verify", context, () => verifyStage(runtime, p, pr, claims, context))
+					: null;
+				const fw: FunnelWork = { verify: verified, hunt: hunted };
+				// stage 3: the zoom-out pass over everything that survived, from every source
+				if (aiOn) {
+					const nonSecurity = ((w.scans ?? []) as ScanResult[])
+						.filter((s) => !s.security)
+						.flatMap((s) => s.findings)
+						.filter((f) => f.meta?.preexisting !== true);
+					const pool = finalizeFunnel(
+						[...(ocr?.findings ?? []), ...(checks?.findings ?? []), ...(design?.findings ?? []), ...nonSecurity],
+						fw,
+					);
+					fw.consolidate = await stage(runtime, "consolidate", context, () =>
+						consolidateStage(runtime, p, pr, pool, context),
+					);
+				}
+				await saveWork(runtime, context, "publish", (x) => {
+					x.ai = refused
+						? {
+								...funnelOutcome(null, fw),
+								status: "skipped",
+								detail: "the PR is too large for an automatic review",
+							}
+						: { ...funnelOutcome(ocr, fw), findings: [...(ocr?.findings ?? [])] };
+					x.checks = checks;
+					x.design = design;
+					x.funnel = fw;
+					x.size = { kind: sizeKind, ...(forcedBy && tooLarge ? { forcedBy } : {}) };
+				});
+			} finally {
+				unlimitTask(runtime.taskId as number);
 			}
-			await saveWork(runtime, context, "publish", (x) => {
-				x.ai = { ...funnelOutcome(ocr, fw), findings: [...(ocr?.findings ?? [])] };
-				x.checks = checks;
-				x.design = design;
-				x.funnel = fw;
-			});
 		}),
 
 		publish: guarded("publish", async (task, runtime, context) => {
@@ -630,6 +669,22 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					.map((e) => e.fp),
 			);
 			const fsum = w.funnel ? funnelSummary(shownInLists, w.funnel, p.base.config.minSeverity, fixListed) : null;
+			const sk = w.size?.kind;
+			const sizeNote: SizeNote | undefined =
+				sk === "large" || sk === "refused" || sk === "forced"
+					? {
+							kind: sk,
+							units: p.plan.units.length,
+							lines: p.plan.totalLines,
+							estimate: sk === "forced" ? estimate(p.plan.units.length, 1) : p.plan.estimate,
+							...(p.plan.top ? { top: p.plan.top } : {}),
+							...(p.plan.deletedShare !== undefined ? { deletedShare: p.plan.deletedShare } : {}),
+							...(w.size?.forcedBy ? { forcedBy: w.size.forcedBy } : {}),
+							...(sk === "forced" && w.startedAt
+								? { actual: { minutes: (Date.now() - w.startedAt) / 60_000, usd } }
+								: {}),
+						}
+					: undefined;
 			const { summary, checkText } = renderSummary({
 				runId,
 				headSha: input.headSha,
@@ -658,11 +713,14 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					: {}),
 				...(w.checks ? { checks: { ran: w.checks.ran, failed: w.checks.failed } } : {}),
 				...(fsum ? { funnel: fsum } : {}),
-				...(p.areas?.stackNudge ? { stackNudge: p.areas.stackNudge } : {}),
-				...(p.areas && p.areas.areas.length > 1
-					? { areas: p.areas.areas.map((a) => ({ name: a.name, files: a.paths.length, lines: a.lines })) }
+				...(p.plan.stackNudge ? { stackNudge: p.plan.stackNudge } : {}),
+				...(sizeNote ? { size: sizeNote } : {}),
+				...(p.plan.areas.length > 1
+					? { areas: p.plan.areas.map((a) => ({ name: a.name, files: a.paths.length, lines: a.lines })) }
 					: {}),
-				...(p.areas?.skipped.length ? { skippedFiles: p.areas.skipped } : {}),
+				...(p.plan.skipped.length || p.plan.excluded.length
+					? { skippedFiles: [...p.plan.skipped, ...p.plan.excluded] }
+					: {}),
 				...(tokens > 0
 					? { cost: { tokens, usd, models: w.ai?.models ?? [], fallbackUsed: !!w.ai?.fallbackUsed } }
 					: {}),
@@ -703,7 +761,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				// the AI review covered this head only if it ran: a failed review (or a failed Opus hunter in the funnel) must
 				// not advance lastReviewedSha, or the next push would review only its own delta and the missed files never
 				// get a look. A partial one does advance (most files were reviewed).
-				ww.aiCovered = w.ai?.status !== "failed" && w.funnel?.hunt?.status !== "failed";
+				ww.aiCovered = w.size?.kind !== "refused" && w.ai?.status !== "failed" && w.funnel?.hunt?.status !== "failed";
 				wd.json = JSON.stringify(ww);
 				return { status: "running", checkpoint: { phase: "finish" } };
 			}, context);

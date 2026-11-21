@@ -1,0 +1,396 @@
+/**
+ * The review plan (round 4): the PR is split ONCE, in `prepare`, into prompt-sized units that every code-reading stage
+ * shares (the hunter reads one unit per conversation; design and LLM checks pack several units' filtered sections).
+ * Coverage is one question: did every unit get read by every stage that should read it?
+ *
+ *   universe  = the delta's changed paths (plus paths no reviewer read last time, carried from the merge base)
+ *             = code ∪ skipped (generated, lock, build) ∪ excluded (repo `exclude`), disjoint
+ *   areas     = code paths grouped by concern and packed to `budget` diff characters (review/areas.ts)
+ *   units     = each area's diff cut by `splitDiff(budget)`: an area, or one part of an area holding a huge file
+ *
+ * A path in no unit is a planning bug: `buildPlan` throws, so the review fails loudly instead of claiming coverage.
+ * Unit text is never stored; `unitDiff` recomputes it from the stored plan (same SHAs, paths and budget).
+ */
+import type { ImportGraph } from "../atlas/structure.ts";
+import { type CheckDef, matchesAny } from "../config/repo-config.ts";
+import { prDiff } from "../git/workspace.ts";
+import { type FileWeight, fileWeights, generatedByHeader, isSkippable, type PlanFile, planAreas } from "./areas.ts";
+import { newRanges, sections, splitDiff } from "./diff-budget.ts";
+
+export const PLAN_VERSION = 1;
+/** The consolidator's prompt budget (rendered findings); the cost model uses it too. */
+export const CONSOLIDATE_CHARS = 600_000;
+
+/**
+ * An integer setting from the environment. NaN, a fraction, or a value below `min` falls back to the default; 0 is
+ * accepted only where it means "off" (`zeroOff`).
+ */
+export function envInt(name: string, def: number, min = 1, zeroOff = false): number {
+	const raw = process.env[name];
+	if (raw === undefined || raw.trim() === "") return def;
+	const n = Number(raw);
+	if (!Number.isInteger(n)) return def;
+	if (n === 0 && zeroOff) return 0;
+	return n >= min ? n : def;
+}
+
+export type PlanSettings = { budget: number; maxUnits: number; nudgeUnits: number };
+export function planSettings(): PlanSettings {
+	const maxUnits = envInt("BB_MAX_UNITS", 8, 1, true);
+	const nudge = envInt("BB_NUDGE_UNITS", 3, 1, true);
+	return {
+		budget: envInt("BB_PLAN_CHARS", 100_000, 20_000),
+		maxUnits,
+		nudgeUnits: maxUnits > 0 && nudge > maxUnits ? maxUnits : nudge,
+	};
+}
+
+/** Files the design reviewer reads. */
+export const isSource = (f: string) => /\.(ts|tsx|js|jsx|mjs|py|go)$/.test(f);
+
+export type PlanArea = {
+	name: string;
+	/** New paths. */
+	paths: string[];
+	/** new path → old path, for every rename in the area: every plan diff passes both, so a move stays a rename. */
+	renamedFrom: Record<string, string>;
+	/** Diff base: the delta's start, or the merge base for carried (previously unread) paths. */
+	from: string;
+	lines: number;
+	chars: number;
+	/** Generated/lock files, read only by LLM checks aimed at them. */
+	aux?: true;
+	/** Paths no reviewer read in the last review, read whole this time. */
+	carried?: true;
+};
+export type PlanUnit = {
+	area: number;
+	/** 0-based part of the area; `of` parts in all. */
+	part: number;
+	of: number;
+	paths: string[];
+	chars: number;
+	source: boolean;
+	aux?: true;
+};
+export type SizeClass = "normal" | "large" | "tooLarge";
+export type Estimate = { opus: number; minutes: number; usd: number };
+export type ReviewPlan = {
+	version: typeof PLAN_VERSION;
+	budget: number;
+	areas: PlanArea[];
+	units: PlanUnit[];
+	/** Generated, lock and build files: not AI-reviewed, on purpose. */
+	skipped: string[];
+	/** Repo `exclude`: never read or reported on. */
+	excluded: string[];
+	carried: string[];
+	totalLines: number;
+	totalChars: number;
+	estimate: Estimate;
+	size: SizeClass;
+	maxUnits: number;
+	nudgeUnits: number;
+	graph: "built" | "unavailable" | "not needed";
+	stackNudge?: string;
+	/** Above the ceiling: what makes the PR big (top directories by diff size) and the share that is deletions. */
+	top?: { dir: string; chars: number; share: number; units: number }[];
+	deletedShare?: number;
+};
+
+/**
+ * Full Opus cost of a review of `units` units (plan §2.2, calibrated on self-review run 2: 8 units, 311 claims,
+ * ~572 findings, 74 min, ~$27): hunter conversations, verifier chunks of 8 claims (39 claims per unit) and
+ * consolidator passes (~72 findings of ~1k characters per unit), on `slots` Opus slots.
+ */
+export function estimate(units: number, slots = 2): Estimate {
+	if (units <= 0) return { opus: 0, minutes: 0, usd: 0 };
+	const chunks = Math.ceil((39 * units) / 8);
+	const input = 72 * units * 1000;
+	const groups = Math.ceil(input / CONSOLIDATE_CHARS);
+	const passes = groups <= 1 ? 1 : groups + 1;
+	const consolidateMin = groups <= 1 ? 5 : Math.ceil(groups / slots) * 5 + 5;
+	const minutes = Math.ceil(units / slots) * 8 + Math.ceil(chunks / slots) * 1.9 + consolidateMin;
+	const usd = units * 1.4 + chunks * 0.35 + (input / 100_000) * 0.35 + (groups <= 1 ? 0 : 1);
+	return { opus: units + chunks + passes, minutes: Math.round(minutes), usd: Math.round(usd) };
+}
+
+/** Diff of one area: its paths and the old paths of its renames, so a moved file is a small rename section. */
+const areaDiffCache = new Map<string, Promise<string>>();
+function areaDiff(mirror: string, head: string, area: PlanArea): Promise<string> {
+	const paths = [...area.paths, ...Object.values(area.renamedFrom)];
+	const key = [mirror, area.from, head, ...paths].join("\0");
+	let p = areaDiffCache.get(key);
+	if (!p) {
+		p = prDiff(mirror, area.from, head, paths);
+		areaDiffCache.set(key, p);
+		p.catch(() => areaDiffCache.delete(key));
+		while (areaDiffCache.size > 8) areaDiffCache.delete(areaDiffCache.keys().next().value!);
+	}
+	return p;
+}
+
+/** Map a section's parsed path onto the area's paths (a rename's old path means its new path); undefined = not ours. */
+function ownPath(area: PlanArea, path: string): string | undefined {
+	if (area.paths.includes(path)) return path;
+	return Object.entries(area.renamedFrom).find(([, old]) => old === path)?.[0];
+}
+
+export type PlanInput = {
+	mirror: string;
+	mergeBase: string;
+	/** Start of the reviewed range (the merge base, or the last reviewed head for an incremental review). */
+	from: string;
+	head: string;
+	deltaPaths: readonly string[];
+	/** Paths no reviewer read last time (∩ the PR's paths), diffed from the merge base. */
+	carried: readonly string[];
+	exclude: readonly string[];
+	checks: readonly CheckDef[];
+	/** Characters of the whole PR diff: the import graph is built only for a PR bigger than one unit. */
+	wholeDiffChars: number;
+	graph: () => Promise<ImportGraph | undefined>;
+	settings?: PlanSettings;
+};
+
+export async function buildPlan(i: PlanInput): Promise<ReviewPlan> {
+	const settings = i.settings ?? planSettings();
+	const budget = settings.budget;
+	const delta = [...new Set(i.deltaPaths)];
+	const deltaSet = new Set(delta);
+	const carried = [...new Set(i.carried)].filter((p) => !deltaSet.has(p));
+	const carriedSet = new Set(carried);
+	const universe = [...delta, ...carried];
+
+	// weights and sizes: a failure throws (prepare fails closed), never an empty plan
+	const weightOf = new Map<string, FileWeight>();
+	for (const w of await fileWeights(i.mirror, i.from, i.head)) if (deltaSet.has(w.path)) weightOf.set(w.path, w);
+	if (carried.length)
+		for (const w of await fileWeights(i.mirror, i.mergeBase, i.head))
+			if (carriedSet.has(w.path)) weightOf.set(w.path, w);
+	const generated = await generatedByHeader(i.mirror, i.head, [...weightOf.values()]);
+
+	const excluded = universe.filter((p) => matchesAny(p, i.exclude));
+	const excludedSet = new Set(excluded);
+	const skipped = universe.filter((p) => !excludedSet.has(p) && (isSkippable(p) || generated.has(p)));
+	const skippedSet = new Set(skipped);
+	const code = universe.filter((p) => !excludedSet.has(p) && !skippedSet.has(p));
+
+	const sizeOf = new Map<string, number>();
+	const addSizes = (diff: string, keep: ReadonlySet<string>) => {
+		const oldToNew = new Map<string, string>();
+		for (const p of keep) {
+			const old = weightOf.get(p)?.renamedFrom;
+			if (old) oldToNew.set(old, p);
+		}
+		for (const sec of sections(diff)) {
+			const p = keep.has(sec.path) ? sec.path : oldToNew.get(sec.path);
+			if (p) sizeOf.set(p, (sizeOf.get(p) ?? 0) + sec.text.length);
+		}
+	};
+	addSizes(await prDiff(i.mirror, i.from, i.head), deltaSet);
+	if (carried.length) {
+		const olds = carried.map((p) => weightOf.get(p)?.renamedFrom).filter((x): x is string => !!x);
+		addSizes(await prDiff(i.mirror, i.mergeBase, i.head, [...carried, ...olds]), carriedSet);
+	}
+	const DEFAULT_SIZE = 1000;
+	const fileOf = (p: string): PlanFile => ({
+		path: p,
+		lines: Math.max(1, weightOf.get(p)?.weight ?? 1),
+		size: sizeOf.get(p) ?? DEFAULT_SIZE,
+	});
+
+	// the import graph links concerns (and feeds the hunters' interface slices): only for a PR bigger than one unit
+	let graph: ReviewPlan["graph"] = "not needed";
+	const edges = new Map<string, string[]>();
+	if (i.wholeDiffChars > budget) {
+		const g = await i.graph().catch(() => undefined);
+		graph = g ? "built" : "unavailable";
+		const codeSet = new Set(code);
+		for (const [f, deps] of Object.entries(g?.imports ?? {}))
+			if (codeSet.has(f))
+				edges.set(
+					f,
+					deps.filter((d) => codeSet.has(d)),
+				);
+	}
+
+	const renamesOf = (paths: readonly string[]) =>
+		Object.fromEntries(
+			paths.map((p) => [p, weightOf.get(p)?.renamedFrom]).filter((e): e is [string, string] => !!e[1]),
+		);
+	const areas: PlanArea[] = [];
+	const deltaPlan = planAreas(code.filter((p) => deltaSet.has(p)).map(fileOf), edges, { budget });
+	for (const a of deltaPlan.areas) areas.push({ ...a, renamedFrom: renamesOf(a.paths), from: i.from });
+	const carriedPlan = planAreas(code.filter((p) => carriedSet.has(p)).map(fileOf), edges, { budget });
+	for (const a of carriedPlan.areas)
+		areas.push({
+			...a,
+			name: `unread before: ${a.name}`,
+			renamedFrom: renamesOf(a.paths),
+			from: i.mergeBase,
+			carried: true,
+		});
+
+	// aux areas: skipped files, only for an LLM check whose matching files in this PR are ALL skipped (one aimed at
+	// lockfiles or generated files); a broad check doesn't read them, like every other reviewer
+	const aux = new Set<string>();
+	const llmChecks = i.checks.filter((c) => c.llm && !c.invalid && !(c.rule && !c.ruleYaml));
+	const reviewable = delta.filter((p) => !excludedSet.has(p));
+	for (const c of llmChecks) {
+		const matching = reviewable.filter((p) => matchesAny(p, c.paths));
+		if (matching.length && matching.every((p) => skippedSet.has(p))) for (const p of matching) aux.add(p);
+	}
+	if (aux.size) {
+		const auxPlan = planAreas([...aux].sort().map(fileOf), new Map(), { budget });
+		for (const a of auxPlan.areas)
+			areas.push({ ...a, name: `generated/lock: ${a.name}`, renamedFrom: renamesOf(a.paths), from: i.from, aux: true });
+	}
+
+	// units: each area's diff cut to the budget; every section must belong to its area
+	const units: PlanUnit[] = [];
+	for (const [ai, area] of areas.entries()) {
+		const parts = splitDiff(await areaDiff(i.mirror, i.head, area), budget);
+		for (const [k, part] of parts.entries()) {
+			const paths: string[] = [];
+			for (const p of part.paths) {
+				const own = ownPath(area, p);
+				if (!own) throw new Error(`review plan: a diff section of area "${area.name}" has an unexpected path: ${p}`);
+				if (!paths.includes(own)) paths.push(own);
+			}
+			if (paths.length === 0 && parts.length === 1 && part.text.trim() === "") continue; // nothing to read
+			units.push({
+				area: ai,
+				part: k,
+				of: parts.length,
+				paths,
+				chars: part.text.length,
+				source: !area.aux && paths.some(isSource),
+				...(area.aux ? { aux: true as const } : {}),
+			});
+		}
+	}
+
+	// the invariant: the three classes partition the universe, and every code path is in a unit
+	if (code.length + skipped.length + excluded.length !== universe.length)
+		throw new Error("review plan: the file classes don't partition the changed files");
+	const inUnit = new Set(units.filter((u) => !u.aux).flatMap((u) => u.paths));
+	const missing = code.filter((p) => !inUnit.has(p));
+	if (missing.length)
+		throw new Error(
+			`review plan: ${missing.length} changed file(s) are in no review unit: ${missing.slice(0, 10).join(", ")}${missing.length > 10 ? ", …" : ""}`,
+		);
+
+	const n = units.length;
+	const size: SizeClass =
+		settings.maxUnits > 0 && n > settings.maxUnits
+			? "tooLarge"
+			: settings.nudgeUnits > 0 && n > settings.nudgeUnits
+				? "large"
+				: "normal";
+	const totalChars = units.reduce((s, u) => s + u.chars, 0);
+	const plan: ReviewPlan = {
+		version: PLAN_VERSION,
+		budget,
+		areas,
+		units,
+		skipped,
+		excluded,
+		carried,
+		totalLines: code.reduce((s, p) => s + fileOf(p).lines, 0),
+		totalChars,
+		estimate: estimate(n),
+		size,
+		maxUnits: settings.maxUnits,
+		nudgeUnits: settings.nudgeUnits,
+		graph,
+		...(deltaPlan.stackNudge ? { stackNudge: deltaPlan.stackNudge } : {}),
+	};
+	if (size === "tooLarge") {
+		plan.top = topDirs(
+			code.map((p) => [p, fileOf(p).size] as const),
+			n,
+		);
+		const added = code.reduce((s, p) => s + (weightOf.get(p)?.added ?? 0), 0);
+		const deleted = code.reduce((s, p) => s + (weightOf.get(p)?.deleted ?? 0), 0);
+		plan.deletedShare = added + deleted > 0 ? deleted / (added + deleted) : 0;
+	}
+	return plan;
+}
+
+/**
+ * What makes a PR big: the deepest directories that each hold at least 10% of the diff (a parent is shown only when
+ * none of its subdirectories does), top 5 by size; with no such directory, the biggest top-level entries.
+ */
+export function topDirs(files: readonly (readonly [string, number])[], units: number): NonNullable<ReviewPlan["top"]> {
+	const total = files.reduce((s, [, c]) => s + c, 0) || 1;
+	const byDir = new Map<string, number>();
+	for (const [p, c] of files) {
+		const segs = p.split("/");
+		for (let k = 1; k < segs.length; k++) {
+			const d = `${segs.slice(0, k).join("/")}/`;
+			byDir.set(d, (byDir.get(d) ?? 0) + c);
+		}
+	}
+	const big = [...byDir.entries()].filter(([, c]) => c / total >= 0.1);
+	let picked = big.filter(([d]) => !big.some(([e]) => e !== d && e.startsWith(d)));
+	if (picked.length === 0) {
+		const top = new Map<string, number>();
+		for (const [p, c] of files) {
+			const k = p.includes("/") ? `${p.split("/")[0]}/` : p;
+			top.set(k, (top.get(k) ?? 0) + c);
+		}
+		picked = [...top.entries()];
+	}
+	return picked
+		.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+		.slice(0, 5)
+		.map(([dir, chars]) => ({
+			dir,
+			chars,
+			share: chars / total,
+			units: Math.max(1, Math.round((chars / total) * units)),
+		}));
+}
+
+/** The text a stage reads for unit `u`: recomputed from the stored plan; `keep` filters its file sections. */
+export async function unitDiff(
+	p: { mirror: string; headSha: string; plan: ReviewPlan },
+	u: PlanUnit,
+	keep?: (path: string) => boolean,
+): Promise<{ text: string; paths: string[]; ranges: Record<string, [number, number][]> }> {
+	const area = p.plan.areas[u.area];
+	if (!area) throw new Error(`review plan: unit of unknown area ${u.area}`);
+	const parts = splitDiff(await areaDiff(p.mirror, p.headSha, area), p.plan.budget);
+	const part = parts[u.part];
+	if (!part) throw new Error(`review plan: area "${area.name}" has no part ${u.part + 1}`);
+	const secs = sections(part.text)
+		.map((s) => ({ ...s, own: ownPath(area, s.path) ?? s.path }))
+		.filter((s) => !keep || keep(s.own));
+	const ranges: Record<string, [number, number][]> = {};
+	for (const s of secs) ranges[s.own] = [...(ranges[s.own] ?? []), ...newRanges(s.text)];
+	return {
+		text: keep ? secs.map((s) => s.text).join("") : part.text,
+		paths: [...new Set(secs.map((s) => s.own))],
+		ranges,
+	};
+}
+
+/** The unit a line of `path` belongs to: the one whose hunks show it, else the first unit holding the file. */
+export async function homeUnit(
+	p: { mirror: string; headSha: string; plan: ReviewPlan },
+	candidates: readonly number[],
+	path: string,
+	line: number,
+): Promise<number | undefined> {
+	const holding = candidates.filter((k) => p.plan.units[k]!.paths.includes(path));
+	if (holding.length <= 1) return holding[0];
+	for (const k of holding) {
+		const d = await unitDiff(p, p.plan.units[k]!, (f) => f === path);
+		if (d.ranges[path]?.some(([a, b]) => line >= a && line <= b)) return k;
+	}
+	return holding[0];
+}
+
+/** Units in plan order that `stage` reads (a dispatch helper; coverage uses the same sets). */
+export const codeUnits = (plan: ReviewPlan) => plan.units.flatMap((u, k) => (u.aux ? [] : [k]));

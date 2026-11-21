@@ -52,8 +52,10 @@ export type Prepared = {
 	incremental: boolean;
 	diff: string;
 	base: BaseConfig;
-	/** Review areas for big PRs and the stacking nudge (review/areas.ts). */
-	areas?: import("./areas.ts").AreaPlan;
+	/** The review plan: areas and prompt-sized units every code-reading stage shares (review/plan.ts). */
+	plan: import("./plan.ts").ReviewPlan;
+	/** Incremental only: paths no reviewer read in the last review, reviewed whole (from the merge base) this time. */
+	carriedPaths?: string[];
 	/** Set when the PR targets a non-default branch (config was read from the default branch). */
 	stackedOn?: string;
 	/** Tip of the default branch, freshly fetched (the trusted config commit). Absent in checkpoints from older versions. */
@@ -72,6 +74,8 @@ export type PrepareInput = {
 	generation: number;
 	lastReviewedSha: string | null;
 	full: boolean;
+	/** Paths no reviewer read in the last review (PrState.unreadPaths). */
+	unreadPaths?: readonly string[];
 	token?: string;
 };
 
@@ -132,28 +136,24 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		})
 	).trim();
 	const base = await loadBaseConfig(co.mirror, configSha);
-	const { fileWeights, generatedByHeader, planAreas } = await import("./areas.ts");
-	const weights = await fileWeights(co.mirror, deltaFrom, i.headSha).catch(() => []);
-	const deltaSet = new Set(deltaPaths);
-	const generated = await generatedByHeader(co.mirror, i.headSha, weights).catch(() => new Set<string>());
-	// the import graph only matters when the PR is big enough to split (a full-repo parse costs ~30s on a monorepo)
-	const logic = weights.filter((w) => deltaSet.has(w.path) && !generated.has(w.path)).reduce((s, w) => s + w.weight, 0);
-	const graph =
-		logic > Number(process.env.BB_AREA_LINES ?? 1500)
-			? await (await import("../atlas/context.ts")).graphFor(co.mirror, i.headSha, i.fullName).catch(() => undefined)
-			: undefined;
-	const edges = new Map<string, string[]>();
-	for (const [f, deps] of Object.entries(graph?.imports ?? {}))
-		if (deltaSet.has(f))
-			edges.set(
-				f,
-				deps.filter((d) => deltaSet.has(d)),
-			);
-	const areas = planAreas(
-		weights.filter((w) => deltaSet.has(w.path)),
-		edges,
-		{ exclude: (p) => generated.has(p) || matchesAny(p, base.config.exclude) },
-	);
+	// paths no reviewer read last time are reviewed whole (from the merge base); a full review reads everything anyway
+	const carried = incremental
+		? [...new Set(i.unreadPaths ?? [])].filter((p) => changedPaths.includes(p) && !deltaPaths.includes(p))
+		: [];
+	const { buildPlan } = await import("./plan.ts");
+	const plan = await buildPlan({
+		mirror: co.mirror,
+		mergeBase: co.mergeBase,
+		from: deltaFrom,
+		head: i.headSha,
+		deltaPaths,
+		carried,
+		exclude: base.config.exclude,
+		checks: base.checks,
+		wholeDiffChars: diff.length,
+		// the import graph is built at head (new files link too); a full-repo parse costs ~30s on a monorepo
+		graph: async () => (await import("../atlas/context.ts")).graphFor(co.mirror, i.headSha, i.fullName),
+	});
 	return {
 		repo: i.fullName,
 		worktree: co.worktree,
@@ -162,13 +162,14 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		headSha: i.headSha,
 		baseSha: i.baseSha,
 		changedPaths,
-		deltaPaths,
+		deltaPaths: [...deltaPaths, ...carried],
+		...(carried.length ? { carriedPaths: carried } : {}),
 		...(revertedPaths.length ? { revertedPaths } : {}),
 		deltaFrom,
 		incremental,
 		diff,
 		base,
-		areas,
+		plan,
 		...(stacked ? { stackedOn: i.baseRef } : {}),
 		defaultSha: configSha,
 	};

@@ -85,7 +85,7 @@ export function huntStage(runtime: RT, p: Prepared, pr: { title: string; body: s
 			key: `hunt-${p.deltaFrom.slice(0, 8)}-${p.headSha.slice(0, 8)}`,
 			changedPaths: p.deltaPaths,
 			// the area plan is filtered of excluded and generated files; honour it for one area too (no plan: all paths)
-			...(p.areas ? { areas: p.areas.areas.map((x) => ({ name: x.name, paths: x.paths })) } : {}),
+			areas: p.plan.areas.filter((x) => !x.aux).map((x) => ({ name: x.name, paths: x.paths })),
 			diffFor: diffFor(p),
 			commits: () => commitMessages(p.mirror, p.deltaFrom, p.headSha),
 			title: pr.title,

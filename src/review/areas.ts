@@ -1,24 +1,21 @@
 /**
- * Big-PR handling: split the changed files into review areas so each Opus hunter gets a focused slice instead of one
- * diluted pass over the whole PR, and detect when a PR is really several independent changes (the stacking nudge).
+ * Review areas: changed files grouped so each reviewer gets a focused slice, and the stacking nudge for PRs that are
+ * really several independent changes. The review plan (review/plan.ts) calls this once per PR.
  *
- *   1. Weigh each changed file by "logic lines": added + 0.2 × deleted (deleting code is cheap to review). Generated
- *      files, lockfiles, snapshots and build output are skipped (listed, not reviewed by the hunter).
- *   2. Concerns: changed files connected by imports (the atlas import graph at base, plus the changed files' own
- *      imports at head, so new files connect too), and files in the same directory, form one concern.
- *   3. Areas: concerns packed into slices of ~`maxLines` (default 1500, BB_AREA_LINES); an oversized concern is split
- *      by path. At most `maxAreas` (default 8, BB_MAX_AREAS); the per-area budget grows instead of the count.
- * The split is approximate: links through URLs, event names, task names and DI are invisible to an import graph.
+ *   1. Concerns: changed files connected by imports (the atlas import graph at head) or sharing a directory.
+ *   2. Areas: concerns packed first-fit-decreasing into areas of at most `budget` diff characters (the prompt budget).
+ *      An oversized concern is split by path order. There is no cap on the count: it grows with the PR.
+ * Generated, lock and build files are classified by the caller (`isSkippable`, `generatedByHeader`) and never reach
+ * the planner. The split is approximate: links through URLs, event names, task names and DI are invisible to it.
  */
 import { git } from "../git/workspace.ts";
 
-export type FileWeight = { path: string; added: number; deleted: number; weight: number };
-export type Area = { name: string; paths: string[]; lines: number };
-export type Concern = { name: string; paths: string[]; lines: number };
+export type FileWeight = { path: string; added: number; deleted: number; weight: number; renamedFrom?: string };
+export type Area = { name: string; paths: string[]; lines: number; chars: number };
+export type Concern = { name: string; paths: string[]; lines: number; chars: number };
 export type AreaPlan = {
 	areas: Area[];
 	concerns: Concern[];
-	skipped: string[];
 	totalLines: number;
 	/** Set when the PR looks like several independent changes; rendered as an advisory note. */
 	stackNudge?: string;
@@ -63,14 +60,21 @@ export async function fileWeights(mirror: string, from: string, to: string): Pro
 		if (!rec) continue;
 		const [a, d, inline] = rec.split("\t");
 		let path = inline ?? "";
+		let renamedFrom: string | undefined;
 		if (path === "") {
-			i++; // old path
+			renamedFrom = parts[++i] ?? undefined; // old path
 			path = parts[++i] ?? "";
 		}
 		if (!path) continue;
 		const added = a === "-" ? 0 : Number(a);
 		const deleted = d === "-" ? 0 : Number(d);
-		weights.push({ path, added, deleted, weight: Math.round(added + 0.2 * deleted) });
+		weights.push({
+			path,
+			added,
+			deleted,
+			weight: Math.round(added + 0.2 * deleted),
+			...(renamedFrom && renamedFrom !== path ? { renamedFrom } : {}),
+		});
 	}
 	return weights;
 }
@@ -120,22 +124,17 @@ function nameUniquely(areas: Area[]): void {
 	}
 }
 
+/** A planned file: its logic lines (display, nudges) and the characters of its diff section (packing). */
+export type PlanFile = { path: string; lines: number; size: number };
+
 export function planAreas(
-	weights: readonly FileWeight[],
+	files: readonly PlanFile[],
 	edges: ReadonlyMap<string, readonly string[]>,
-	opts: { maxLines?: number; maxAreas?: number; exclude?: (p: string) => boolean } = {},
+	opts: { budget: number },
 ): AreaPlan {
-	const maxAreas = opts.maxAreas ?? Number(process.env.BB_MAX_AREAS ?? 8);
-	const skipped = weights.filter((w) => isSkippable(w.path, opts.exclude)).map((w) => w.path);
-	// zero-weight paths (pure renames, mode changes, tiny deletions) still get reviewed: cost 1 line, for packing only
-	const files = weights
-		.filter((w) => !isSkippable(w.path, opts.exclude))
-		.map((w) => (w.weight > 0 ? w : { ...w, weight: 1 }));
-	const totalLines = files.reduce((s, f) => s + f.weight, 0);
-	const maxLines = Math.max(
-		opts.maxLines ?? Number(process.env.BB_AREA_LINES ?? 1500),
-		Math.ceil(totalLines / Math.max(1, maxAreas)),
-	);
+	const budget = Math.max(1, opts.budget);
+	const byPath = new Map(files.map((f) => [f.path, f]));
+	const totalLines = files.reduce((s, f) => s + f.lines, 0);
 
 	// union-find over import links and shared directories
 	const parent = new Map<string, string>(files.map((f) => [f.path, f.path]));
@@ -159,61 +158,68 @@ export function planAreas(
 		if (prev) union(prev, f.path);
 		else byDir.set(d, f.path);
 	}
-	const groups = new Map<string, FileWeight[]>();
+	const groups = new Map<string, PlanFile[]>();
 	for (const f of files) {
 		const r = find(f.path);
-		groups.set(r, [...(groups.get(r) ?? []), f]);
+		const g = groups.get(r);
+		if (g) g.push(f);
+		else groups.set(r, [f]);
 	}
+	const sum = (xs: readonly PlanFile[], k: "lines" | "size") => xs.reduce((s, f) => s + f[k], 0);
 	const concerns: Concern[] = [...groups.values()]
 		.map((g) => ({
 			name: nameFor(g.map((f) => f.path)),
 			paths: g.map((f) => f.path).sort(),
-			lines: g.reduce((s, f) => s + f.weight, 0),
+			lines: sum(g, "lines"),
+			chars: sum(g, "size"),
 		}))
-		.sort((a, b) => b.lines - a.lines);
+		.sort((a, b) => b.chars - a.chars || a.name.localeCompare(b.name));
 
-	// split oversized concerns by path; then first-fit-decreasing pack into areas
+	// split oversized concerns by path order (directories stay together); then first-fit-decreasing pack into areas.
+	// A single file over the budget becomes an area of its own, which the plan cuts into parts.
 	const pieces: Concern[] = [];
 	for (const c of concerns) {
-		if (c.lines <= maxLines) {
+		if (c.chars <= budget) {
 			pieces.push(c);
 			continue;
 		}
-		let cur: FileWeight[] = [];
-		const ws = c.paths.map((p) => files.find((f) => f.path === p)!);
+		let cur: PlanFile[] = [];
+		let curSize = 0;
 		const flush = () => {
 			if (cur.length)
 				pieces.push({
 					name: nameFor(cur.map((f) => f.path)),
 					paths: cur.map((f) => f.path),
-					lines: cur.reduce((s, f) => s + f.weight, 0),
+					lines: sum(cur, "lines"),
+					chars: curSize,
 				});
 			cur = [];
+			curSize = 0;
 		};
-		for (const w of ws) {
-			if (cur.length && cur.reduce((s, f) => s + f.weight, 0) + w.weight > maxLines) flush();
+		for (const p of c.paths) {
+			const w = byPath.get(p)!;
+			if (cur.length && curSize + w.size > budget) flush();
 			cur.push(w);
+			curSize += w.size;
 		}
 		flush();
 	}
 	const areas: Area[] = [];
-	const cap = Math.max(1, maxAreas);
-	for (const p of pieces.sort((a, b) => b.lines - a.lines)) {
-		// at the area cap, the smallest area grows instead of the count
-		const fit =
-			areas.find((a) => a.lines + p.lines <= maxLines) ??
-			(areas.length >= cap ? areas.reduce((m, a) => (a.lines < m.lines ? a : m)) : undefined);
+	for (const p of pieces.sort((a, b) => b.chars - a.chars || a.name.localeCompare(b.name))) {
+		const fit = areas.find((a) => a.chars + p.chars <= budget);
 		if (fit) {
 			fit.paths.push(...p.paths);
 			fit.lines += p.lines;
+			fit.chars += p.chars;
 			fit.name = nameFor(fit.paths);
-		} else areas.push({ name: p.name, paths: [...p.paths], lines: p.lines });
+		} else areas.push({ name: p.name, paths: [...p.paths], lines: p.lines, chars: p.chars });
 	}
+	for (const a of areas) a.paths.sort();
 
 	nameUniquely(areas);
 
 	// several substantial, independent concerns → suggest stacking (advisory only)
-	const big = concerns.filter((c) => c.lines >= 300);
+	const big = concerns.filter((c) => c.lines >= 300).sort((a, b) => b.lines - a.lines);
 	const stackNudge =
 		big.length >= 3 && totalLines >= 2000
 			? `This PR changes ${big.length} independent areas (${big
@@ -223,5 +229,5 @@ export function planAreas(
 						", ",
 					)}${big.length > 6 ? ", …" : ""}). Splitting it along these, for example as stacked PRs, would make human and AI reviews more focused.`
 			: undefined;
-	return { areas, concerns, skipped, totalLines, ...(stackNudge ? { stackNudge } : {}) };
+	return { areas, concerns, totalLines, ...(stackNudge ? { stackNudge } : {}) };
 }

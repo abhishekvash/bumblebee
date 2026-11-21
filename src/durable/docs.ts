@@ -27,8 +27,8 @@ export type PendingReview = {
 	priority: boolean;
 	full: boolean;
 	aiEnabled: boolean;
-	/** `@bumblebee review --force`: review in full even above the size ceiling (this head only). */
-	force?: boolean;
+	/** `@bumblebee review --force` by this writer: review in full even above the size ceiling (this head only). */
+	force?: string;
 };
 export type PendingAsk = {
 	id: string;
@@ -62,6 +62,8 @@ export type PrState = {
 	active: { taskId: number; generation: number } | null;
 	activeReplies: number[];
 	lastReviewedSha: string | null;
+	/** Code paths no reviewer read in the last published review: the next incremental review reads them whole. */
+	unreadPaths?: string[];
 	/** The force-review label, recorded only when a writer added it; cleared when it is removed. */
 	forceLabel?: { by: string; at: number } | null;
 	updatedAt: number;

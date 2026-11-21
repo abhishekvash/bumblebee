@@ -89,7 +89,7 @@ export function reduce(
 	};
 
 	/** A writer asked for a review (command or force label): queue a full one, or promote the queued one. */
-	const commandReview = (force: boolean): { enqueue: PendingReview | null; promote: boolean } => {
+	const commandReview = (force?: string): { enqueue: PendingReview | null; promote: boolean } => {
 		if (state.active && !state.pending)
 			// a review is running for the current head: re-run after it, full scope
 			return {
@@ -109,7 +109,7 @@ export function reduce(
 			state.pending.priority = true;
 			state.pending.full = true;
 			state.pending.aiEnabled = true;
-			if (force) state.pending.force = true;
+			if (force) state.pending.force = force;
 			return { enqueue: null, promote: true };
 		}
 		return {
@@ -170,8 +170,8 @@ export function reduce(
 		case "comment": {
 			if (state.closed || event.authorIsBot) break;
 			if (event.command.kind === "review") {
-				const force = event.command.force === true;
-				const r = commandReview(force);
+				// `--force` names the writer who forced it (shown with the forced review's cost)
+				const r = commandReview(event.command.force ? event.author : undefined);
 				enqueue = r.enqueue;
 				promote = r.promote;
 				effects.push({
@@ -193,7 +193,7 @@ export function reduce(
 			// the webhook let only a writer's label through; it lasts until the label is removed
 			state.forceLabel = { by: event.by, at: now };
 			if (state.closed || state.draft) break;
-			const r = commandReview(false);
+			const r = commandReview();
 			enqueue = r.enqueue;
 			promote = r.promote;
 			break;
@@ -268,7 +268,7 @@ export async function kick(tx: Tx, settings: RouteSettings, slots?: Slots): Prom
 				reason: p.reason,
 				full: p.full,
 				aiEnabled: p.aiEnabled,
-				...(p.force ? { force: true } : {}),
+				...(p.force ? { force: p.force } : {}),
 				installationId: state.installationId,
 			},
 			{ ownership: { kind: "conversation" }, conversationId },

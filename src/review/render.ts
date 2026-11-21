@@ -169,6 +169,8 @@ export type SummaryInput = {
 	funnel?: FunnelSummary;
 	/** Advisory: the PR looks like several independent changes. */
 	stackNudge?: string;
+	/** The size policy (review plan): a large PR's note, a refused PR's headline, a forced review's cost. */
+	size?: SizeNote;
 	areas?: readonly { name: string; files: number; lines: number }[];
 	/** Generated/lock/build files the AI reviewers skipped. */
 	skippedFiles?: readonly string[];
@@ -314,6 +316,47 @@ function fitRows<T>(
 	return { text: render(rows.slice(0, n), rows.length - n), shown: n };
 }
 
+export type SizeNote = {
+	kind: "large" | "refused" | "forced";
+	units: number;
+	lines: number;
+	estimate: { opus: number; minutes: number; usd: number };
+	top?: { dir: string; share: number; units: number }[];
+	deletedShare?: number;
+	forcedBy?: { by: string; via: "label" | "command" };
+	actual?: { minutes: number; usd: number };
+};
+
+/** "45 min" or "3.1 h". */
+const duration = (min: number) => (min < 90 ? `${Math.max(1, Math.round(min))} min` : `${(min / 60).toFixed(1)} h`);
+
+/** The size policy's line at the top of the summary (plan §3.8). */
+export function renderSize(n: SizeNote): string {
+	const lines = `~${n.lines.toLocaleString("en-US")} lines`;
+	if (n.kind === "large")
+		return `> 💡 This PR is large (${n.units} units, ${lines}, about ${duration(n.estimate.minutes)}). Consider stacking.`;
+	if (n.kind === "forced") {
+		const by = n.forcedBy ? ` (by @${clean(n.forcedBy.by)}, ${n.forcedBy.via})` : "";
+		const actual = n.actual ? `; actual ${duration(n.actual.minutes)} / ~$${Math.round(n.actual.usd)}` : "";
+		return `> ⚠️ **Forced full review**${by}: ${n.units} units, ${lines}. Estimated ${duration(n.estimate.minutes)} / ~$${n.estimate.usd}${actual}.`;
+	}
+	const top = (n.top ?? [])
+		.map((t) => `${code(t.dir)} ~${t.units} unit${t.units === 1 ? "" : "s"} (${Math.round(t.share * 100)}%)`)
+		.join(", ");
+	const del =
+		n.deletedShare !== undefined && n.deletedShare >= 0.2
+			? ` ${Math.round(n.deletedShare * 100)}% of the changed lines are deletions.`
+			: "";
+	return [
+		`> ⚠️ **Not AI-reviewed:** this PR is too large for an automatic review (${n.units} units, ${lines}; a full review would take about ${duration(n.estimate.minutes)} and ~$${n.estimate.usd}).`,
+		top ? ` Most of it is in: ${top}.` : "",
+		del,
+		" To fix: stack the PR into smaller ones, or add generated or vendored paths to `exclude` in `.bumblebee/config.yml` on the default branch (config is never read from the PR).",
+		" A maintainer can force a full review with `@bumblebee review --force` (this commit) or the `bumblebee:force-review` label (while it stays).",
+		" Scanners and the merge gate ran as usual.",
+	].join("");
+}
+
 export function renderSummary(s: SummaryInput): { summary: string; checkText: string } {
 	const prUrl = `https://github.com/${s.pr.owner}/${s.pr.repo}/pull/${s.pr.number}`;
 	const d = s.funnel;
@@ -354,6 +397,8 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	if (s.design && (s.design.status === "failed" || s.design.status === "degraded"))
 		coverage.push(`design review ${s.design.status}${s.design.detail ? `: ${clean(s.design.detail)}` : ""}`);
 	const warnings: string[] = [];
+	const sizeLine = s.size ? renderSize(s.size) : undefined;
+	if (sizeLine) warnings.push(sizeLine);
 	if (coverage.length) warnings.push(`> ⚠️ **Not fully reviewed:** ${coverage.join("; ")}`);
 	if (d?.consolidateFailed)
 		warnings.push(`> ⚠️ Opus consolidation failed; findings placed by severity: ${clean(d.consolidateFailed)}`);

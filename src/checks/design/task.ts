@@ -288,7 +288,7 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 	const isSource = (f: string) => /\.(ts|tsx|js|jsx|mjs|py|go)$/.test(f);
 	// the same filtering the area planner applies (repo exclude, generated/lock/build files), also when the PR is
 	// small enough to be one area
-	const skipped = new Set(p.areas?.skipped ?? []);
+	const skipped = new Set([...p.plan.skipped, ...p.plan.excluded]);
 	const files = p.deltaPaths.filter((f) => isSource(f) && !skipped.has(f) && !matchesAny(f, p.base.config.exclude));
 	if (files.length === 0) return { status: "skipped", detail: "no source files changed", findings: [] };
 	const snapshotDir = join(s.config.paths.index, p.repo.replace("/", "__"));
@@ -339,7 +339,9 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 	const model = pick.model;
 	const thinking = pick.thinking;
 	const planned = (
-		p.areas && p.areas.areas.length > 1 ? p.areas.areas : [{ name: "the whole change", paths: files, lines: 0 }]
+		p.plan.areas.filter((a) => !a.aux).length > 1
+			? p.plan.areas.filter((a) => !a.aux)
+			: [{ name: "the whole change", paths: files, lines: 0 }]
 	)
 		.map((a) => ({ name: a.name, paths: a.paths.filter(isSource) }))
 		.filter((a) => a.paths.length > 0);
