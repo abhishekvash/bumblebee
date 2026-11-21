@@ -702,9 +702,10 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				const ww = JSON.parse(wd.json) as Work;
 				ww.conclusion = gate.conclusion;
 				ww.posted = posted.size;
-				// the AI review covered this head only if it ran: a failed or partial one must not advance
-				// lastReviewedSha, or the next push would review only its own delta and the missed files never get a look
-				ww.aiCovered = w.ai?.status !== "failed";
+				// the AI review covered this head only if it ran: a failed review (or a failed Opus hunter in the funnel) must
+				// not advance lastReviewedSha, or the next push would review only its own delta and the missed files never
+				// get a look. A partial one does advance (most files were reviewed).
+				ww.aiCovered = w.ai?.status !== "failed" && w.funnel?.hunt?.status !== "failed";
 				wd.json = JSON.stringify(ww);
 				return { status: "running", checkpoint: { phase: "finish" } };
 			}, context);

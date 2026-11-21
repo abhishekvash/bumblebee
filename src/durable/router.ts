@@ -138,9 +138,11 @@ export function reduce(
 					// a review is running for the current head: re-run after it, full scope
 					enqueue = { generation: state.generation, reason: "command", priority: true, full: true, aiEnabled: true };
 				} else if (state.pending) {
-					// promote the queued review (and its place in the waiting queue, below) instead of adding another
+					// promote the queued review (and its place in the waiting queue, below) instead of adding another; an
+					// explicit command from a writer runs AI even on a bot's PR, like a fresh command review
 					state.pending.priority = true;
 					state.pending.full = true;
+					state.pending.aiEnabled = true;
 					promote = true;
 				} else {
 					enqueue = { generation: state.generation, reason: "command", priority: true, full: true, aiEnabled: true };

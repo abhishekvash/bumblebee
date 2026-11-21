@@ -109,12 +109,8 @@ export function mountWebhooks(http: Hono, deps: WebhookDeps): void {
 						deps.settings(),
 						deps.context,
 					);
-					// seeding an open PR already queues a full review: routing the command too would queue a second one.
-					// A redelivery re-routes the same seed key (an inbox duplicate), so this stays one review.
-					if (!p.draft) {
-						await gh.addReaction(owner, repo, event.commentId, "eyes", on).catch(() => undefined);
-						return c.json({ ok: true, seeded: true }, 202);
-					}
+					// the seed queued an `opened` review; the command below then promotes that pending review (priority,
+					// full, AI on) instead of adding a second one
 				}
 			}
 		}

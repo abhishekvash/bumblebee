@@ -15,7 +15,7 @@ import { untrusted } from "../../agents/prompts.ts";
 import { bindReviewer, unbindReviewer } from "../../agents/tools.ts";
 import type { Command } from "../../github/events.ts";
 import { redactSecrets } from "../../review/redact.ts";
-import { parseFps, runMarker } from "../../review/render.ts";
+import { clean, parseFps, runMarker } from "../../review/render.ts";
 import { services } from "../../runtime.ts";
 import { LedgerDoc, type PendingAsk, type PrKey, PrStateDoc, parsePrKey, RepoStateDoc, SlotsDoc } from "../docs.ts";
 import { commitValue } from "../util.ts";
@@ -101,7 +101,8 @@ async function act(task: { input: ReplyInput }, runtime: RT, context: Context): 
 			} else await runtime.memo("answering", true, context);
 			// model answers and quoted user text can repeat a credential: redact, and neutralize marker look-alikes so
 			// only our own run marker parses
-			const text = (t: string) => redactSecrets(t).replace(/<!--\s*bb:/g, "<!-- bb\u200b:");
+			// also no ```suggestion fences: a one-click change in a reply is never intended
+			const text = clean;
 			if (ask.threadCommentId !== null)
 				await gh.replyToComment(owner, repo, number, ask.threadCommentId, `${text(body)}\n${runMarker(runId)}`);
 			else

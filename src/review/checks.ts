@@ -164,9 +164,11 @@ export async function runChecks(
 					const k = hitKey(h);
 					const preexisting = (baseKeys.get(k) ?? 0) > 0;
 					if (preexisting) baseKeys.set(k, baseKeys.get(k)! - 1);
-					// identical hits in one file are distinct occurrences (a waiver of one must not cover a new copy)
-					const n = (occurrences.get(k) ?? 0) + 1;
-					occurrences.set(k, n);
+					// identical hits in one file are distinct occurrences (a waiver of one must not cover a new copy);
+					// numbered by the whole line (the anchor), so hits on different lines keep stable fingerprints
+					const lineKey = `${h.ruleId ?? ""}|${h.file}|${h.lines.replace(/\s+/g, " ").trim()}`;
+					const n = (occurrences.get(lineKey) ?? 0) + 1;
+					occurrences.set(lineKey, n);
 					out.findings.push({
 						origin,
 						rule: check.name,

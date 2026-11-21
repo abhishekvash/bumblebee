@@ -179,7 +179,7 @@ async function runOcr(
 	});
 	a.signal?.throwIfAborted();
 	// OCR's own status and error text only: review comments in the JSON can mention "rate limit" about the code
-	const LIMIT = /usage limit|rate limit|quota|429/i;
+	const LIMIT = /usage limit|rate limit|quota|\b429\b/i;
 	let limited = LIMIT.test(r.stderr);
 	const fail = (why: string) => ({
 		status: "failed" as const,

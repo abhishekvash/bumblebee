@@ -64,11 +64,13 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 	// RetryLater sleep or a crash) would get the old failure back without calling the model, report it again and open
 	// a fresh cooldown, forever. Each settled failure bumps a durable round, which is part of every key below; only
 	// an interrupted or successful request is ever reused.
-	const roundKey = `sub:${spec.key}:round`;
-	let round = (await runtime.memo<number>(roundKey, context)) ?? 0;
+	// memos are write-once, so each failed round gets its own marker key; the current round is the first one without
+	const failedKey = (n: number) => `sub:${spec.key}:failed:${n}`;
+	let round = 0;
+	while (await runtime.memo<boolean>(failedKey(round), context)) round++;
 	const settledFailure = async () => {
+		await runtime.memo(failedKey(round), true, context);
 		round++;
-		await runtime.memo(roundKey, round, context);
 	};
 	// a rerun (phase rerun after a sleep or crash) of a subagent that already finished gets its result back as is:
 	// no admission pick (it could be cooling down now), no slot, no second charge to the daily budget

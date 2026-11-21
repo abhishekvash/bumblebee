@@ -29,7 +29,7 @@ const unmark = (text: string) => text.replace(/<!--\s*bb:/g, "<!-- bb\u200b:");
  */
 const unsuggest = (text: string) => text.replace(/^(\s*(?:`{3,}|~{3,}))\s*suggestion\b/gim, "$1diff");
 /** Published text from models, quotes or tools: redact credentials and neutralize markers and suggestion fences. */
-const clean = (text: string) => unsuggest(unmark(redactSecrets(text)));
+export const clean = (text: string) => unsuggest(unmark(redactSecrets(text)));
 
 const ICON: Record<string, string> = { critical: "🔴", high: "🟠", medium: "🟡", low: "🔵", info: "⚪" };
 const MAX_SUMMARY = 60_000;

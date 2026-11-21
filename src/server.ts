@@ -94,7 +94,8 @@ export async function startServer(config: Config): Promise<void> {
 		throw new Error('BB_BOT_LOGIN="*" is for dry runs only: the server would treat every author as the bot');
 	mkdirSync(config.BB_DATA_DIR, { recursive: true });
 	// one server per data directory: pi-durable has no cross-process locking, and the socket helpers unlink live paths
-	acquireInstanceLock(join(config.BB_DATA_DIR, "run", "server.lock"));
+	// a new name: an older version left a PID file at `server.lock`, which isn't a SQLite file
+	acquireInstanceLock(join(config.BB_DATA_DIR, "run", "server.lock.db"));
 	for (const dir of [
 		config.BB_DATA_DIR,
 		config.paths.mirrors,
