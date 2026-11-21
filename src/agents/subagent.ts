@@ -60,6 +60,14 @@ type AnyRuntime = TaskRuntime<any, any, any, any>;
 export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, context: Context): Promise<SubagentResult> {
 	const { admission, log, dryRun } = services();
 	const tried = new Set<string>();
+	const used = new Set<string>();
+	let lastError = "";
+	// a transient failure (5xx, reset, timeout) retries the SAME provider after a short backoff: excluding it would
+	// fall through to the paid fallback, or end as "no providers configured" on a one-provider chain
+	const retrySame = async (provider: string, attempt: number) => {
+		tried.delete(provider);
+		await sleep(2000 * (attempt + 1), undefined, { signal: runtime.signal });
+	};
 	// A request that SETTLED as a failure must not be replayed: its requestId is idempotent, so a rerun (after a
 	// RetryLater sleep or a crash) would get the old failure back without calling the model, report it again and open
 	// a fresh cooldown, forever. Each settled failure bumps a durable round, which is part of every key below; only
@@ -104,6 +112,7 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 		}
 		const { model, fallback, thinking } = pick;
 		tried.add(model.provider);
+		used.add(model.provider);
 		// durable conversation id per (key, attempt, route): a rerun after a crash reuses it only when admission picked
 		// the same provider and model again, so the conversation always runs on the route that was admitted
 		const route = `${model.provider}/${model.modelId}`;
@@ -199,22 +208,39 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 					conversationId,
 				});
 			await settledFailure();
+			lastError = `${route}: ${reason} ${detail}`;
+			if (kind === "transient") {
+				await retrySame(model.provider, attempt);
+				continue;
+			}
 			if (kind === "rate_limit" || kind === "billing" || kind === "auth" || reason === "model_error") continue;
 			return { status: "failed", detail: `${model.provider}/${model.modelId}: ${reason} ${detail}` };
 		} catch (e) {
 			const msg = e instanceof Error ? e.message : String(e);
 			if (runtime.signal.aborted) throw e;
-			// the circuit opened while this call queued: pick again (it reports the cooldown when nothing else is usable)
-			if (e instanceof ProviderCooling) continue;
+			// the circuit opened while this call queued, so the provider never ran: pick again without excluding it (pick
+			// reports the cooldown when nothing else is usable)
+			if (e instanceof ProviderCooling) {
+				tried.delete(model.provider);
+				continue;
+			}
 			const kind = admission.report(model.provider, { ok: false, message: msg });
 			log.warn({ key: spec.key, provider: model.provider, kind, msg }, "subagent error");
-			if (kind === "rate_limit" || kind === "billing" || kind === "auth" || kind === "transient") continue;
+			lastError = `${route}: ${msg.slice(0, 300)}`;
+			if (kind === "transient") {
+				await retrySame(model.provider, attempt);
+				continue;
+			}
+			if (kind === "rate_limit" || kind === "billing" || kind === "auth") continue;
 			return { status: "failed", detail: msg };
 		} finally {
 			unbindReviewer(conversationId);
 		}
 	}
-	return { status: "unavailable", detail: `all providers failed: ${[...tried].join(", ")}` };
+	return {
+		status: "unavailable",
+		detail: `all attempts failed (${[...used].join(", ")})${lastError ? `; last: ${lastError}` : ""}`,
+	};
 }
 
 /**
