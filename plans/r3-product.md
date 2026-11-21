@@ -609,3 +609,22 @@ Each step ends with `npx tsc --noEmit` and `npx biome check src` clean, then a s
    Commit.
 10. [ ] Update `HANDOFF.md` with one short "Round 3 product changes" note: new summary layout, check-run tiers, and
     `exclude` docs. Final `tsc` and `biome`. Report with `worker_done`.
+
+## Implementation notes (phase 2)
+
+Decisions confirmed by the user: Worth a look stays collapsed; unverified OCR never reaches the PR (a warning points
+to the check run when the verifier failed); area renaming is done after all (see below).
+
+Deviations from the plan:
+- **Area names (#5, added).** `planAreas` gives areas that share a name (one big directory split in several) a
+  readable unique name: the shared name plus its two biggest subdirectories or files, e.g. `src (review, agents)`;
+  `#n` only if that still collides.
+- **Suggestion fragment check.** A trailing line comment is ignored when reading the range's last character, and a
+  range ending in `;` also accepts a replacement ending in `}` (a block statement). Without these, A7 slipped through
+  (its line ends in a comment) and a correct `if (x) { … }` rewrite was rejected.
+- **`SummaryInput`** lost `summaryOnly` and `hidden`: Fix before merge comes from the ledger, and "below threshold"
+  is no longer shown.
+- **`excludeHint`** lives in `agents/prompts.ts` (shared by the verifier and hunter).
+- **Check run order.** Fix-before-merge overflow, Worth-a-look overflow, minor, not checked, refuted, design and
+  fixed overflow. With hundreds of inline findings the check run's own 60k line cap can drop the later sections
+  ("…N more line(s) omitted"); that is the documented last resort.
