@@ -1,6 +1,6 @@
 /**
  * Process-wide services that task code needs but can't carry in JSON task input: GitHub access, workspace,
- * scanner settings, model tiers. Set once at boot (server or dry-run) before the Harness resumes.
+ * scanner settings, model tiers. Set once at boot before the Harness resumes.
  */
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,8 +22,6 @@ export type Services = {
 	readonly github: (installationId: number) => GitHubPort;
 	readonly botLogin: string;
 	readonly settings: { readonly maxReviews: number; readonly paused: boolean; readonly debounceMs: number };
-	/** Dry-run: capture what would be published instead of writing to GitHub. */
-	readonly dryRun?: { readonly showPrompt: boolean; readonly sink: (event: string, data: unknown) => void };
 };
 
 let current: Services | undefined;

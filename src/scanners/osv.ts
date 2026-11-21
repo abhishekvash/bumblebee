@@ -7,8 +7,8 @@
  */
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
+import type { Finding } from "../core/finding.ts";
 import { git } from "../git/workspace.ts";
-import type { Finding } from "../review/finding.ts";
 import { removeTree, toolDir } from "../tooluser.ts";
 import { cvssToSeverity, POLICIES } from "./policy.ts";
 import { exec, type ScanContext, type Scanner, type ScanResult, tail } from "./types.ts";

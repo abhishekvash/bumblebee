@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { existsSync, promises as fs, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { redactSecrets } from "../review/redact.ts";
+import { redactSecrets } from "../core/redact.ts";
 import { removeTree } from "../tooluser.ts";
 
 const run = promisify(execFile);

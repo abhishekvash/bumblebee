@@ -3,7 +3,7 @@
  * merge-base AND match their scanner's policy here. Bump POLICY_VERSION when this changes; it is printed in the
  * Check Run so reviewers can tell which policy judged a PR.
  */
-import type { Severity } from "../review/finding.ts";
+import type { Severity } from "../core/finding.ts";
 
 export const POLICY_VERSION = "2026-11-21.2";
 

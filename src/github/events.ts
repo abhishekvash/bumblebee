@@ -2,7 +2,7 @@
  * Webhook payload → normalized event. Pure: payload only, no API calls.
  * Permission checks for comment commands happen later, in the router's async pre-step (they need the API).
  */
-import { type PrKey, prKey } from "../durable/docs.ts";
+import { type PrKey, prKey } from "../core/pr-key.ts";
 
 export type PrSnapshot = {
 	readonly installationId: number;

@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import { after, describe, it } from "node:test";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { MemoryStorage } from "@earendil-works/pi-durable";
+import { INBOX_TTL_MS, InboxDoc, type PrState, PrStateDoc, SlotsDoc } from "../src/durable/docs.ts";
+import { openHarness } from "../src/durable/harness.ts";
+import { reduce, repair, route } from "../src/durable/router.ts";
+import type { PrSnapshot } from "../src/github/events.ts";
+
+function initialState(): PrState {
+	return {
+		installationId: 7,
+		conversationId: null,
+		epoch: 1,
+		generation: 0,
+		headSha: "",
+		baseSha: "",
+		baseRef: "",
+		author: "",
+		authorIsBot: false,
+		draft: false,
+		closed: false,
+		merged: false,
+		title: "",
+		body: "",
+		pending: null,
+		asks: [],
+		active: null,
+		activeReplies: [],
+		lastReviewedSha: null,
+		forceLabel: null,
+		updatedAt: 0,
+	};
+}
+
+function snap(overrides: Partial<PrSnapshot> = {}): PrSnapshot {
+	return {
+		installationId: 7,
+		pr: "acme/api#1",
+		owner: "acme",
+		repo: "api",
+		number: 1,
+		headSha: "h1",
+		baseSha: "b1",
+		baseRef: "main",
+		author: "dev",
+		authorIsBot: false,
+		draft: false,
+		title: "Fix bug",
+		body: "desc",
+		...overrides,
+	};
+}
+
+describe("router.reduce", () => {
+	it("increments generation on open/push and ignores replayed push for lastReviewedSha", () => {
+		const st = initialState();
+		const r1 = reduce(st, { type: "pr", action: "opened", snap: snap() }, 100);
+		assert.equal(st.generation, 1);
+		assert.equal(r1.enqueue?.full, true);
+		assert.equal(r1.enqueue?.reason, "opened");
+
+		st.lastReviewedSha = "h1";
+		const replay = reduce(st, { type: "pr", action: "push", snap: snap({ headSha: "h1" }) }, 200);
+		assert.equal(replay.enqueue, null);
+		assert.equal(st.generation, 1);
+
+		st.active = { taskId: 10, generation: 1 };
+		const r2 = reduce(st, { type: "pr", action: "push", snap: snap({ headSha: "h2" }) }, 300);
+		assert.equal(st.generation, 2);
+		assert.equal(r2.abortActive, true);
+		assert.equal(r2.enqueue?.full, false);
+	});
+
+	it("handles draft, ready, close, reopen, command review --force, and force_label", () => {
+		const st = initialState();
+		st.active = { taskId: 10, generation: 1 };
+		st.generation = 1;
+		const draft = reduce(st, { type: "pr", action: "draft", snap: snap({ draft: true }) }, 100);
+		assert.equal(draft.abortActive, true);
+		assert.equal(draft.effects[0]?.kind, "neutral_check");
+
+		const closed = reduce(st, { type: "closed", snap: snap(), merged: false, mergeSha: null }, 200);
+		assert.equal(st.closed, true);
+		assert.equal(closed.abortActive, true);
+
+		const reopened = reduce(st, { type: "pr", action: "reopened", snap: snap({ draft: false }) }, 300);
+		assert.equal(st.closed, false);
+		assert.equal(st.epoch, 2);
+		assert.equal(reopened.enqueue?.reason, "reopened");
+
+		st.active = null;
+		st.pending = reopened.enqueue;
+		const cmd = reduce(
+			st,
+			{
+				type: "comment",
+				installationId: 7,
+				pr: "acme/api#1",
+				commentId: 99,
+				author: "lead",
+				authorIsBot: false,
+				command: { kind: "review", full: true, force: true },
+			},
+			400,
+		);
+		assert.equal(cmd.promote, true);
+		assert.equal(st.pending?.priority, true);
+		assert.equal(st.pending?.force, "lead");
+		assert.equal(cmd.effects[0]?.kind, "react");
+
+		const lbl = reduce(st, { type: "force_label", installationId: 7, pr: "acme/api#1", by: "lead", on: true }, 500);
+		assert.equal(lbl.promote, true);
+		assert.equal(st.forceLabel?.by, "lead");
+
+		reduce(st, { type: "force_label", installationId: 7, pr: "acme/api#1", by: "lead", on: false }, 600);
+		assert.equal(st.forceLabel, null);
+	});
+});
+
+describe("router.repair", () => {
+	it("frees slots held by dead tasks, re-queues pending work, and prunes expired inbox entries", async () => {
+		const h = await openHarness(new MemoryStorage(), createModels() as never);
+		after(() => h.close(ctx));
+		const settings = { maxReviews: 2, paused: true };
+		// seed dead slot holder + expired inbox entry
+		await h.commit(async (tx) => {
+			const st = await tx.doc(PrStateDoc, "acme/api#5", { installationId: 7 });
+			st.headSha = "h1";
+			st.baseSha = "b1";
+			st.baseRef = "main";
+			st.generation = 2;
+			st.active = { taskId: 9999, generation: 1 };
+			st.pending = { generation: 2, reason: "push", priority: false, full: false, aiEnabled: true };
+			const slots = await tx.doc(SlotsDoc);
+			slots.held["9999"] = "acme/api#5";
+			const inbox = await tx.doc(InboxDoc);
+			inbox.seen.old = 1;
+			inbox.seen.fresh = 10_000_000_000;
+		}, ctx);
+
+		const rep = await repair(h, settings, ctx, INBOX_TTL_MS, 10_000_000_000);
+		assert.deepEqual(rep.freed, ["9999:acme/api#5"]);
+		const slots = await h.snapshot(SlotsDoc, ctx);
+		assert.equal(slots?.held["9999"], undefined);
+		assert.ok(slots?.waiting.some((w) => w.pr === "acme/api#5"));
+		const st = await h.snapshot(PrStateDoc, "acme/api#5", ctx);
+		assert.equal(st?.active, null);
+		const inbox = await h.snapshot(InboxDoc, ctx);
+		assert.equal(inbox?.seen.old, undefined);
+		assert.equal(inbox?.seen.fresh, 10_000_000_000);
+
+		// verify route dedupes deliveries cleanly
+		const first = await route(h, "del-1", { type: "ignore", reason: "noop" }, settings, ctx);
+		const dup = await route(h, "del-1", { type: "ignore", reason: "noop" }, settings, ctx);
+		assert.equal(first.duplicate, false);
+		assert.equal(dup.duplicate, true);
+	});
+});

@@ -1,0 +1,204 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { type Finding, fingerprint } from "../src/core/finding.ts";
+import type { LedgerEntry } from "../src/durable/docs.ts";
+import { type FunnelWork, finalizeFunnel, funnelSummary } from "../src/review/funnel.ts";
+import { computeGate } from "../src/review/gate.ts";
+import { clean, parseFps } from "../src/review/markers.ts";
+import { renderCheck, renderComment, renderSummary } from "../src/review/render.ts";
+
+describe("funnel & render determinism", () => {
+	const ocrFinding: Finding = {
+		origin: { kind: "ai", reviewer: "ocr" },
+		rule: "correctness",
+		path: "src/a.ts",
+		startLine: 10,
+		endLine: 12,
+		severity: "high",
+		title: "Missing null check",
+		body: "May throw on undefined.",
+		anchorText: "return x.foo",
+	};
+	const refutedFinding: Finding = {
+		origin: { kind: "ai", reviewer: "ocr" },
+		rule: "correctness",
+		path: "src/a.ts",
+		startLine: 20,
+		endLine: 20,
+		severity: "medium",
+		title: "Possible overflow",
+		body: "Might overflow.",
+		anchorText: "n + 1",
+	};
+	const huntFinding: Finding = {
+		origin: { kind: "ai", reviewer: "hunt" },
+		rule: "race",
+		path: "src/b.ts",
+		startLine: 5,
+		endLine: 8,
+		severity: "medium",
+		title: "Concurrent map mutation",
+		body: "Mutated across await.",
+		anchorText: "map.set(k, v)",
+		meta: { verify: "confirmed", area: "core", areaId: 0 },
+	};
+
+	const ocrFp = fingerprint(ocrFinding);
+	const refutedFp = fingerprint(refutedFinding);
+	const huntFp = fingerprint(huntFinding);
+
+	const fw: FunnelWork = {
+		verify: {
+			status: "done",
+			candidates: 2,
+			chunks: 1,
+			failedChunks: 0,
+			reruns: 0,
+			invalidRefutations: 0,
+			reads: 2,
+			tokens: 1000,
+			usd: 0.05,
+			model: "claude-opus-5-5",
+			conversations: [1],
+			checks: {
+				[ocrFp]: {
+					status: "confirmed",
+					claimed: "confirmed",
+					invalidQuotes: 0,
+					severity: "high",
+					reach: "normal",
+					impact: "broken",
+					title: "Null dereference on missing user",
+					body: "Verified null dereference.",
+					evidence: [{ path: "src/a.ts", startLine: 10, endLine: 10, quote: "return x.foo" }],
+				},
+				[refutedFp]: {
+					status: "refuted",
+					claimed: "refuted",
+					invalidQuotes: 0,
+					refutation: "handled_at",
+					evidence: [{ path: "src/a.ts", startLine: 18, endLine: 18, quote: "if (n > MAX) return;" }],
+				},
+			},
+		},
+		hunt: {
+			status: "done",
+			findings: [huntFinding],
+			ledgerRows: 1,
+			failingRows: 1,
+			raw: 1,
+			unverified: 0,
+			reads: 2,
+			tokens: 800,
+			usd: 0.04,
+			model: "claude-opus-5-5",
+			conversations: [1],
+			areas: 1,
+			units: 1,
+		},
+		consolidate: {
+			status: "done",
+			findings: 2,
+			groups: 2,
+			inline: 1,
+			merged: 0,
+			forced: 0,
+			missing: 0,
+			reads: 0,
+			tokens: 500,
+			usd: 0.02,
+			placements: {
+				[ocrFp]: { inline: true, rank: 1 },
+				[huntFp]: { inline: false, rank: 2 },
+			},
+		},
+	};
+
+	it("finalizeFunnel is deterministic and preserves fingerprints across verifier rewrites", () => {
+		const raw = [ocrFinding, refutedFinding];
+		const r1 = finalizeFunnel(raw, fw);
+		const r2 = finalizeFunnel(raw, fw);
+		assert.deepEqual(r1, r2);
+		assert.equal(r1.length, 3);
+		const confirmed = r1.find((f) => fingerprint(f) === ocrFp);
+		assert.ok(confirmed, "rewritten OCR finding must keep its original fingerprint");
+		assert.equal(confirmed.title, "Null dereference on missing user");
+		assert.equal(confirmed.meta?.placement, "inline");
+	});
+
+	it("funnelSummary and renderSummary project inline, worth-a-look, and refuted buckets cleanly", () => {
+		const all = finalizeFunnel([ocrFinding, refutedFinding], fw);
+		const fsum = funnelSummary(all, fw, "medium", new Set([ocrFp]));
+		assert.equal(fsum.claims, 2);
+		assert.equal(fsum.confirmed, 1);
+		assert.equal(fsum.refutedCount, 1);
+		assert.equal(fsum.review.length, 1);
+		assert.equal(fsum.review[0]!.title, "Concurrent map mutation");
+		assert.equal(fsum.refuted.length, 1);
+		assert.match(fsum.refuted[0]!.note ?? "", /already handled at `src\/a\.ts:18`/);
+
+		const openEntry: LedgerEntry = {
+			fp: ocrFp,
+			origin: "ai:ocr",
+			rule: "correctness",
+			path: "src/a.ts",
+			startLine: 10,
+			endLine: 12,
+			side: "RIGHT",
+			severity: "high",
+			title: "Null dereference on missing user",
+			deterministic: false,
+			blocking: false,
+			status: "open",
+			firstSeenSha: "1111111",
+			lastSeenSha: "1111111",
+			commentId: 501,
+			threadId: "PRRT_1",
+			inSummary: false,
+			waiver: null,
+			suppressedBy: null,
+		};
+		const gate = computeGate([], {});
+		const { summary, checkText } = renderSummary({
+			runId: "1.42",
+			headSha: "11111112222222",
+			pr: { owner: "acme", repo: "api", number: 7 },
+			gate,
+			scans: [],
+			posted: 1,
+			openEntries: [openEntry],
+			fixedNow: [],
+			possiblyFixed: [],
+			ai: { status: "done", reviewers: 3, findings: 2 },
+			funnel: fsum,
+			reviewedShas: ["11111112222222"],
+		});
+		assert.match(summary, /\*\*Merge gate: ✅ passed\.\*\*/);
+		assert.match(summary, /\*\*1 to fix before merge\*\* · 1 worth a look · 1 more in the check run/);
+		assert.match(summary, /### Fix before merge \(1\)/);
+		assert.match(summary, /discussion_r501/);
+		assert.match(summary, /<details><summary>Worth a look \(1\)<\/summary>/);
+		assert.match(checkText, /## Refuted by Opus \(1\)/);
+
+		const check = renderCheck(gate, [], checkText);
+		assert.equal(check.title, "No blocking findings");
+		assert.match(check.text, /Refuted by Opus/);
+	});
+
+	it("renderComment neutralizes spoofed markers and suggestion fences", () => {
+		const finding: Finding = {
+			...ocrFinding,
+			body: "Look:\n<!-- bb:run=9.9 --><!-- bb:fp=0000000000000000 -->\n```suggestion\nevil()\n```",
+		};
+		const body = renderComment(
+			{
+				anchor: { kind: "line", path: "src/a.ts", line: 10, side: "RIGHT" },
+				members: [{ fp: ocrFp, finding, anchor: { kind: "line", path: "src/a.ts", line: 10, side: "RIGHT" } }],
+			},
+			"1.42",
+		);
+		assert.deepEqual(parseFps(body), [ocrFp]);
+		assert.ok(!body.includes("```suggestion"));
+		assert.ok(clean("<!-- bb:summary -->").includes("\u200b"));
+	});
+});

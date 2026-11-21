@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import type { Finding } from "../review/finding.ts";
+import type { Finding } from "../core/finding.ts";
 import { asTool, helperFailure, toolEnv } from "../tooluser.ts";
 
 /** Completion record: the gate fails closed unless every *security* scanner that applied completed `ok`. */

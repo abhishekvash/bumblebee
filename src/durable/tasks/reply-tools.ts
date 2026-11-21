@@ -2,6 +2,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { type ConversationId, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { bool, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
 import { grepTool, listFilesTool, readFileTool } from "../../agents/tools.ts";
+import type { AnyRuntime } from "../util.ts";
 
 export type ReplyOutcome = {
 	answer: string;
@@ -29,8 +30,7 @@ const CLASSIFICATIONS = new Set(["agree", "false_positive", "wont_fix", "questio
  * submission already completed and the tool (which fills the in-memory sink) does not run again.
  */
 export async function recoverReply(
-	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
-	runtime: any,
+	runtime: AnyRuntime,
 	convId: ConversationId,
 	context: Context,
 ): Promise<ReplyOutcome | undefined> {

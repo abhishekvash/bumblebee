@@ -1,8 +1,7 @@
 /**
  * GitHub access behind one small interface, so the review pipeline can run against:
  *   - a GitHub App installation (production),
- *   - a personal token (`--dry-run` reads, spikes),
- *   - a recording fake (dry-run publishing, tests).
+ *   - an in-memory fake (tests).
  */
 import { Octokit as Core } from "@octokit/core";
 import { paginateGraphQL } from "@octokit/plugin-paginate-graphql";
@@ -378,9 +377,4 @@ export function toPull(p: any): PullInfo {
 				}
 			: {}),
 	};
-}
-
-/** Token-auth port (dry-run / local). */
-export function tokenPort(token: string): OctokitPort {
-	return new OctokitPort(new Octokit({ auth: token }), async () => token);
 }

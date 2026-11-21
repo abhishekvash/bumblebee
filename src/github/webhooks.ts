@@ -7,7 +7,8 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import type { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
-import { PrStateDoc, parsePrKey } from "../durable/docs.ts";
+import { parsePrKey } from "../core/pr-key.ts";
+import { PrStateDoc } from "../durable/docs.ts";
 import { applyAborts, type Effect, type RouteSettings, route } from "../durable/router.ts";
 import type { Log } from "../log.ts";
 import type { GitHubApp } from "./app.ts";
@@ -24,7 +25,6 @@ export type WebhookDeps = {
 	botLogin: string;
 	log: Log;
 	context: Context;
-	onEffect?: (e: Effect) => void;
 };
 
 export function mountWebhooks(http: Hono, deps: WebhookDeps): void {
@@ -140,7 +140,7 @@ export function mountWebhooks(http: Hono, deps: WebhookDeps): void {
 		void (async () => {
 			await applyAborts(deps.harness, outcome.abort, deps.context);
 			for (const e of outcome.effects)
-				await runEffect(deps, e).catch((err) =>
+				await runEffect(deps.app, deps.harness, deps.context, e).catch((err) =>
 					log.warn({ err: (err as Error).message, effect: e.kind }, "effect failed"),
 				);
 		})();
@@ -148,13 +148,13 @@ export function mountWebhooks(http: Hono, deps: WebhookDeps): void {
 	});
 }
 
-/** Draft-check writes, serialized per PR so concurrent deliveries can't both miss the lookup and create twice. */
-async function runEffect(deps: WebhookDeps, e: Effect): Promise<void> {
-	if (e.kind === "neutral_check") await postDraftCheck(deps.app, deps.harness, deps.context, e);
+/** Post-commit route effects (GitHub API writes that need no durable state). */
+export async function runEffect(app: GitHubApp, harness: Harness, context: Context, e: Effect): Promise<void> {
+	if (e.kind === "neutral_check") await postDraftCheck(app, harness, context, e);
 	else if (e.kind === "react") {
 		const { owner, repo } = parsePrKey(e.pr);
-		await deps.app.installation(e.installationId).addReaction(owner, repo, e.commentId, e.reaction, e.on);
-	} else deps.onEffect?.(e);
+		await app.installation(e.installationId).addReaction(owner, repo, e.commentId, e.reaction, e.on);
+	}
 }
 
 /**

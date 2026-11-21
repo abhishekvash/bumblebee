@@ -7,7 +7,7 @@
  */
 import { existsSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { redactSecrets } from "../review/redact.ts";
+import { redactSecrets } from "../core/redact.ts";
 import { removeTree, toolDir } from "../tooluser.ts";
 import { OPT_IN_SCANNERS } from "./advisory.ts";
 import { betterleaks } from "./betterleaks.ts";

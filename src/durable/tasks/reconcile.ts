@@ -10,10 +10,7 @@
  * BB_RECONCILE_MS applies after a restart.
  */
 import { defineTask, type Tx } from "@earendil-works/pi-durable";
-import type { PrSnapshot } from "../../github/events.ts";
-import { isBotUser } from "../../github/events.ts";
 import { services } from "../../runtime.ts";
-import { CatalogDoc, INBOX_TTL_MS, PrStateDoc, prKey } from "../docs.ts";
 
 type Checkpoint = { phase: "sleep" } | { phase: "pass" };
 
@@ -47,6 +44,3 @@ export let reconcileHooks: ReconcileHooks | undefined;
 export function setReconcileHooks(h: ReconcileHooks): void {
 	reconcileHooks = h;
 }
-
-export type { PrSnapshot };
-export { CatalogDoc, INBOX_TTL_MS, isBotUser, PrStateDoc, prKey };

@@ -9,14 +9,18 @@ import type { Context } from "@earendil-works/chord/context";
 import { defineDocFamily, defineTask, type Tx } from "@earendil-works/pi-durable";
 import { RetryLater, settleAll } from "../../agents/subagent.ts";
 import { matchesAny } from "../../config/repo-config.ts";
+import { fingerprint } from "../../core/finding.ts";
+import { type PrKey, parsePrKey } from "../../core/pr-key.ts";
+import { redactSecrets } from "../../core/redact.ts";
+import { showFile } from "../../git/workspace.ts";
 import { AnchorMap, toReviewComment } from "../../github/diff.ts";
 import { FORCE_LABEL } from "../../github/events.ts";
 import { checkExternalId, outboxKey, Publisher } from "../../github/outbox.ts";
 import { limitTask, unlimitTask } from "../../models/task-limit.ts";
-import { type Aggregated, aggregate } from "../../review/aggregate.ts";
+import { type Aggregated, aggregate, type CommentGroup } from "../../review/aggregate.ts";
 import type { ChecksOutcome } from "../../review/checks.ts";
 import { type Coverage, planCoverage } from "../../review/coverage.ts";
-import { fingerprint, isDeterministic, originKey } from "../../review/finding.ts";
+import { type DesignOutcome, runDesignCheck } from "../../review/design/task.ts";
 import {
 	claimsFor,
 	consolidateStage,
@@ -29,22 +33,15 @@ import {
 	verifyStage,
 } from "../../review/funnel.ts";
 import { computeGate, type GateResult } from "../../review/gate.ts";
+import { mergeConcurrentLedger, reconcileLedger } from "../../review/ledger.ts";
 import { type AiOutcome, type Prepared, prepare, runChecks, scan, scratchFor } from "../../review/pipeline.ts";
 import { estimate } from "../../review/plan.ts";
-import { redactSecrets } from "../../review/redact.ts";
 import { renderCheck, renderComment, renderSummary, type SizeNote } from "../../review/render.ts";
 import { ROOT, services } from "../../runtime.ts";
 import type { ScanResult } from "../../scanners/types.ts";
-import {
-	LedgerDoc,
-	type LedgerEntry,
-	OutboxDoc,
-	type PrKey,
-	PrStateDoc,
-	parsePrKey,
-	type ReviewReason,
-} from "../docs.ts";
-import { releaseSlot } from "../router.ts";
+import { LedgerDoc, type LedgerEntry, OutboxDoc, PrStateDoc, type ReviewReason } from "../docs.ts";
+import { releaseSlot } from "../slots.ts";
+import type { AnyRuntime } from "../util.ts";
 
 export type ReviewInput = {
 	pr: PrKey;
@@ -72,14 +69,7 @@ type Work = {
 	scans: ScanResult[] | null;
 	ai: AiOutcome | null;
 	checks: ChecksOutcome | null;
-	design: {
-		status: "done" | "skipped" | "degraded" | "failed" | "disabled";
-		markdown?: string;
-		detail?: string;
-		findings: AiOutcome["findings"];
-		/** Per plan unit index: read, or the failure. */
-		unitReads?: Record<number, { done: true } | { failed: string }>;
-	} | null;
+	design: DesignOutcome | null;
 	funnel: FunnelWork | null;
 	conclusion: string | null;
 	posted: number;
@@ -114,13 +104,11 @@ const WorkDoc = defineDocFamily<{ json: string }, null>({
 	checkpointWhen: () => true,
 });
 
-// biome-ignore lint/suspicious/noExplicitAny: runtime generics
-type RT = any;
-async function work(runtime: RT, context: Context): Promise<Work | undefined> {
+async function work(runtime: AnyRuntime, context: Context): Promise<Work | undefined> {
 	const d = (await runtime.snapshot(WorkDoc, runtime.taskId, "w", context)) as { json: string } | undefined;
 	return d ? (JSON.parse(d.json) as Work) : undefined;
 }
-async function saveWork(runtime: RT, context: Context, next: Phase, patch: (w: Work) => void): Promise<void> {
+async function saveWork(runtime: AnyRuntime, context: Context, next: Phase, patch: (w: Work) => void): Promise<void> {
 	await runtime.commit(async (tx: Tx) => {
 		const d = await tx.doc(WorkDoc, runtime.taskId, "w", null);
 		const w = JSON.parse(d.json) as Work;
@@ -135,7 +123,7 @@ async function saveWork(runtime: RT, context: Context, next: Phase, patch: (w: W
  * the `ai` phase (restart, or `RetryLater` from a later stage) that reuses a finished durable turn would see none of
  * them; storing the stage's output keeps it. Failed outcomes are not stored, so they are retried.
  */
-async function stage<T>(runtime: RT, name: string, context: Context, run: () => Promise<T>): Promise<T> {
+async function stage<T>(runtime: AnyRuntime, name: string, context: Context, run: () => Promise<T>): Promise<T> {
 	const d = (await runtime.snapshot(WorkDoc, runtime.taskId, `stage:${name}`, context)) as { json: string } | undefined;
 	const prev = d ? (JSON.parse(d.json) as { done?: T }) : undefined;
 	if (prev && "done" in prev) return prev.done as T;
@@ -149,7 +137,7 @@ async function stage<T>(runtime: RT, name: string, context: Context, run: () => 
 	return out;
 }
 
-async function superseded(runtime: RT, input: ReviewInput, context: Context): Promise<boolean> {
+async function superseded(runtime: AnyRuntime, input: ReviewInput, context: Context): Promise<boolean> {
 	const st = await runtime.snapshot(PrStateDoc, input.pr, context);
 	const yes = !st || st.closed || st.draft || st.generation !== input.generation || st.epoch !== input.epoch;
 	if (yes)
@@ -168,89 +156,32 @@ async function superseded(runtime: RT, input: ReviewInput, context: Context): Pr
  * Outbox key and Check Run external_id: stable across restarts of ONE task, distinct for a new task at the same
  * generation (manual re-review, check rerequest, post-waiver gate), which must create its own check and intents.
  */
-const runKeyFor = (runtime: RT, input: ReviewInput) => `${input.pr}:${input.generation}.${runtime.taskId}`;
-const runIdFor = (runtime: RT, input: ReviewInput) => `${input.generation}.${runtime.taskId}`;
+const runKeyFor = (runtime: AnyRuntime, input: ReviewInput) => `${input.pr}:${input.generation}.${runtime.taskId}`;
+const runIdFor = (runtime: AnyRuntime, input: ReviewInput) => `${input.generation}.${runtime.taskId}`;
 
-function publisherFor(runtime: RT, input: ReviewInput, context: Context): Publisher {
+function publisherFor(runtime: AnyRuntime, input: ReviewInput, context: Context): Publisher {
 	const s = services();
 	const { owner, repo, number } = parsePrKey(input.pr);
 	const runKey = runKeyFor(runtime, input);
 	return new Publisher({
-		gh: s.dryRun ? dryRunPort(s) : s.github(input.installationId),
+		gh: s.github(input.installationId),
 		owner,
 		repo,
 		number,
 		runKey,
 		runId: runIdFor(runtime, input),
-		commit: (change, ctx) =>
-			runtime.commit(async (tx: Tx) => {
-				await change(tx);
+		commit: async <T>(change: (tx: Tx) => T | Promise<T>, ctx: Context): Promise<T> => {
+			let value: T | undefined;
+			await runtime.commit(async (tx: Tx) => {
+				value = await change(tx);
 				return undefined;
-			}, ctx) as Promise<never>,
+			}, ctx);
+			return value as T;
+		},
 		snapshot: (key) => runtime.snapshot(OutboxDoc, key, context),
 		context,
-		botLogin: s.dryRun ? "*" : s.botLogin,
+		botLogin: s.botLogin,
 	});
-}
-
-// Dry run: reads go to the real repo via token port; writes are captured by the sink and echoed back on reads.
-function dryRunPort(s: ReturnType<typeof services>) {
-	const sink = s.dryRun!.sink;
-	let id = 1000;
-	const base = s.github(0);
-	const comments: {
-		id: number;
-		body: string;
-		user: string;
-		inReplyTo: number | null;
-		path: string;
-		line: number | null;
-	}[] = [];
-	const issueComments: { id: number; body: string; user: string }[] = [];
-	return {
-		token: () => base.token(),
-		pull: base.pull.bind(base),
-		listOpenPulls: base.listOpenPulls.bind(base),
-		permission: base.permission.bind(base),
-		createReview: async (
-			_o: string,
-			_r: string,
-			_n: number,
-			a: { comments: { path: string; line: number; body: string }[] },
-		) => {
-			sink("review", a);
-			for (const c of a.comments)
-				comments.push({ id: id++, body: c.body, user: "*", inReplyTo: null, path: c.path, line: c.line });
-			return { id: id++ };
-		},
-		listReviewComments: async () => comments,
-		listReviews: async () => [],
-		replyToComment: async (_o: string, _r: string, _n: number, c: number, b: string) => {
-			sink("reply", { to: c, body: b });
-			return { id: id++ };
-		},
-		listIssueComments: async () => issueComments,
-		createIssueComment: async (_o: string, _r: string, _n: number, b: string) => {
-			sink("summary", b);
-			const c = { id: id++, body: b, user: "*" };
-			issueComments.push(c);
-			return { id: c.id };
-		},
-		updateIssueComment: async (_o: string, _r: string, i: number, b: string) => {
-			sink("summary", b);
-			const c = issueComments.find((x) => x.id === i);
-			if (c) c.body = b;
-		},
-		addReaction: async () => undefined,
-		reviewThreads: async () => [],
-		resolveThread: async () => true,
-		createCheckRun: async (_o: string, _r: string, a: unknown) => {
-			sink("check.create", a);
-			return { id: id++ };
-		},
-		updateCheckRun: async (_o: string, _r: string, _i: number, a: unknown) => sink("check.update", a),
-		findCheckRun: async () => undefined,
-	};
 }
 
 /**
@@ -261,9 +192,9 @@ function dryRunPort(s: ReturnType<typeof services>) {
  */
 function guarded<P extends Phase>(
 	phase: P,
-	fn: (task: { input: ReviewInput }, runtime: RT, context: Context) => Promise<void>,
+	fn: (task: { input: ReviewInput }, runtime: AnyRuntime, context: Context) => Promise<void>,
 ) {
-	return async (task: { input: ReviewInput }, runtime: RT, context: Context): Promise<void> => {
+	return async (task: { input: ReviewInput }, runtime: AnyRuntime, context: Context): Promise<void> => {
 		try {
 			await fn(task, runtime, context);
 		} catch (e) {
@@ -296,42 +227,40 @@ function guarded<P extends Phase>(
 					title: "Bumblebee hit an internal error",
 					summary: `Phase \`${phase}\` failed (task ${runtime.taskId}; details are in the server log).\n\nRe-run the check or comment \`@bumblebee review\`.`,
 				};
-				if (!s.dryRun) {
-					const gh = s.github(task.input.installationId);
-					const checkRunId = await checkRunIdFor(runtime, task.input, w, context).catch(() => null);
-					if (checkRunId) await gh.updateCheckRun(owner, repo, checkRunId, failed).catch(() => undefined);
-					// failed before its check existed (e.g. in prepare): fail closed with a completed check of its own,
-					// under this run's external_id so a retry of this path finds it instead of adding another
-					else {
-						const ext = checkExternalId(runKeyFor(runtime, task.input), runIdFor(runtime, task.input));
-						if (!(await gh.findCheckRun(owner, repo, task.input.headSha, ext, "Bumblebee").catch(() => undefined)))
-							await gh
-								.createCheckRun(owner, repo, {
-									headSha: task.input.headSha,
-									externalId: ext,
-									name: "Bumblebee",
-									...failed,
-								})
-								.catch(() => undefined);
-					}
-					// the worktree path is deterministic: remove it even when `prepared` was never saved
-					const name = `pr${number}-g${task.input.generation}`;
-					await s.workspace
-						.remove(
-							w?.prepared
-								? { mirror: w.prepared.mirror, worktree: w.prepared.worktree }
-								: {
-										mirror: s.workspace.mirrorPath(`${owner}/${repo}`),
-										worktree: s.workspace.worktreePath(`${owner}/${repo}`, name),
-									},
-						)
-						.catch(() => undefined);
+				const gh = s.github(task.input.installationId);
+				const checkRunId = await checkRunIdFor(runtime, task.input, w, context).catch(() => null);
+				if (checkRunId) await gh.updateCheckRun(owner, repo, checkRunId, failed).catch(() => undefined);
+				// failed before its check existed (e.g. in prepare): fail closed with a completed check of its own,
+				// under this run's external_id so a retry of this path finds it instead of adding another
+				else {
+					const ext = checkExternalId(runKeyFor(runtime, task.input), runIdFor(runtime, task.input));
+					if (!(await gh.findCheckRun(owner, repo, task.input.headSha, ext, "Bumblebee").catch(() => undefined)))
+						await gh
+							.createCheckRun(owner, repo, {
+								headSha: task.input.headSha,
+								externalId: ext,
+								name: "Bumblebee",
+								...failed,
+							})
+							.catch(() => undefined);
 				}
+				// the worktree path is deterministic: remove it even when `prepared` was never saved
+				const name = `pr${number}-g${task.input.generation}`;
+				await s.workspace
+					.remove(
+						w?.prepared
+							? { mirror: w.prepared.mirror, worktree: w.prepared.worktree }
+							: {
+									mirror: s.workspace.mirrorPath(`${owner}/${repo}`),
+									worktree: s.workspace.worktreePath(`${owner}/${repo}`, name),
+								},
+					)
+					.catch(() => undefined);
 			} catch {
 				/* best effort */
 			}
 			await runtime.commit(async (tx: Tx) => {
-				await releaseSlot(tx, task.input.pr, runtime.taskId as number, services().settings);
+				await release(tx, task.input.pr, runtime.taskId as number);
 				return {
 					status: "terminal",
 					outcome: { status: "failed", error: { message: `${phase}: ${message.slice(0, 1000)}` } },
@@ -375,7 +304,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					if (cur.forceLabel?.at === st.forceLabel?.at) cur.forceLabel = null;
 				}, context);
 			}
-			const token = s.dryRun ? await gh.token().catch(() => undefined) : await gh.token();
+			const token = await gh.token();
 			const prepared = await prepare({
 				fullName: `${owner}/${repo}`,
 				cloneUrl: pull.cloneUrl,
@@ -389,6 +318,8 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				full: input.full,
 				...(st?.unreadPaths?.length ? { unreadPaths: st.unreadPaths } : {}),
 				...(token ? { token } : {}),
+				workspace: s.workspace,
+				atlasDir: s.config.paths.atlas,
 			});
 			const pub = publisherFor(runtime, input, context);
 			const checkRunId = prepared.base.config.enabled
@@ -417,7 +348,12 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 		scan: guarded("scan", async (task, runtime, context) => {
 			if (await superseded(runtime, task.input, context)) return finishSuperseded(runtime, task.input, context);
 			const w = (await work(runtime, context))!;
-			const scans = await scan(w.prepared as Prepared, scratchFor(w.prepared!.worktree, "scan"), runtime.signal);
+			const scans = await scan(
+				w.prepared as Prepared,
+				services().scanners,
+				scratchFor(w.prepared!.worktree, "scan"),
+				runtime.signal,
+			);
 			await saveWork(runtime, context, "ai", (x) => {
 				x.scans = scans;
 			});
@@ -606,30 +542,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			// 3. publish: inline comments → threads → resolve fixed → summary → check
 			const pub = publisherFor(runtime, input, context);
 			const runId = `${input.generation}.${runtime.taskId}`;
-			// the head text of each suggestion's lines, so a suggestion is offered only when it fits them
-			const { showFile } = await import("../../git/workspace.ts");
-			const blobs = new Map<string, Promise<string[] | undefined>>();
-			const headLines = (path: string) => {
-				if (!blobs.has(path))
-					blobs.set(
-						path,
-						showFile(p.mirror, p.headSha, path)
-							.then((t) => t?.split("\n"))
-							.catch(() => undefined),
-					);
-				return blobs.get(path)!;
-			};
-			const comments = await Promise.all(
-				agg.inline.map(async (g) => {
-					const f = g.members[0]!.finding;
-					const text = f.suggestion?.trim() && (f.side ?? "RIGHT") === "RIGHT" ? await headLines(f.path) : undefined;
-					const original = text?.slice(f.startLine - 1, f.endLine);
-					return {
-						fps: g.members.map((m) => m.fp),
-						comment: toReviewComment(g.anchor, renderComment(g, runId, original?.length ? original : undefined)),
-					};
-				}),
-			);
+			const comments = await prepareInlineComments(p, agg.inline, runId);
 			const { posted, rejected } = comments.length
 				? await pub.postComments(
 						input.headSha,
@@ -643,73 +556,28 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			// inline review (its commit SHA protects only the comments)
 			if (await superseded(runtime, input, context)) return finishSuperseded(runtime, input, context);
 			const { owner, repo, number } = parsePrKey(input.pr);
-			const gh = s.dryRun ? null : s.github(input.installationId);
+			const gh = s.github(input.installationId);
 			// threads are needed to resolve fixed findings, and to leave threads the developer resolved out of "Fix before
 			// merge" (any open finding with a comment); the latter is presentation only, so a failed read isn't fatal
 			const needThreads = posted.size > 0 || agg.fixed.length > 0;
 			const commented = Object.values(ledger).some((e) => e.status === "open" && e.commentId !== null);
-			const threads = !gh
-				? []
-				: needThreads
-					? await gh.reviewThreads(owner, repo, number)
-					: commented
-						? await gh.reviewThreads(owner, repo, number).catch(() => [])
-						: [];
+			const threads = needThreads
+				? await gh.reviewThreads(owner, repo, number)
+				: commented
+					? await gh.reviewThreads(owner, repo, number).catch(() => [])
+					: [];
 			const threadByComment = new Map(threads.map((t) => [t.firstCommentId, t]));
 
-			// ledger update (findings this run + fixes)
-			const nextLedger: Record<string, LedgerEntry> = { ...ledger };
-			for (const pl of agg.all) {
-				const f = pl.finding;
-				const prev = nextLedger[pl.fp];
-				const shownInSummary = agg.summaryOnly.some((x) => x.fp === pl.fp) || rejectedFps.has(pl.fp);
-				// a finding that comes back (was fixed) and is now summary-only has no live comment: its old thread is
-				// resolved, so it must be listed in the summary again rather than counted as "already commented"
-				const reopened = prev?.status === "fixed";
-				const commentId = posted.get(pl.fp) ?? (reopened && shownInSummary ? null : (prev?.commentId ?? null));
-				nextLedger[pl.fp] = {
-					fp: pl.fp,
-					origin: originKey(f.origin),
-					rule: f.rule,
-					path: f.path,
-					startLine: f.startLine,
-					endLine: f.endLine,
-					side: f.side ?? "RIGHT",
-					severity: f.severity,
-					title: f.title,
-					deterministic: isDeterministic(f),
-					blocking: !!f.blocking,
-					status: prev?.status === "waived" || prev?.status === "suppressed" ? prev.status : "open",
-					firstSeenSha: prev?.firstSeenSha ?? input.headSha,
-					lastSeenSha: input.headSha,
-					commentId,
-					threadId: commentId
-						? (threadByComment.get(commentId)?.id ?? prev?.threadId ?? null)
-						: reopened
-							? null
-							: (prev?.threadId ?? null),
-					inSummary: reopened ? shownInSummary : prev?.inSummary || shownInSummary,
-					waiver: prev?.waiver ?? null,
-					suppressedBy: prev?.suppressedBy ?? null,
-				};
-			}
-			const fixedNow: LedgerEntry[] = [];
-			for (const fp of agg.fixed) {
-				const e = nextLedger[fp];
-				if (!e) continue;
-				// never auto-resolve a thread with a human reply unless it agrees (plan §4)
-				const t = e.commentId ? threadByComment.get(e.commentId) : undefined;
-				const humanReplied = (t?.replies ?? []).some((r) => r.author !== s.botLogin);
-				const threadStillOpen = Object.values(nextLedger).some(
-					(o) => o.fp !== fp && o.threadId === e.threadId && o.status === "open" && !agg.fixed.includes(o.fp),
-				);
-				if (e.commentId && e.threadId && !humanReplied && !t?.isResolved && !threadStillOpen)
-					await pub.resolveFixed(fp, e.commentId, e.threadId, input.headSha);
-				nextLedger[fp] = { ...e, status: "fixed", lastSeenSha: input.headSha };
-				fixedNow.push(nextLedger[fp]!);
-			}
-			const possiblyFixed = agg.possiblyFixed.map((fp) => nextLedger[fp]).filter((e): e is LedgerEntry => !!e);
-			for (const e of possiblyFixed) nextLedger[e.fp] = { ...e, status: "unknown" };
+			const { nextLedger, fixedNow, possiblyFixed, resolveTargets } = reconcileLedger({
+				ledger,
+				agg,
+				headSha: input.headSha,
+				posted,
+				rejectedFps,
+				threadByComment,
+				botLogin: s.botLogin,
+			});
+			for (const r of resolveTargets) await pub.resolveFixed(r.fp, r.commentId, r.threadId, input.headSha);
 
 			const st = await runtime.snapshot(PrStateDoc, input.pr, context);
 			const reviewedShas = [...(st?.lastReviewedSha ? [st.lastReviewedSha] : []), input.headSha];
@@ -727,22 +595,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					.map((e) => e.fp),
 			);
 			const fsum = w.funnel ? funnelSummary(shownInLists, w.funnel, p.base.config.minSeverity, fixListed) : null;
-			const sk = w.size?.kind;
-			const sizeNote: SizeNote | undefined =
-				sk === "large" || sk === "refused" || sk === "forced"
-					? {
-							kind: sk,
-							units: p.plan.units.length,
-							lines: p.plan.totalLines,
-							estimate: sk === "forced" ? estimate(p.plan.units.length, 1) : p.plan.estimate,
-							...(p.plan.top ? { top: p.plan.top } : {}),
-							...(p.plan.deletedShare !== undefined ? { deletedShare: p.plan.deletedShare } : {}),
-							...(w.size?.forcedBy ? { forcedBy: w.size.forcedBy } : {}),
-							...(sk === "forced" && w.startedAt
-								? { actual: { minutes: (Date.now() - w.startedAt) / 60_000, usd } }
-								: {}),
-						}
-					: undefined;
+			const sizeNote = sizeNoteFor(w, p, usd);
 			const { summary, checkText } = renderSummary({
 				runId,
 				headSha: input.headSha,
@@ -796,31 +649,11 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				// merge into the CURRENT ledger: a waiver/suppression recorded by a reply while we were publishing
 				// wins over our snapshot (the waiver's own gate re-run then reflects it)
 				const ledgerDraft = await tx.doc(LedgerDoc, input.pr, null);
-				const current = ledgerDraft.entries;
-				const merged: Record<string, LedgerEntry> = { ...current };
-				for (const [fp, e] of Object.entries(nextLedger)) {
-					const cur = current[fp];
-					// a status change, or a new waiver/suppression record on an already waived/suppressed entry (a repeated
-					// waiver with a new reason), made while we were publishing
-					const was = ledger[fp];
-					const changedMeanwhile =
-						cur &&
-						(cur.status !== was?.status ||
-							cur.waiver?.at !== was?.waiver?.at ||
-							cur.suppressedBy !== was?.suppressedBy);
-					merged[fp] =
-						cur && changedMeanwhile && (cur.status === "waived" || cur.status === "suppressed")
-							? { ...e, status: cur.status, waiver: cur.waiver, suppressedBy: cur.suppressedBy }
-							: e;
-				}
-				ledgerDraft.entries = merged;
+				ledgerDraft.entries = mergeConcurrentLedger(ledgerDraft.entries, ledger, nextLedger);
 				const wd = await tx.doc(WorkDoc, runtime.taskId, "w", null);
 				const ww = JSON.parse(wd.json) as Work;
 				ww.conclusion = gate.conclusion;
 				ww.posted = posted.size;
-				// the AI review covered this head only if it ran: a failed review (or a failed Opus hunter in the funnel) must
-				// not advance lastReviewedSha, or the next push would review only its own delta and the missed files never
-				// get a look. A partial one does advance (most files were reviewed).
 				// paths no reviewer read are carried into the next incremental review (read whole, from the merge base),
 				// instead of holding lastReviewedSha back and re-reviewing the whole PR on every push
 				ww.unread = w.coverage?.unread ?? [];
@@ -833,7 +666,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			const input = task.input;
 			const w = await work(runtime, context);
 			const s = services();
-			if (w?.prepared && !s.dryRun)
+			if (w?.prepared)
 				await s.workspace.remove({ mirror: w.prepared.mirror, worktree: w.prepared.worktree }).catch(() => undefined);
 			await runtime.commit(async (tx: Tx) => {
 				const st = await tx.doc(PrStateDoc, input.pr, { installationId: input.installationId });
@@ -847,7 +680,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					st.lastReviewedSha = input.headSha;
 					st.unreadPaths = w?.unread ?? [];
 				}
-				await releaseSlot(tx, input.pr, runtime.taskId as number, s.settings);
+				await release(tx, input.pr, runtime.taskId as number);
 				return {
 					status: "terminal",
 					outcome: { status: "completed", result: { conclusion: w?.conclusion ?? "unknown", posted: w?.posted ?? 0 } },
@@ -859,23 +692,28 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 	abort: async (task, runtime, context) => {
 		await cancelCheckBestEffort(runtime, task.input, context);
 		await runtime.commit(async (tx: Tx) => {
-			await releaseSlot(tx, task.input.pr, runtime.taskId as number, services().settings);
+			await release(tx, task.input.pr, runtime.taskId as number);
 			return { status: "terminal", outcome: { status: "aborted", reason: "superseded" } };
 		}, context);
 	},
 });
+
+/** Hoisted helper with explicit return type so `ReviewTask`'s own initializer never hits TS7022. */
+function release(tx: Tx, pr: PrKey, taskId: number): Promise<void> {
+	return releaseSlot(tx, pr, taskId, services().settings, ReviewTask);
+}
 
 /**
  * Best-effort cleanup for a superseded/aborted review: complete its Check Run as `cancelled` and drop its worktree.
  * Never throws: slot release must not depend on GitHub or the filesystem (a failure here would fault the task and
  * leak the slot; found by spikes/m1/webhooks.ts).
  */
-async function cancelCheckBestEffort(runtime: RT, input: ReviewInput, context: Context): Promise<void> {
+async function cancelCheckBestEffort(runtime: AnyRuntime, input: ReviewInput, context: Context): Promise<void> {
 	try {
 		const s = services();
 		const w = await work(runtime, context).catch(() => undefined);
 		const checkRunId = await checkRunIdFor(runtime, input, w, context);
-		if (checkRunId && !s.dryRun) {
+		if (checkRunId) {
 			const { owner, repo } = parsePrKey(input.pr);
 			await s.github(input.installationId).updateCheckRun(owner, repo, checkRunId, {
 				status: "completed",
@@ -884,8 +722,7 @@ async function cancelCheckBestEffort(runtime: RT, input: ReviewInput, context: C
 				summary: "A newer commit or event replaced this review.",
 			});
 		}
-		if (w?.prepared && !s.dryRun)
-			await s.workspace.remove({ mirror: w.prepared.mirror, worktree: w.prepared.worktree });
+		if (w?.prepared) await s.workspace.remove({ mirror: w.prepared.mirror, worktree: w.prepared.worktree });
 	} catch (e) {
 		try {
 			services().log.warn({ pr: input.pr, err: (e as Error).message }, "cleanup after supersede failed");
@@ -900,14 +737,13 @@ async function cancelCheckBestEffort(runtime: RT, input: ReviewInput, context: C
  * saved its id), else by external id on GitHub when the create intent is still pending.
  */
 async function checkRunIdFor(
-	runtime: RT,
+	runtime: AnyRuntime,
 	input: ReviewInput,
 	w: Work | undefined,
 	context: Context,
 ): Promise<number | null> {
 	if (w?.checkRunId) return w.checkRunId;
 	const s = services();
-	if (s.dryRun) return null;
 	// the same keys the Publisher writes (outbox doc per run, run-unique external_id)
 	const runKey = runKeyFor(runtime, input);
 	const runId = runIdFor(runtime, input);
@@ -921,24 +757,65 @@ async function checkRunIdFor(
 	return found?.id ?? null;
 }
 
-async function finishSuperseded(runtime: RT, input: ReviewInput, context: Context): Promise<void> {
+async function finishSuperseded(runtime: AnyRuntime, input: ReviewInput, context: Context): Promise<void> {
 	await cancelCheckBestEffort(runtime, input, context);
 	await runtime.commit(async (tx: Tx) => {
-		await releaseSlot(tx, input.pr, runtime.taskId as number, services().settings);
+		await release(tx, input.pr, runtime.taskId as number);
 		return { status: "terminal", outcome: { status: "aborted", reason: "superseded" } };
 	}, context);
 }
 
-/** Design check hook (M7). Returns `disabled` until the design module is wired. */
-async function runDesign(runtime: RT, p: Prepared, input: ReviewInput, context: Context): Promise<Work["design"]> {
+async function runDesign(
+	runtime: AnyRuntime,
+	p: Prepared,
+	input: ReviewInput,
+	context: Context,
+): Promise<DesignOutcome> {
 	if (p.base.config.checks.design === false || !input.aiEnabled || !p.base.config.ai)
 		return { status: "disabled", findings: [] };
-	const mod = await import("../../checks/design/task.ts").catch(() => undefined);
-	if (!mod) return { status: "disabled", detail: "design check not installed", findings: [] };
-	return mod.runDesignCheck(runtime, p, context);
+	return runDesignCheck(runtime, p, context);
 }
 
-export { fingerprint };
+/** Build GitHub review comments with head-file line slices so one-click suggestions are offered only when they fit. */
+async function prepareInlineComments(p: Prepared, groups: readonly CommentGroup[], runId: string) {
+	const blobs = new Map<string, Promise<string[] | undefined>>();
+	const headLines = (path: string) => {
+		if (!blobs.has(path))
+			blobs.set(
+				path,
+				showFile(p.mirror, p.headSha, path)
+					.then((t) => t?.split("\n"))
+					.catch(() => undefined),
+			);
+		return blobs.get(path)!;
+	};
+	return Promise.all(
+		groups.map(async (g) => {
+			const f = g.members[0]!.finding;
+			const text = f.suggestion?.trim() && (f.side ?? "RIGHT") === "RIGHT" ? await headLines(f.path) : undefined;
+			const original = text?.slice(f.startLine - 1, f.endLine);
+			return {
+				fps: g.members.map((m) => m.fp),
+				comment: toReviewComment(g.anchor, renderComment(g, runId, original?.length ? original : undefined)),
+			};
+		}),
+	);
+}
+
+function sizeNoteFor(w: Work, p: Prepared, usd: number): SizeNote | undefined {
+	const sk = w.size?.kind;
+	if (sk !== "large" && sk !== "refused" && sk !== "forced") return undefined;
+	return {
+		kind: sk,
+		units: p.plan.units.length,
+		lines: p.plan.totalLines,
+		estimate: sk === "forced" ? estimate(p.plan.units.length, 1) : p.plan.estimate,
+		...(p.plan.top ? { top: p.plan.top } : {}),
+		...(p.plan.deletedShare !== undefined ? { deletedShare: p.plan.deletedShare } : {}),
+		...(w.size?.forcedBy ? { forcedBy: w.size.forcedBy } : {}),
+		...(sk === "forced" && w.startedAt ? { actual: { minutes: (Date.now() - w.startedAt) / 60_000, usd } } : {}),
+	};
+}
 
 /** ast-grep: tools dir → bundled node_modules binary → PATH. */
 function astGrepBin(): string {

@@ -1,6 +1,6 @@
 {
   "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
-  "files": { "includes": ["src/**", "spikes/**/*.ts", "!vendor", "!node_modules"] },
+  "files": { "includes": ["src/**", "spikes/**/*.ts", "tests/**/*.ts", "!vendor", "!node_modules"] },
   "formatter": { "indentStyle": "tab", "lineWidth": 120 },
   "linter": { "rules": { "recommended": true, "style": { "noNonNullAssertion": "off" } } },
   "assist": { "actions": { "source": { "organizeImports": "on" } } }

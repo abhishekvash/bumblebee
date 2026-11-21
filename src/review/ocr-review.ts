@@ -5,9 +5,9 @@
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { ocrExcludeArg } from "../config/repo-config.ts";
+import type { Finding, Severity } from "../core/finding.ts";
 import { exec, tail } from "../scanners/types.ts";
 import { toolDir } from "../tooluser.ts";
-import type { Finding, Severity } from "./finding.ts";
 
 /** OCR's own per-file account (its JSON `manifest.coverage`), keyed by path. */
 export type OcrManifest = {

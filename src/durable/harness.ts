@@ -1,0 +1,46 @@
+/**
+ * Durable Harness factory: installs all Bumblebee task kinds and tool extensions.
+ * Kept separate from `server.ts` so tests can open a Harness without pulling in HTTP/admin/tooluser boot code.
+ */
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { createRegistry, defineExtension, Harness, type Storage } from "@earendil-works/pi-durable";
+import { REVIEWER_CODEMODE } from "../agents/codemode.ts";
+import { ReviewerTools } from "../agents/tools.ts";
+import { log } from "../log.ts";
+import type { createBumblebeeModels } from "../models/index.ts";
+import { ConsolidateTools } from "../review/consolidate.ts";
+import { DesignTools } from "../review/design/task.ts";
+import { HuntTools } from "../review/hunt.ts";
+import { VerifyTools } from "../review/verify.ts";
+import { ReconcileTask } from "./tasks/reconcile.ts";
+import { ReplyTask } from "./tasks/reply.ts";
+import { ReplyTools } from "./tasks/reply-tools.ts";
+import { ReviewTask } from "./tasks/review.ts";
+
+export const ALL_TASKS = [ReviewTask, ReplyTask, ReconcileTask];
+
+export async function openHarness(
+	storage: Storage,
+	models: Awaited<ReturnType<typeof createBumblebeeModels>>,
+): Promise<Harness> {
+	const registry = createRegistry();
+	registry.install(defineExtension({ name: "bb.tasks", tasks: ALL_TASKS }));
+	// tool extensions are selected per conversation by name and resolved against this registry
+	registry.install(ReviewerTools);
+	registry.install(REVIEWER_CODEMODE);
+	registry.install(ReplyTools);
+	registry.install(DesignTools);
+	registry.install(VerifyTools);
+	registry.install(HuntTools);
+	registry.install(ConsolidateTools);
+	return Harness.open(
+		storage,
+		{
+			models,
+			registry,
+			onReport: (r) =>
+				log.warn({ kind: r.kind, err: String((r as { error?: unknown }).error ?? "").slice(0, 300) }, "durable report"),
+		},
+		ctx,
+	);
+}

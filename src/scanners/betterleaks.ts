@@ -5,8 +5,8 @@
  */
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
-import type { Finding } from "../review/finding.ts";
-import { redactSecrets } from "../review/redact.ts";
+import type { Finding } from "../core/finding.ts";
+import { redactSecrets } from "../core/redact.ts";
 import { POLICIES } from "./policy.ts";
 import { exec, type ScanContext, type Scanner, type ScanResult, tail } from "./types.ts";
 

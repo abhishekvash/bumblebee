@@ -34,8 +34,10 @@ const Env = z.object({
 			ctx.addIssue({ code: "custom", message: "BB_PAUSED must be 1/true/yes/on or 0/false/no/off" });
 			return z.NEVER;
 		}),
-	// "*" (treat every author as the bot) is a dry-run convenience; the server refuses it (see server.ts)
-	BB_BOT_LOGIN: z.string().default("bumblebee[bot]"),
+	BB_BOT_LOGIN: z
+		.string()
+		.default("bumblebee[bot]")
+		.refine((v) => v !== "*", 'BB_BOT_LOGIN cannot be "*"'),
 	BB_COMMAND: z.string().default("@bumblebee"),
 	GITHUB_APP_ID: z.string().optional(),
 	GITHUB_PRIVATE_KEY: z.string().optional(),

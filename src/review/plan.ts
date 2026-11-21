@@ -11,28 +11,16 @@
  * A path in no unit is a planning bug: `buildPlan` throws, so the review fails loudly instead of claiming coverage.
  * Unit text is never stored; `unitDiff` recomputes it from the stored plan (same SHAs, paths and budget).
  */
-import type { ImportGraph } from "../atlas/structure.ts";
 import { type CheckDef, matchesAny } from "../config/repo-config.ts";
+import { envInt } from "../config/tunables.ts";
 import { prDiff } from "../git/workspace.ts";
+import type { ImportGraph } from "../index/imports.ts";
 import { type FileWeight, fileWeights, generatedByHeader, isSkippable, type PlanFile, planAreas } from "./areas.ts";
 import { newRanges, sections, splitDiff, unquote } from "./diff-budget.ts";
 
 export const PLAN_VERSION = 1;
 /** The consolidator's prompt budget (rendered findings); the cost model uses it too. */
 export const CONSOLIDATE_CHARS = 600_000;
-
-/**
- * An integer setting from the environment. NaN, a fraction, or a value below `min` falls back to the default; 0 is
- * accepted only where it means "off" (`zeroOff`).
- */
-export function envInt(name: string, def: number, min = 1, zeroOff = false): number {
-	const raw = process.env[name];
-	if (raw === undefined || raw.trim() === "") return def;
-	const n = Number(raw);
-	if (!Number.isInteger(n)) return def;
-	if (n === 0 && zeroOff) return 0;
-	return n >= min ? n : def;
-}
 
 export type PlanSettings = { budget: number; maxUnits: number; nudgeUnits: number };
 export function planSettings(): PlanSettings {

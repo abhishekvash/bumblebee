@@ -8,8 +8,8 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Context } from "@earendil-works/chord/context";
 import type { Extension } from "@earendil-works/pi-durable";
-import { type ConversationId, configure, type TaskRuntime, UsageDoc } from "@earendil-works/pi-durable";
-import { commitValue } from "../durable/util.ts";
+import { type ConversationId, configure, UsageDoc } from "@earendil-works/pi-durable";
+import { type AnyRuntime, commitValue } from "../durable/util.ts";
 import { ProviderCooling, RetryLater } from "../models/admission.ts";
 import type { ModelRef, Role } from "../models/index.ts";
 import { withTaskLimit } from "../models/task-limit.ts";
@@ -55,14 +55,11 @@ export type SubagentResult =
 	  }
 	| { status: "unavailable" | "failed"; detail: string };
 
-// biome-ignore lint/suspicious/noExplicitAny: task runtime generics are irrelevant here
-type AnyRuntime = TaskRuntime<any, any, any, any>;
-
 /** Attempts per subagent run (model picks, including retries after a failure). */
 const MAX_ATTEMPTS = 4;
 
 export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, context: Context): Promise<SubagentResult> {
-	const { admission, log, dryRun } = services();
+	const { admission, log } = services();
 	const tried = new Set<string>();
 	const used = new Set<string>();
 	let lastError = "";
@@ -130,38 +127,26 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 		const route = `${model.provider}/${model.modelId}`;
 		const tag = round ? `${round}.${attempt}` : `${attempt}`;
 		const memoKey = `sub:${spec.key}:${tag}:${route}`;
-		const conversationId =
-			(await runtime.memo<number>(memoKey, context)) ??
-			(await runtime.memo<number>(
-				memoKey,
-				await commitValue(
-					runtime,
-					async (tx) => {
-						const conv = await tx.createConversation({ ownership: { kind: "task", taskId: runtime.taskId } });
-						await configure(tx, conv.id, {
-							model,
-							thinkingLevel: thinking,
-							extensions: codemodeEnabled()
-								? [spec.extension ?? ReviewerTools, REVIEWER_CODEMODE]
-								: [spec.extension ?? ReviewerTools],
-							...(codemodeEnabled() ? { modelTools: CODEMODE_MODEL_TOOLS } : {}),
-							instructions: codemodeEnabled() ? spec.instructions + CODEMODE_HINT : spec.instructions,
-							cwd: spec.worktree,
-							maxTurns: spec.maxTurns ?? 40,
-						});
-						return conv.id as number;
-					},
-					context,
-				),
-				context,
-			));
+		const conversationId = await ensureTaskConversation(
+			runtime,
+			memoKey,
+			{
+				model,
+				thinkingLevel: thinking,
+				extensions: codemodeEnabled()
+					? [spec.extension ?? ReviewerTools, REVIEWER_CODEMODE]
+					: [spec.extension ?? ReviewerTools],
+				...(codemodeEnabled() ? { modelTools: CODEMODE_MODEL_TOOLS } : {}),
+				instructions: codemodeEnabled() ? spec.instructions + CODEMODE_HINT : spec.instructions,
+				cwd: spec.worktree,
+				maxTurns: spec.maxTurns ?? 40,
+			},
+			context,
+		);
 		const binding = bindReviewer(conversationId, spec.worktree, spec.allowedPaths);
 		// a rerun that reuses a finished request doesn't run the tools again: restore what they recorded
 		const requestId = `${spec.key}:${tag}:${route}`;
 		await restoreBinding(runtime, conversationId, binding, requestId, context);
-		// --show-prompt: every subagent's prompt
-		if (dryRun?.showPrompt)
-			dryRun.sink("prompts", [{ key: spec.key, instructions: spec.instructions, input: spec.input }]);
 		try {
 			// the outcome is reported while the slot is still held, so a queued call sees a circuit this one opened
 			// a forced review's task limit is taken first (one Opus conversation at a time), then the provider slot
@@ -261,10 +246,37 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 	};
 }
 
+/**
+ * Memoized create + configure of a task-owned conversation under a caller-supplied memo key (byte-identical keys
+ * preserve durability across restarts).
+ */
+export async function ensureTaskConversation(
+	runtime: AnyRuntime,
+	memoKey: string,
+	config: Parameters<typeof configure>[2],
+	context: Context,
+): Promise<number> {
+	return (
+		(await runtime.memo<number>(memoKey, context)) ??
+		(await runtime.memo<number>(
+			memoKey,
+			await commitValue(
+				runtime,
+				async (tx) => {
+					const conv = await tx.createConversation({ ownership: { kind: "task", taskId: runtime.taskId } });
+					await configure(tx, conv.id, config);
+					return conv.id as number;
+				},
+				context,
+			),
+			context,
+		))
+	);
+}
+
 /** Tokens and list-price USD a conversation has used so far (cumulative). */
 export async function conversationUsage(
-	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
-	runtime: any,
+	runtime: AnyRuntime,
 	conversationId: number,
 	context: Context,
 ): Promise<{ tokens: number; usd: number }> {
@@ -286,8 +298,7 @@ export async function conversationUsage(
  * and the marker reports it twice, once).
  */
 export async function reportedTurn<T extends { status: string }>(
-	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
-	runtime: any,
+	runtime: AnyRuntime,
 	provider: string,
 	conversationId: number,
 	requestId: string,

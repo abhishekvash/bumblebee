@@ -7,7 +7,7 @@
  */
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
-import type { Finding, Severity } from "../review/finding.ts";
+import type { Finding, Severity } from "../core/finding.ts";
 import { exportBase, regularFiles } from "./export.ts";
 import { POLICIES } from "./policy.ts";
 import { exec, type ScanContext, type Scanner, type ScanResult, tail } from "./types.ts";

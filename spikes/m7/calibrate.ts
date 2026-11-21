@@ -1,5 +1,5 @@
 /**
- * M7b calibration: jev.py (Python, the reference) vs src/checks/design/jev.ts (port) on identical inputs.
+ * M7b calibration: jev.py (Python, the reference) vs src/review/design/jev.ts (port) on identical inputs.
  *   triage: sandbox PRs #1 #2 #5 #7 (head vs merge-base)
  *   screen: known duplicate (issuedLabel ↔ timeAgo), known non-duplicate (invoiceAmount ↔ timeAgo),
  *           near-miss (invoiceAmount ↔ formatCents)
@@ -7,15 +7,16 @@
  */
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { Jev } from "../../src/checks/design/jev.ts";
 import { loadConfig } from "../../src/config/env.ts";
-import { devCredentials } from "../../src/dryrun.ts";
 import { createBumblebeeModels } from "../../src/models/index.ts";
+import { Jev } from "../../src/review/design/jev.ts";
 import { ROOT } from "../../src/runtime.ts";
 
-const PY = join(ROOT, "src/checks/design/jev.py");
+const devCredentials = () => process.env.BB_CREDENTIALS ?? join(homedir(), ".pi/agent/auth.json");
+
+const PY = join(ROOT, "src/review/design/jev.py");
 const work = mkdtempSync(join(tmpdir(), "bb-cal-"));
 execFileSync("gh", ["repo", "clone", "abhishekvash/bumblebee-sandbox", work, "--", "-q"]);
 const g = (...a: string[]) =>
@@ -27,7 +28,7 @@ const py = (args: string[]) =>
 			encoding: "utf8",
 			env: {
 				...process.env,
-				BB_JEV_QUESTIONS: join(ROOT, "src/checks/design/jev-questions.json"),
+				BB_JEV_QUESTIONS: join(ROOT, "src/review/design/jev-questions.json"),
 				DESIGN_REVIEW_CACHE: join(work, ".jevcache"),
 			},
 		}),

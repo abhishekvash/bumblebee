@@ -2,10 +2,10 @@
  * The gate. Computed from the COMPLETE scanner results + completion records, BEFORE any presentation filtering
  * (anchoring, suppression, dedupe against posted comments, grouping). AI results never influence it.
  */
+import { type Finding, fingerprint, isDeterministic } from "../core/finding.ts";
+import { redactSecrets } from "../core/redact.ts";
 import type { LedgerEntry } from "../durable/docs.ts";
 import type { ScanResult } from "../scanners/types.ts";
-import { type Finding, fingerprint, isDeterministic } from "./finding.ts";
-import { redactSecrets } from "./redact.ts";
 
 export type GateConclusion = "success" | "failure" | "neutral";
 export type GateResult = {

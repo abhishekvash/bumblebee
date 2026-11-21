@@ -3,9 +3,16 @@
  *   anchor → dedupe across tools → diff against ledger (new / still open / fixed / unknown) →
  *   minSeverity for AI + per-PR suppressions → rank → one comment per finding.
  */
+import {
+	type Finding,
+	fingerprint,
+	isDeterministic,
+	originKey,
+	SEVERITY_RANK,
+	type Severity,
+} from "../core/finding.ts";
 import type { LedgerEntry } from "../durable/docs.ts";
 import type { Anchor, AnchorMap } from "../github/diff.ts";
-import { type Finding, fingerprint, isDeterministic, originKey, SEVERITY_RANK, type Severity } from "./finding.ts";
 
 export type Placed = { fp: string; finding: Finding; anchor: Anchor | undefined };
 export type CommentGroup = { anchor: Anchor; members: Placed[] };
@@ -53,12 +60,6 @@ export type AggregateInput = {
 	reread?: Readonly<Record<string, readonly string[]>>;
 };
 
-/**
- * Legacy reviewers are told not to repeat findings already in the ledger, so their silence is not evidence of a fix;
- * only origins that re-review without the ledger can mark an AI finding "possibly fixed".
- */
-const TOLD_NOT_TO_REPEAT = new Set(["ai:main", "ai:batch", "ai:lead"]);
-
 export function aggregate(input: AggregateInput): Aggregated {
 	const seen = new Map<string, Placed>();
 	for (const f of input.findings) {
@@ -103,9 +104,8 @@ export function aggregate(input: AggregateInput): Aggregated {
 	}
 	const all = [...seen.values()];
 	const kept = new Set(all.filter((p) => !dropped.has(p)));
-	// Legacy pass only: two AI reviewers (Opus main + Sol batches) on the same file, side and category within ±2 lines:
-	// keep one, prefer main (Opus), then higher severity; record agreement so the comment can say both found it. The
-	// funnel's consolidator already merged duplicates (findings carry a placement), so they are left alone.
+	// Fallback when consolidation didn't run or left a finding unplaced: two AI reviewers (OCR + hunter) on the same
+	// file, side and category within ±2 lines → keep the higher-severity one and record agreement.
 	const aiKept = [...kept].filter((p) => p.finding.origin.kind === "ai" && p.finding.meta?.placement === undefined);
 	for (const p of aiKept) {
 		if (!kept.has(p)) continue;
@@ -118,14 +118,10 @@ export function aggregate(input: AggregateInput): Aggregated {
 			const ra = a.origin.kind === "ai" ? a.origin.reviewer : "";
 			const rb = b.origin.kind === "ai" ? b.origin.reviewer : "";
 			if (ra === rb) continue; // same reviewer flagged two nearby issues: keep both
-			const keepP = ra === "main" || (rb !== "main" && SEVERITY_RANK[a.severity] >= SEVERITY_RANK[b.severity]);
+			const keepP = SEVERITY_RANK[a.severity] >= SEVERITY_RANK[b.severity];
 			const [win, lose] = keepP ? [p, q] : [q, p];
 			kept.delete(lose);
-			const agreed = new Set([
-				...((win.finding.meta?.agreedBy as string[] | undefined) ?? [ra === "main" || keepP ? ra : rb]),
-				ra,
-				rb,
-			]);
+			const agreed = new Set([...((win.finding.meta?.agreedBy as string[] | undefined) ?? [keepP ? ra : rb]), ra, rb]);
 			win.finding = { ...win.finding, meta: { ...win.finding.meta, agreedBy: [...agreed] } };
 			if (!keepP) break;
 		}
@@ -193,7 +189,6 @@ export function aggregate(input: AggregateInput): Aggregated {
 			fixed.push(e.fp);
 		} else if (
 			!e.deterministic &&
-			!TOLD_NOT_TO_REPEAT.has(e.origin) &&
 			(rereadBy
 				? (rereadBy.get(e.origin)?.has(e.path) ?? false)
 				: input.deltaPaths.has(e.path) && input.reranOrigins.has(e.origin))

@@ -9,15 +9,18 @@ import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
-import { checkInstructions, reviewerInput, untrusted } from "../agents/prompts.ts";
+import { untrusted } from "../agents/prompts.ts";
 import { pool, runSubagent } from "../agents/subagent.ts";
 import { type CheckDef, matchesAny } from "../config/repo-config.ts";
+import { envInt } from "../config/tunables.ts";
+import type { Finding, Severity } from "../core/finding.ts";
+import type { AnyRuntime } from "../durable/util.ts";
 import { exportBase, regularFiles } from "../scanners/export.ts";
 import { POLICIES } from "../scanners/policy.ts";
 import { exec } from "../scanners/types.ts";
 import { removeTree, toolDir } from "../tooluser.ts";
-import type { Finding, Severity } from "./finding.ts";
-import { envInt, homeUnit, packUnits, type ReviewPlan } from "./plan.ts";
+import { homeUnit, packUnits, type ReviewPlan } from "./plan.ts";
+import { checkInstructions, reviewerInput } from "./prompts.ts";
 
 export type ChecksOutcome = {
 	findings: Finding[];
@@ -113,8 +116,7 @@ const hitLine = (h: SgMatch) => `- ${h.file}:${h.range.start.line + 1}: ${h.line
 const HIT_LIST_CHARS = 40_000;
 
 export async function runChecks(
-	// biome-ignore lint/suspicious/noExplicitAny: runtime generics
-	runtime: any,
+	runtime: AnyRuntime,
 	a: {
 		checks: readonly CheckDef[];
 		worktree: string;

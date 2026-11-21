@@ -11,8 +11,8 @@
  * dispatch are invisible). Names come from the importer's import clause for the target. Each slice is capped at
  * SLICE_CHARS; edges past the cap are listed by file pair so the model can grep them.
  */
-import type { ImportGraph } from "../atlas/structure.ts";
 import { showFile } from "../git/workspace.ts";
+import type { ImportGraph } from "../index/imports.ts";
 import { sections } from "./diff-budget.ts";
 import type { ReviewPlan } from "./plan.ts";
 

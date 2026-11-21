@@ -145,7 +145,11 @@ export async function kick(tx: Tx, slots?: Slots): Promise<void> {
 	slots.waiting.unshift(...keep);
 }
 
-async function superseded(runtime: { snapshot: Function }, input: ReviewInput, context: Context): Promise<boolean> {
+async function superseded(
+	runtime: Pick<import("../../src/durable/util.ts").AnyRuntime, "snapshot">,
+	input: ReviewInput,
+	context: Context,
+): Promise<boolean> {
 	const state = (await runtime.snapshot(PrStateDoc, input.pr, context)) as PrState | undefined;
 	return state === undefined || state.generation !== input.generation || state.closed;
 }

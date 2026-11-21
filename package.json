@@ -9,11 +9,12 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "lint": "biome check .",
+    "test": "node --test \"tests/**/*.test.ts\"",
     "spike:durable": "node spikes/durable-toy/run.ts",
     "start": "node src/main.ts",
     "cli": "node src/cli.ts",
     "build:vendor": "tsc -p vendor/pi-claude-code/tsconfig.json && cp vendor/pi-claude-code/src/inert-mcp.mjs vendor/pi-claude-code/dist/",
-    "check": "tsc --noEmit && biome check src spikes"
+    "check": "tsc --noEmit && biome check src spikes tests"
   },
   "dependencies": {
     "@ast-grep/cli": "0.51.3",

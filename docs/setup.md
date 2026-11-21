@@ -67,7 +67,7 @@ docker compose exec bumblebee node src/cli.ts status                # shows whic
   Put it in its own OpenAI project with a monthly budget cap.
 - `TYPESAFE_API_KEY` (`.env`): Jev classifier for the design check (triage + screening).
 - `ANTHROPIC_API_KEY` (optional): paid Claude fallback when the Claude Code subscription is rate-limited.
-- Use **dedicated bot seats** for subscriptions where possible (see the subscription ToS risk in `PLAN.md`).
+- Use **dedicated bot seats** for subscriptions where possible.
 
 ## 6. Operate
 - Kill switch: `BB_PAUSED=1` in `.env`, then `docker compose up -d`. Webhooks are still accepted, but no reviews start.
@@ -166,6 +166,5 @@ and zizmor for workflow security. actionlint (workflow lint) is off unless a rep
 ## Local development
 ```sh
 pnpm install && pnpm build:vendor
-BB_TOOLS_DIR=$PWD/.tools node src/cli.ts review owner/repo#123 --dry-run [--show-prompt] [--no-ai]
+pnpm check && pnpm test
 ```
-Dev tools use `~/.pi/agent/auth.json` (or `BB_CREDENTIALS`) **in place** and the `gh` token for reads.

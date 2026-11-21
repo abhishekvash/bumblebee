@@ -8,27 +8,26 @@
  * (`pipeline: legacy` was retired in round 4; the funnel is the only pipeline.)
  */
 import type { Context } from "@earendil-works/chord/context";
-import { applyConsolidation, type ConsolidateOutcome, consolidate } from "../agents/consolidate.ts";
-import { type HuntOutcome, type HuntUnit, hunt } from "../agents/hunt.ts";
-import { type VerifyOutcome, verifyClaims } from "../agents/verify.ts";
 import { matchesAny } from "../config/repo-config.ts";
+import { type Finding, fingerprint, SEVERITY_RANK, type Severity } from "../core/finding.ts";
+import type { AnyRuntime } from "../durable/util.ts";
 import { commitMessages, prDiff } from "../git/workspace.ts";
 import { AnchorMap } from "../github/diff.ts";
+import { graphFor } from "../index/imports.ts";
 import { RetryLater } from "../models/admission.ts";
 import { ROLES } from "../models/index.ts";
 import { services } from "../runtime.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import type { ChecksOutcome } from "./checks.ts";
-import { type Finding, fingerprint, SEVERITY_RANK, type Severity } from "./finding.ts";
+import { applyConsolidation, type ConsolidateOutcome, consolidate } from "./consolidate.ts";
+import { type HuntOutcome, type HuntUnit, hunt } from "./hunt.ts";
 import { interfaceSlices } from "./interfaces.ts";
 import { type OcrPreview, type OcrReviewOutcome, ocrPreview, ocrReview } from "./ocr-review.ts";
 import type { AiOutcome, Prepared } from "./pipeline.ts";
 import { scratchFor } from "./pipeline.ts";
 import { unitDiff } from "./plan.ts";
 import { type FunnelRow, type FunnelSummary, sourceLabel } from "./render.ts";
-
-// biome-ignore lint/suspicious/noExplicitAny: runtime generics
-type RT = any;
+import { type VerifyOutcome, verifyClaims } from "./verify.ts";
 
 export type FunnelWork = {
 	verify: VerifyOutcome | null;
@@ -52,7 +51,7 @@ const OCR_QUOTA_RETRIES = 6;
 const OCR_QUOTA_WAIT_MS = 30 * 60_000;
 
 /** Native OCR review of the delta. Memoized per task, so a rerun after a crash doesn't pay for it twice. */
-export async function ocrStage(runtime: RT, p: Prepared, context: Context): Promise<OcrReviewOutcome> {
+export async function ocrStage(runtime: AnyRuntime, p: Prepared, context: Context): Promise<OcrReviewOutcome> {
 	const key = `ocr:${p.deltaFrom.slice(0, 12)}..${p.headSha.slice(0, 12)}`;
 	// OCR is told to skip excluded paths; a comment on one anyway is dropped (stored results stay raw)
 	const exclude = p.base.config.exclude;
@@ -135,12 +134,18 @@ export async function ocrStage(runtime: RT, p: Prepared, context: Context): Prom
 		},
 		"ocr envelope",
 	);
-	if (r.status !== "failed" && !r.quota) await runtime.memo(key, r, context);
+	if (r.status !== "failed" && !r.quota)
+		await runtime.memo(key, JSON.parse(JSON.stringify(r)) as import("@earendil-works/pi-durable").JsonObject, context);
 	return kept(withPreview(r));
 }
 
 /** The hunter over the plan's code units: one conversation per unit, each with its interface slice. */
-export async function huntStage(runtime: RT, p: Prepared, pr: { title: string; body: string }, context: Context) {
+export async function huntStage(
+	runtime: AnyRuntime,
+	p: Prepared,
+	pr: { title: string; body: string },
+	context: Context,
+) {
 	const plan = p.plan;
 	const codeAreas = plan.areas.map((x, k) => ({ x, k })).filter(({ x }) => !x.aux);
 	const areaIndex = new Map(codeAreas.map(({ k }, i) => [k, i]));
@@ -148,9 +153,7 @@ export async function huntStage(runtime: RT, p: Prepared, pr: { title: string; b
 	let slices = new Map<number, string>();
 	let slicesCut = 0;
 	if (plan.graph === "built") {
-		const graph = await (await import("../atlas/context.ts"))
-			.graphFor(p.mirror, p.headSha, p.repo)
-			.catch(() => undefined);
+		const graph = await graphFor(p.mirror, p.headSha, p.repo, services().config.paths.atlas).catch(() => undefined);
 		if (graph) {
 			const r = await interfaceSlices({
 				plan,
@@ -219,7 +222,7 @@ export function claimsFor(
 }
 
 export function verifyStage(
-	runtime: RT,
+	runtime: AnyRuntime,
 	p: Prepared,
 	pr: { title: string; body: string },
 	claims: readonly Finding[],
@@ -357,7 +360,7 @@ function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null | undef
  * checks, design, linters), after verification. Returns the placements to apply at publish time.
  */
 export function consolidateStage(
-	runtime: RT,
+	runtime: AnyRuntime,
 	p: Prepared,
 	pr: { title: string },
 	findings: readonly Finding[],

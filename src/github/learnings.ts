@@ -3,7 +3,7 @@
  * to `.bumblebee/learnings.md` as a commit. Humans review and merge. Reviews read the file from BASE, so only
  * merged learnings take effect.
  */
-import { redactSecrets } from "../review/redact.ts";
+import { redactSecrets } from "../core/redact.ts";
 import type { GitHubPort } from "./client.ts";
 
 const BRANCH = "bumblebee/learnings";

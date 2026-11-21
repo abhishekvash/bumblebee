@@ -1,5 +1,5 @@
 import pino from "pino";
-import { redactSecrets } from "./review/redact.ts";
+import { redactSecrets } from "./core/redact.ts";
 
 /**
  * Secret-bearing keys are redacted from every log line, and credential-shaped text inside string fields (e.g. an

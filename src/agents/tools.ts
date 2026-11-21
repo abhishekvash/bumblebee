@@ -18,6 +18,7 @@ import {
 	type ToolExecutionApi,
 } from "@earendil-works/pi-durable";
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
+import type { AnyRuntime } from "../durable/util.ts";
 import { asTool, toolEnv } from "../tooluser.ts";
 
 const run = promisify(execFile);
@@ -95,8 +96,7 @@ export async function persistBinding(api: ToolExecutionApi, context: Context, de
  * the requestId of the submission; state from another turn is ignored (and overwritten by this turn's first write).
  */
 export async function restoreBinding(
-	// biome-ignore lint/suspicious/noExplicitAny: task runtime generics are irrelevant here
-	runtime: { snapshot: (...a: any[]) => Promise<any> },
+	runtime: Pick<AnyRuntime, "snapshot">,
 	conversationId: number,
 	b: Binding,
 	turn: string,

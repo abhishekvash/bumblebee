@@ -8,9 +8,9 @@
 import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonObject, Tx } from "@earendil-works/pi-durable";
+import { redactSecrets } from "../core/redact.ts";
 import { type Outbox, OutboxDoc } from "../durable/docs.ts";
-import { redactSecrets } from "../review/redact.ts";
-import { parseFps, runMarker, SUMMARY_MARKER } from "../review/render.ts";
+import { parseFps, runMarker, SUMMARY_MARKER } from "../review/markers.ts";
 import type { GitHubPort, ReviewComment } from "./client.ts";
 
 type Commit = <T>(change: (tx: Tx) => T | Promise<T>, context: Context) => Promise<T>;
@@ -151,7 +151,7 @@ export class Publisher {
 		body = redactSecrets(body);
 		const find = async () => {
 			const all = await this.#gh.listIssueComments(this.#owner, this.#repo, this.#number);
-			return all.find((c) => c.body.includes(SUMMARY_MARKER) && (c.user === this.#botLogin || this.#botLogin === "*"));
+			return all.find((c) => c.body.includes(SUMMARY_MARKER) && c.user === this.#botLogin);
 		};
 		const r = await this.#intent(
 			`summary.${phase}`,
@@ -192,7 +192,7 @@ export class Publisher {
 			const all = await this.#gh.listReviewComments(this.#owner, this.#repo, this.#number);
 			const m = new Map<string, number>();
 			for (const c of all)
-				if ((c.user === this.#botLogin || this.#botLogin === "*") && c.inReplyTo === null && c.body.includes(marker))
+				if (c.user === this.#botLogin && c.inReplyTo === null && c.body.includes(marker))
 					for (const fp of parseFps(c.body)) m.set(fp, c.id);
 			return m;
 		};
@@ -276,7 +276,7 @@ export class Publisher {
 				const c = all.find(
 					(x) =>
 						x.inReplyTo === commentId &&
-						(x.user === this.#botLogin || this.#botLogin === "*") &&
+						x.user === this.#botLogin &&
 						x.body.includes(marker) &&
 						x.body.startsWith("✅ Fixed"),
 				);

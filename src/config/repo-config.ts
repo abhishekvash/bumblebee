@@ -6,7 +6,6 @@
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { listTree, showFile } from "../git/workspace.ts";
-import { services } from "../runtime.ts";
 
 const RepoConfigSchema = z
 	.object({
@@ -81,42 +80,9 @@ function splitFrontmatter(text: string): { data: unknown; body: string } {
 	return { data: parseYaml(m[1]!) ?? {}, body: m[2]! };
 }
 
-/**
- * Dev/demo only: BB_DEV_CONFIG_DIR points at a local directory whose `.bumblebee/` replaces the base branch's, so a
- * dry run can try checks on a repo that has none yet. Honoured only inside a dry run: on a server config must come from
- * base, even when the variable is inherited.
- */
-function devConfigDir(): string | undefined {
-	const dir = process.env.BB_DEV_CONFIG_DIR;
-	if (!dir) return undefined;
-	try {
-		return services().dryRun ? dir : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-async function devOverlay(): Promise<((path: string) => Promise<string | undefined>) | undefined> {
-	const dir = devConfigDir();
-	if (!dir) return undefined;
-	const { readFile } = await import("node:fs/promises");
-	const { join } = await import("node:path");
-	return (path: string) => readFile(join(dir, path), "utf8").catch(() => undefined);
-}
-
-async function devList(prefix: string): Promise<string[]> {
-	const dir = devConfigDir();
-	if (!dir) return [];
-	const { readdir } = await import("node:fs/promises");
-	const { join } = await import("node:path");
-	return (await readdir(join(dir, prefix)).catch(() => [] as string[])).map((f) => `${prefix}/${f}`);
-}
-
 export async function loadBaseConfig(mirror: string, baseSha: string): Promise<BaseConfig> {
 	const errors: string[] = [];
-	const dev = await devOverlay();
-	const read = async (path: string) =>
-		dev && path.startsWith(".bumblebee/") ? dev(path) : showFile(mirror, baseSha, path);
+	const read = (path: string) => showFile(mirror, baseSha, path);
 	let config = RepoConfigSchema.parse({});
 	const rawConfig = (await read(".bumblebee/config.yml")) ?? (await read(".bumblebee/config.yaml"));
 	if (rawConfig !== undefined) {
@@ -155,7 +121,7 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 		}
 	}
 	const checks: CheckDef[] = [];
-	const checkFiles = dev ? await devList(".bumblebee/checks") : await listTree(mirror, baseSha, ".bumblebee/checks");
+	const checkFiles = await listTree(mirror, baseSha, ".bumblebee/checks");
 	for (const file of checkFiles) {
 		if (!file.endsWith(".md")) continue;
 		const text = await read(file);

@@ -4,14 +4,16 @@
  */
 import { join } from "node:path";
 import { type BaseConfig, loadBaseConfig, matchesAny } from "../config/repo-config.ts";
-import { git, prDiff } from "../git/workspace.ts";
-import { services } from "../runtime.ts";
-import { binResolver, runScanners, scannersFor } from "../scanners/registry.ts";
+import type { Finding } from "../core/finding.ts";
+import { redactSecrets } from "../core/redact.ts";
+import { git, isAncestor, prDiff, type Workspace } from "../git/workspace.ts";
+import { graphFor } from "../index/imports.ts";
+import { binResolver, runScanners, type ScannerSettings, scannersFor } from "../scanners/registry.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import { toolDir } from "../tooluser.ts";
+import { fileWeights, hugeNonCode } from "./areas.ts";
 import { runChecks } from "./checks.ts";
-import type { Finding } from "./finding.ts";
-import { redactSecrets } from "./redact.ts";
+import { buildPlan, type ReviewPlan } from "./plan.ts";
 
 /**
  * Changed paths from Git's NUL-delimited inventory (new path for renames, old path for deletions). Unlike the patch
@@ -53,7 +55,7 @@ export type Prepared = {
 	diff: string;
 	base: BaseConfig;
 	/** The review plan: areas and prompt-sized units every code-reading stage shares (review/plan.ts). */
-	plan: import("./plan.ts").ReviewPlan;
+	plan: ReviewPlan;
 	/** Incremental only: paths no reviewer read in the last review, reviewed whole (from the merge base) this time. */
 	carriedPaths?: string[];
 	/** Set when the PR targets a non-default branch (config was read from the default branch). */
@@ -77,10 +79,12 @@ export type PrepareInput = {
 	/** Paths no reviewer read in the last review (PrState.unreadPaths). */
 	unreadPaths?: readonly string[];
 	token?: string;
+	workspace: Workspace;
+	atlasDir: string;
 };
 
 export async function prepare(i: PrepareInput): Promise<Prepared> {
-	const { workspace } = services();
+	const { workspace } = i;
 	const stacked = !!i.defaultBranch && i.defaultBranch !== i.baseRef;
 	// config must come from a branch the PR author can't change: without the default branch that can't be checked
 	if (!i.defaultBranch)
@@ -102,7 +106,6 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 	let deltaPaths = changedPaths;
 	let revertedPaths: string[] = [];
 	if (!i.full && i.lastReviewedSha && i.lastReviewedSha !== i.headSha) {
-		const { isAncestor } = await import("../git/workspace.ts");
 		// a merge in the range (the author merged the base branch in, "Update branch") brings upstream commits into
 		// lastReviewed..head: an incremental review would review code the author didn't write. Review in full instead.
 		const ancestor = await isAncestor(co.mirror, i.lastReviewedSha, i.headSha);
@@ -137,7 +140,6 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 	const base = await loadBaseConfig(co.mirror, configSha);
 	// the whole PR's diff (anchors for inline comments) leaves out huge generated, lock or excluded files: no reviewer
 	// reads them, and a few of them could overflow git's output buffer and fail the review on size alone
-	const { fileWeights, hugeNonCode } = await import("./areas.ts");
 	const bigNonCode = hugeNonCode(await fileWeights(co.mirror, co.mergeBase, i.headSha), (p) =>
 		matchesAny(p, base.config.exclude),
 	);
@@ -145,7 +147,6 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 	// paths no reviewer read last time are reviewed whole (from the merge base), also when this push touches them again:
 	// their earlier changes were never read. A full review reads everything anyway
 	const carried = incremental ? [...new Set(i.unreadPaths ?? [])].filter((p) => changedPaths.includes(p)) : [];
-	const { buildPlan } = await import("./plan.ts");
 	const plan = await buildPlan({
 		mirror: co.mirror,
 		mergeBase: co.mergeBase,
@@ -158,7 +159,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		wholeDiffChars: diff.length,
 		bigNonCode,
 		// the import graph is built at head (new files link too); a full-repo parse costs ~30s on a monorepo
-		graph: async () => (await import("../atlas/context.ts")).graphFor(co.mirror, i.headSha, i.fullName),
+		graph: () => graphFor(co.mirror, i.headSha, i.fullName, i.atlasDir),
 	});
 	return {
 		repo: i.fullName,
@@ -181,8 +182,12 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 	};
 }
 
-export async function scan(p: Prepared, scratch: string, signal?: AbortSignal): Promise<ScanResult[]> {
-	const { scanners } = services();
+export async function scan(
+	p: Prepared,
+	scanners: ScannerSettings,
+	scratch: string,
+	signal?: AbortSignal,
+): Promise<ScanResult[]> {
 	const list = scannersFor({ ...scanners, enabled: p.base.config.scanners });
 	toolDir(scratch);
 	return runScanners(

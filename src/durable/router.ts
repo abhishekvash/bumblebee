@@ -8,24 +8,25 @@
  * re-issue lost aborts). Patterns validated in spikes/durable-toy.
  */
 import type { Context } from "@earendil-works/chord/context";
-import type { ConversationId, Harness, TaskId, Tx } from "@earendil-works/pi-durable";
+import type { Harness, TaskId, Tx } from "@earendil-works/pi-durable";
+import type { PrKey } from "../core/pr-key.ts";
 import type { BbEvent, PrSnapshot } from "../github/events.ts";
 import {
 	CatalogDoc,
 	InboxDoc,
 	type PendingAsk,
 	type PendingReview,
-	type PrKey,
 	type PrState,
 	PrStateDoc,
 	RepoStateDoc,
 	type ReviewReason,
-	type Slots,
 	SlotsDoc,
 } from "./docs.ts";
-import { ReplyTask, ReviewTask } from "./tasks/registry.ts";
+import { enqueueWaiting, ensureConversation, kick, type RouteSettings } from "./slots.ts";
+import { ReplyTask } from "./tasks/reply.ts";
+import { ReviewTask } from "./tasks/review.ts";
 
-export type RouteSettings = { maxReviews: number; paused: boolean };
+export type { RouteSettings };
 
 export type RouteOutcome = {
 	duplicate: boolean;
@@ -42,8 +43,7 @@ export type Effect =
 			commentId: number;
 			reaction: "-1" | "eyes";
 			on: "issue" | "review";
-	  }
-	| { kind: "kick_index"; installationId: number; repo: string; sha: string };
+	  };
 
 // ─── pure reducer ────────────────────────────────────────────────────────
 
@@ -217,70 +217,6 @@ export function reduce(
 
 // ─── commit-side helpers ─────────────────────────────────────────────────
 
-async function ensureConversation(tx: Tx, state: PrState): Promise<ConversationId> {
-	if (state.conversationId === null) {
-		const conv = await tx.createConversation({ ownership: { kind: "ownerless" } });
-		state.conversationId = conv.id as number;
-	}
-	return state.conversationId as ConversationId;
-}
-
-function enqueueWaiting(slots: Slots, pr: PrKey, priority: boolean, now: number): void {
-	const at = slots.waiting.findIndex((w) => w.pr === pr);
-	if (at >= 0) slots.waiting[at]!.priority ||= priority;
-	else slots.waiting.push({ pr, priority, since: now });
-}
-
-/**
- * Start waiting reviews while slots are free. Commands first, then FIFO; at most `PRIORITY_BURST` priority starts
- * in a row before the oldest normal one goes (fairness). A PR whose previous review is still being aborted stays
- * in the queue until its abort handler releases the slot (spike finding).
- */
-const PRIORITY_BURST = 3;
-export async function kick(tx: Tx, settings: RouteSettings, slots?: Slots): Promise<void> {
-	if (settings.paused) return;
-	slots ??= await tx.doc(SlotsDoc);
-	const keep: Slots["waiting"] = [];
-	while (Object.keys(slots.held).length < settings.maxReviews && slots.waiting.length > 0) {
-		// the burst count is persisted, so it survives slots freeing one at a time across kicks
-		const pri = slots.waiting.find((w) => w.priority);
-		const normal = slots.waiting.find((w) => !w.priority);
-		const next = pri && (!normal || (slots.priorityBurst ?? 0) < PRIORITY_BURST) ? pri : normal!;
-		slots.waiting.splice(slots.waiting.indexOf(next), 1);
-		const state = await tx.doc(PrStateDoc, next.pr, { installationId: 0 });
-		// a draft waits for `ready` (which queues it again): don't spend a slot on a review that would abort at once
-		if (state.pending === null || state.closed || state.draft) continue;
-		if (state.active !== null) {
-			keep.push(next);
-			continue;
-		}
-		const conversationId = await ensureConversation(tx, state);
-		const p = state.pending;
-		const taskId = await tx.createTask(
-			ReviewTask,
-			{
-				pr: next.pr,
-				generation: p.generation,
-				epoch: state.epoch,
-				headSha: state.headSha,
-				baseSha: state.baseSha,
-				baseRef: state.baseRef,
-				reason: p.reason,
-				full: p.full,
-				aiEnabled: p.aiEnabled,
-				...(p.force ? { force: p.force } : {}),
-				installationId: state.installationId,
-			},
-			{ ownership: { kind: "conversation" }, conversationId },
-		);
-		state.pending = null;
-		state.active = { taskId: taskId as number, generation: p.generation };
-		slots.held[String(taskId)] = next.pr;
-		slots.priorityBurst = next.priority ? (slots.priorityBurst ?? 0) + 1 : 0;
-	}
-	slots.waiting.unshift(...keep);
-}
-
 /** Start one reply task per queued ask (no review slot needed). Asks stay queued while paused. */
 async function drainAsks(tx: Tx, state: PrState, pr: PrKey, settings: RouteSettings): Promise<void> {
 	if (state.asks.length === 0 || settings.paused || state.closed) return;
@@ -293,17 +229,6 @@ async function drainAsks(tx: Tx, state: PrState, pr: PrKey, settings: RouteSetti
 		);
 		state.activeReplies.push(id as number);
 	}
-}
-
-/** Release a review's slot and start the next waiting review, inside the caller's commit. */
-export async function releaseSlot(tx: Tx, pr: PrKey, taskId: number, settings: RouteSettings): Promise<void> {
-	const state = await tx.doc(PrStateDoc, pr, { installationId: 0 });
-	if (state.active?.taskId === taskId) state.active = null;
-	const slots = await tx.doc(SlotsDoc);
-	delete slots.held[String(taskId)];
-	// a pending review left behind by a supersede must be queued again
-	if (state.pending && !state.closed) enqueueWaiting(slots, pr, state.pending.priority, Date.now());
-	await kick(tx, settings, slots);
 }
 
 // ─── route ───────────────────────────────────────────────────────────────
@@ -330,11 +255,7 @@ export async function route(
 			repo.pendingIndexSha = event.sha;
 			const catalog = await tx.doc(CatalogDoc);
 			catalog.repos[event.repo] = event.installationId;
-			return {
-				duplicate: false,
-				abort: [],
-				effects: [{ kind: "kick_index", installationId: event.installationId, repo: event.repo, sha: event.sha }],
-			};
+			return { duplicate: false, abort: [], effects: [] };
 		}
 
 		const pr = event.type === "pr" || event.type === "closed" ? event.snap.pr : event.pr;
@@ -392,7 +313,7 @@ export async function route(
 		// merges would feed the atlas page builder; it doesn't exist yet, so nothing is queued (the list never drained)
 
 		await drainAsks(tx, state, pr, settings);
-		await kick(tx, settings);
+		await kick(tx, settings, ReviewTask);
 		return { duplicate: false, abort, effects };
 	}, context);
 }
@@ -450,7 +371,7 @@ export async function repair(
 				await drainAsks(tx, st, pr, settings);
 			}
 		}
-		await kick(tx, settings, s);
+		await kick(tx, settings, ReviewTask, s);
 	}, context);
 	await applyAborts(harness, reAborted, context);
 	return { freed, reAborted };
