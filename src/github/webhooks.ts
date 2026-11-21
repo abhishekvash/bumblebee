@@ -79,32 +79,42 @@ export function mountWebhooks(http: Hono, deps: WebhookDeps): void {
 				const st = await deps.harness.snapshot(PrStateDoc, event.pr, deps.context);
 				if (!st || st.headSha === "") {
 					const p = await gh.pull(owner, repo, number);
-					if (p.state === "open")
-						await route(
-							deps.harness,
-							`${name}:${event.pr}:${event.commentId}:seed`,
-							{
-								type: "pr",
-								action: p.draft ? "draft" : "opened",
-								snap: {
-									installationId: event.installationId,
-									pr: event.pr,
-									owner,
-									repo,
-									number,
-									headSha: p.headSha,
-									baseSha: p.baseSha,
-									baseRef: p.baseRef,
-									author: p.author,
-									authorIsBot: isBotUser({ login: p.author, type: p.authorType }),
-									draft: p.draft,
-									title: p.title,
-									body: p.body,
-								},
+					// a closed PR the app never saw: nothing to review (the command would allocate a review of nothing)
+					if (p.state !== "open") {
+						await gh.addReaction(owner, repo, event.commentId, "confused", on).catch(() => undefined);
+						return c.json({ ok: true, ignored: "closed PR" }, 200);
+					}
+					await route(
+						deps.harness,
+						`${name}:${event.pr}:${event.commentId}:seed`,
+						{
+							type: "pr",
+							action: p.draft ? "draft" : "opened",
+							snap: {
+								installationId: event.installationId,
+								pr: event.pr,
+								owner,
+								repo,
+								number,
+								headSha: p.headSha,
+								baseSha: p.baseSha,
+								baseRef: p.baseRef,
+								author: p.author,
+								authorIsBot: isBotUser({ login: p.author, type: p.authorType }),
+								draft: p.draft,
+								title: p.title,
+								body: p.body,
 							},
-							deps.settings(),
-							deps.context,
-						);
+						},
+						deps.settings(),
+						deps.context,
+					);
+					// seeding an open PR already queues a full review: routing the command too would queue a second one.
+					// A redelivery re-routes the same seed key (an inbox duplicate), so this stays one review.
+					if (!p.draft) {
+						await gh.addReaction(owner, repo, event.commentId, "eyes", on).catch(() => undefined);
+						return c.json({ ok: true, seeded: true }, 202);
+					}
 				}
 			}
 		}

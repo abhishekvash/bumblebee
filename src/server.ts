@@ -369,10 +369,10 @@ export async function reconcilePass(
 							? "reopened"
 							: st.draft
 								? "ready"
-								: st.headSha !== p.headSha
-									? "push"
-									: baseChanged
-										? "base_changed"
+								: baseChanged
+									? "base_changed" // a full review: the base moved, whether or not the head did too
+									: st.headSha !== p.headSha
+										? "push"
 										: "edited_meta";
 				// the delivery id names the observed transition FROM the durable state revision we saw, so a later
 				// repeat of the same target state (re-close, back to draft at the same sha) is not swallowed by the inbox
@@ -397,6 +397,7 @@ export async function reconcilePass(
 				const p = await port.pull(r.owner, r.repo, number).catch(() => undefined);
 				if (p?.state !== "closed") continue;
 				const st = await harness.snapshot(PrStateDoc, key, ctx);
+				if (st?.closed) continue; // already closed here (a webhook got there first)
 				const snap: PrSnapshot = {
 					installationId: inst.id,
 					pr: key,

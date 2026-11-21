@@ -52,10 +52,18 @@ export function reduce(
 	state: PrState,
 	event: BbEvent,
 	now: number,
-): { enqueue: PendingReview | null; abortActive: boolean; asks: PendingAsk[]; effects: Effect[] } {
+): {
+	enqueue: PendingReview | null;
+	abortActive: boolean;
+	asks: PendingAsk[];
+	effects: Effect[];
+	/** The pending review was promoted to priority: move its waiting-queue entry up too. */
+	promote?: boolean;
+} {
 	const effects: Effect[] = [];
 	let enqueue: PendingReview | null = null;
 	let abortActive = false;
+	let promote = false;
 	const asks: PendingAsk[] = [];
 	const applySnap = (s: PrSnapshot) => {
 		state.headSha = s.headSha;
@@ -130,8 +138,10 @@ export function reduce(
 					// a review is running for the current head: re-run after it, full scope
 					enqueue = { generation: state.generation, reason: "command", priority: true, full: true, aiEnabled: true };
 				} else if (state.pending) {
+					// promote the queued review (and its place in the waiting queue, below) instead of adding another
 					state.pending.priority = true;
 					state.pending.full = true;
+					promote = true;
 				} else {
 					enqueue = { generation: state.generation, reason: "command", priority: true, full: true, aiEnabled: true };
 				}
@@ -160,7 +170,7 @@ export function reduce(
 		default:
 			break;
 	}
-	return { enqueue, abortActive, asks, effects };
+	return { enqueue, abortActive, asks, effects, promote };
 }
 
 // ─── commit-side helpers ─────────────────────────────────────────────────
@@ -196,7 +206,8 @@ export async function kick(tx: Tx, settings: RouteSettings, slots?: Slots): Prom
 		const next = pri && (!normal || (slots.priorityBurst ?? 0) < PRIORITY_BURST) ? pri : normal!;
 		slots.waiting.splice(slots.waiting.indexOf(next), 1);
 		const state = await tx.doc(PrStateDoc, next.pr, { installationId: 0 });
-		if (state.pending === null || state.closed) continue;
+		// a draft waits for `ready` (which queues it again): don't spend a slot on a review that would abort at once
+		if (state.pending === null || state.closed || state.draft) continue;
 		if (state.active !== null) {
 			keep.push(next);
 			continue;
@@ -330,7 +341,7 @@ export async function route(
 			if (r.enqueue) {
 				state.pending = r.enqueue;
 				enqueueWaiting(await tx.doc(SlotsDoc), pr, r.enqueue.priority, now);
-			}
+			} else if (r.promote && state.pending) enqueueWaiting(await tx.doc(SlotsDoc), pr, true, now);
 		}
 
 		catalog.prs[pr] = { open: !state.closed, updatedAt: now };
