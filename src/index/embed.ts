@@ -240,12 +240,20 @@ export async function buildSnapshot(
 	mirror: string,
 	sha: string,
 	dir: string,
-	opts: { cacheDir: string; maxFiles?: number; signal?: AbortSignal } = { cacheDir: "" },
+	opts: {
+		cacheDir: string;
+		maxFiles?: number;
+		signal?: AbortSignal;
+		/** Only build when `sha` is ahead of the current snapshot (checked under the build lock: never roll back). */
+		forwardOnly?: (current: string) => Promise<boolean>;
+	} = { cacheDir: "" },
 ): Promise<{ files: number; chunks: number; embedded: number; cached: number; ms: number; truncated: boolean }> {
 	for (let prev = building.get(dir); prev; prev = building.get(dir)) await prev.catch(() => undefined);
 	const run = (async () => {
-		const current = await fs.readFile(join(dir, "current"), "utf8").catch(() => "");
-		if (current.trim() === sha) return { files: 0, chunks: 0, embedded: 0, cached: 0, ms: 0, truncated: false };
+		const current = (await fs.readFile(join(dir, "current"), "utf8").catch(() => "")).trim();
+		const none = { files: 0, chunks: 0, embedded: 0, cached: 0, ms: 0, truncated: false };
+		if (current === sha) return none;
+		if (current && opts.forwardOnly && !(await opts.forwardOnly(current))) return none;
 		return buildSnapshotLocked(mirror, sha, dir, opts);
 	})();
 	building.set(dir, run);

@@ -327,6 +327,8 @@ export async function runDesignCheck(runtime: RT, p: Prepared, context: Context)
 			await buildSnapshot(p.mirror, target, snapshotDir, {
 				cacheDir: join(s.config.paths.index, "cache"),
 				signal: runtime.signal,
+				// re-checked under the build lock: another review may have moved the index past `target` meanwhile
+				forwardOnly: (cur) => isAncestor(p.mirror, cur, target).catch(() => false),
 			}).catch((e: Error) => {
 				if (runtime.signal.aborted) throw e;
 				degraded = `index ${current ? "refresh" : "build"} failed: ${e.message.slice(0, 200)}`;
