@@ -57,16 +57,24 @@ export type SubagentResult =
 // biome-ignore lint/suspicious/noExplicitAny: task runtime generics are irrelevant here
 type AnyRuntime = TaskRuntime<any, any, any, any>;
 
+/** Attempts per subagent run (model picks, including retries after a failure). */
+const MAX_ATTEMPTS = 4;
+
 export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, context: Context): Promise<SubagentResult> {
 	const { admission, log, dryRun } = services();
 	const tried = new Set<string>();
 	const used = new Set<string>();
 	let lastError = "";
-	// a transient failure (5xx, reset, timeout) retries the SAME provider after a short backoff: excluding it would
-	// fall through to the paid fallback, or end as "no providers configured" on a one-provider chain
+	// A transient failure (5xx, reset, timeout) retries the SAME provider once after a short backoff, so one blip doesn't
+	// jump to the paid fallback (or end as "not configured" when there is none). A second transient failure on it
+	// leaves it excluded: a provider that stays down then moves on to the next one in the chain, as before.
+	const retriedTransient = new Set<string>();
 	const retrySame = async (provider: string, attempt: number) => {
+		if (retriedTransient.has(provider)) return;
+		retriedTransient.add(provider);
 		tried.delete(provider);
-		await sleep(2000 * (attempt + 1), undefined, { signal: runtime.signal });
+		// no wait after the last attempt: nothing follows it
+		if (attempt < MAX_ATTEMPTS - 1) await sleep(2000 * (attempt + 1), undefined, { signal: runtime.signal });
 	};
 	// A request that SETTLED as a failure must not be replayed: its requestId is idempotent, so a rerun (after a
 	// RetryLater sleep or a crash) would get the old failure back without calling the model, report it again and open
@@ -92,7 +100,7 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 		await runtime.memo(doneKey, JSON.parse(JSON.stringify(r)) as any, context);
 		return r;
 	};
-	for (let attempt = 0; attempt < 4; attempt++) {
+	for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
 		const pick = await admission.pick(spec.tier, tried);
 		if ("unavailable" in pick) {
 			// No cross-model fallback (user decision): wait for the role's model. Short cooldowns wait in-process;
@@ -108,7 +116,10 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 				}
 				throw new RetryLater(pick.retryAt, pick.unavailable);
 			}
-			return { status: "unavailable", detail: pick.unavailable };
+			return {
+				status: "unavailable",
+				detail: lastError ? `${pick.unavailable}; last: ${lastError}` : pick.unavailable,
+			};
 		}
 		const { model, fallback, thinking } = pick;
 		tried.add(model.provider);
