@@ -36,7 +36,8 @@ export function reviewerInstructions(a: {
 }
 
 export function untrusted(label: string, text: string): string {
-	return `<untrusted source="${label}">\n${text.replaceAll("</untrusted>", "</ untrusted>")}\n</untrusted>`;
+	// any spelling of a closing tag (case, spaces) is neutralized, so data can't end the block early
+	return `<untrusted source="${label.replace(/["<>]/g, "_")}">\n${text.replace(/<\s*\/\s*untrusted\s*>/gi, "</ untrusted>")}\n</untrusted>`;
 }
 
 export function reviewerInput(a: {

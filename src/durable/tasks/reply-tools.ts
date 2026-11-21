@@ -8,6 +8,8 @@ export type ReplyOutcome = {
 	classification: "agree" | "false_positive" | "wont_fix" | "question" | "atlas_correction";
 	/** The model's own verdict on a `false_positive` dispute; only `true` lets a reply suppress an AI finding. */
 	agrees_false_positive?: boolean;
+	/** Grouped threads: the fingerprint of the finding the developer is talking about (one of the thread's). */
+	finding?: string;
 	lesson?: string;
 };
 const sinks = new Map<number, { result?: ReplyOutcome }>();
@@ -45,6 +47,7 @@ export async function recoverReply(
 				answer: a.answer,
 				classification: a.classification as ReplyOutcome["classification"],
 				...(typeof a.agrees_false_positive === "boolean" ? { agrees_false_positive: a.agrees_false_positive } : {}),
+				...(typeof a.finding === "string" ? { finding: a.finding } : {}),
 				...(typeof a.lesson === "string" ? { lesson: a.lesson } : {}),
 			};
 		}
@@ -68,6 +71,12 @@ const submitReply = defineTool({
 			bool({
 				description:
 					"For false_positive only: true if, after reading the code, you agree the finding is wrong; false if it stands.",
+			}),
+		),
+		finding: opt(
+			str({
+				description:
+					"Only when the thread lists several findings: the fingerprint (fp) of the one the developer's message is about.",
 			}),
 		),
 		lesson: opt(str()),

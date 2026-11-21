@@ -12,11 +12,7 @@ export const log = pino({
 		censor: "[redacted]",
 	},
 	formatters: {
-		log: (o) => {
-			const out: Record<string, unknown> = {};
-			for (const [k, v] of Object.entries(o)) out[k] = typeof v === "string" ? redactSecrets(v) : v;
-			return out;
-		},
+		log: (o) => deepRedact(o) as Record<string, unknown>,
 	},
 	hooks: {
 		logMethod(args, method) {
@@ -29,3 +25,15 @@ export const log = pino({
 });
 
 export type Log = typeof log;
+
+/** Redact credential-shaped text in every string, including ones nested in arrays and objects (bounded depth). */
+function deepRedact(v: unknown, depth = 0): unknown {
+	if (typeof v === "string") return redactSecrets(v);
+	if (depth > 6 || v === null || typeof v !== "object") return v;
+	if (v instanceof Error)
+		return { name: v.name, message: redactSecrets(v.message), stack: redactSecrets(v.stack ?? "") };
+	if (Array.isArray(v)) return v.map((x) => deepRedact(x, depth + 1));
+	const out: Record<string, unknown> = {};
+	for (const [k, x] of Object.entries(v)) out[k] = deepRedact(x, depth + 1);
+	return out;
+}

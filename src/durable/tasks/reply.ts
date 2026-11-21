@@ -99,14 +99,17 @@ async function act(task: { input: ReplyInput }, runtime: RT, context: Context): 
 					return;
 				}
 			} else await runtime.memo("answering", true, context);
+			// model answers and quoted user text can repeat a credential: redact, and neutralize marker look-alikes so
+			// only our own run marker parses
+			const text = (t: string) => redactSecrets(t).replace(/<!--\s*bb:/g, "<!-- bb\u200b:");
 			if (ask.threadCommentId !== null)
-				await gh.replyToComment(owner, repo, number, ask.threadCommentId, `${body}\n${runMarker(runId)}`);
+				await gh.replyToComment(owner, repo, number, ask.threadCommentId, `${text(body)}\n${runMarker(runId)}`);
 			else
 				await gh.createIssueComment(
 					owner,
 					repo,
 					number,
-					`> @${ask.author}: ${ask.body.startsWith("{") ? "" : ask.body.slice(0, 200)}\n\n${body}\n${runMarker(runId)}`,
+					`${text(`> @${ask.author}: ${ask.body.startsWith("{") ? "" : ask.body.slice(0, 200)}\n\n${body}`)}\n${runMarker(runId)}`,
 				);
 			await runtime.memo("answered", true, context);
 		};
@@ -120,7 +123,7 @@ async function act(task: { input: ReplyInput }, runtime: RT, context: Context): 
 			const cmd = JSON.parse(ask.body) as Command;
 			if (cmd.kind === "waive") {
 				if (!canWrite || isAuthor) {
-					await gh.addReaction(owner, repo, ask.commentId, "-1", "issue").catch(() => undefined);
+					await gh.addReaction(owner, repo, ask.commentId, "-1", ask.source ?? "issue").catch(() => undefined);
 					await say(
 						`Waivers must come from someone other than the PR author with write access. @${ask.author} can't waive \`${cmd.fp}\`.`,
 					);
@@ -131,7 +134,8 @@ async function act(task: { input: ReplyInput }, runtime: RT, context: Context): 
 					runtime,
 					async (tx: Tx) => {
 						const ledger = await tx.doc(LedgerDoc, pr, null);
-						const e = ledger.entries[cmd.fp];
+						// own keys only: a user-typed `__proto__` / `constructor` must not reach the prototype
+						const e = Object.hasOwn(ledger.entries, cmd.fp) ? ledger.entries[cmd.fp] : undefined;
 						if (!e) return false;
 						e.waiver = { by: ask.author, reason: cmd.reason || "(no reason given)", at: Date.now() };
 						e.status = "waived";
@@ -149,14 +153,9 @@ async function act(task: { input: ReplyInput }, runtime: RT, context: Context): 
 				return finish(runtime, task.input, context, ok ? "waived" : "waive: not found");
 			}
 			if (cmd.kind === "atlas") {
-				const mod = await import("../../atlas/store.ts").catch(() => undefined);
-				const page = mod ? await mod.readPage(`${owner}/${repo}`, cmd.feature) : undefined;
-				await say(
-					page
-						? `Atlas page **${cmd.feature}**:\n\n${page.slice(0, 50_000)}`
-						: `No atlas page for "${cmd.feature}" yet.`,
-				);
-				return finish(runtime, task.input, context, "atlas");
+				// product atlas pages aren't built yet (src/atlas/store.ts); say so instead of a misleading "no page"
+				await say("Atlas pages aren't available yet. This command will work once Bumblebee builds them.");
+				return finish(runtime, task.input, context, "atlas: unavailable");
 			}
 			if (cmd.kind === "forget") {
 				await say("Learnings live in `.bumblebee/learnings.md`; edit or remove the line there (via a PR).");
@@ -170,20 +169,22 @@ async function act(task: { input: ReplyInput }, runtime: RT, context: Context): 
 		}
 		const threadRoot = ask.threadCommentId;
 		const ledger = (await runtime.snapshot(LedgerDoc, pr, context))?.entries ?? {};
-		let entryFp: string | undefined;
+		let threadFps: string[] = [];
 		let threadText = "";
 		if (threadRoot !== null) {
 			const comments = await gh.listReviewComments(owner, repo, number);
 			const root = comments.find((c) => c.id === threadRoot);
 			if (!root || (root.user !== s.botLogin && s.botLogin !== "*"))
 				return finish(runtime, task.input, context, "ignored: not our thread");
-			entryFp = parseFps(root.body)[0];
+			// a grouped comment carries several findings; the model says which one the reply is about
+			threadFps = parseFps(root.body).filter((fp) => Object.hasOwn(ledger, fp));
 			threadText = comments
 				.filter((c) => c.id === threadRoot || c.inReplyTo === threadRoot)
 				.map((c) => `@${c.user}: ${c.body.replace(/<!--.*?-->/g, "")}`)
 				.join("\n\n");
 		}
-		const entry = entryFp ? ledger[entryFp] : undefined;
+		const members = threadFps.map((fp) => ledger[fp]!);
+		const entry0 = members.length === 1 ? members[0] : undefined;
 		const question = ask.threadCommentId === null ? ((JSON.parse(ask.body) as { text?: string }).text ?? "") : ask.body;
 
 		// fresh worktree at current head for code context
@@ -241,8 +242,13 @@ If their point reflects a general team convention that future reviews should res
 							type: "input",
 							requestId: `reply:${ask.id}`,
 							content: [
-								entry
-									? `Finding under discussion (${entry.deterministic ? "deterministic scanner" : "AI"}; ${entry.origin}): ${entry.title} at ${entry.path}:${entry.startLine}`
+								members.length
+									? `${members.length > 1 ? "Findings in this thread (when classifying, set `finding` to the fp of the one the developer means)" : "Finding under discussion"}:\n${members
+											.map(
+												(m) =>
+													`- fp ${m.fp} (${m.deterministic ? "deterministic scanner" : "AI"}; ${m.origin}): ${m.title} at ${m.path}:${m.startLine}`,
+											)
+											.join("\n")}`
 									: "",
 								threadText ? untrusted("thread", threadText) : "",
 								untrusted(`reply by @${ask.author}${isAuthor ? " (PR author)" : ""}`, question),
@@ -272,6 +278,9 @@ If their point reflects a general team convention that future reviews should res
 			answer: "Sorry, I couldn't produce an answer.",
 			classification: "question",
 		};
+		// which finding the reply is about: the only one in the thread, or the one the model named (a grouped thread
+		// with no valid choice gets an answer but changes no state)
+		const entry = entry0 ?? (out.finding ? members.find((m) => m.fp === out.finding) : undefined);
 		let suffix = "";
 		if (entry && out.classification === "false_positive" && !entry.deterministic && !out.agrees_false_positive)
 			suffix = "\n\n_The finding stays open. A maintainer other than the PR author can waive it if needed._";
@@ -279,16 +288,25 @@ If their point reflects a general team convention that future reviews should res
 			if (entry.deterministic)
 				suffix = `\n\n_This finding comes from a deterministic scanner, so a reply can't dismiss it. A maintainer other than the PR author can run \`@bumblebee waive ${entry.fp} <reason>\`._`;
 			else {
-				await runtime.commit(async (tx: Tx) => {
-					const l = await tx.doc(LedgerDoc, pr, null);
-					const e = l.entries[entry.fp];
-					if (e) {
-						e.status = "suppressed";
-						e.suppressedBy = ask.author;
-					}
-				}, context);
-				if (entry.threadId) await gh.resolveThread(entry.threadId).catch(() => undefined);
-				suffix = "\n\n_Marked as a false positive on this PR._";
+				const othersOpen = await commitValue(
+					runtime,
+					async (tx: Tx) => {
+						const l = await tx.doc(LedgerDoc, pr, null);
+						const e = l.entries[entry.fp];
+						if (e) {
+							e.status = "suppressed";
+							e.suppressedBy = ask.author;
+						}
+						// the thread closes only when every finding it carries is closed
+						return threadFps.some((fp) => fp !== entry.fp && l.entries[fp]?.status === "open");
+					},
+					context,
+				);
+				if (entry.threadId && !othersOpen) await gh.resolveThread(entry.threadId).catch(() => undefined);
+				suffix =
+					members.length > 1
+						? `\n\n_Marked \`${entry.fp}\` as a false positive on this PR.${othersOpen ? " The other finding(s) in this thread stay open." : ""}_`
+						: "\n\n_Marked as a false positive on this PR._";
 			}
 		}
 		if (out.lesson && canWrite) {

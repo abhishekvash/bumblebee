@@ -14,7 +14,8 @@ const PATTERNS: readonly RegExp[] = [
 	/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, // JWT
 	/(\bAuthorization:\s*(?:Basic|Bearer|token)\s+)[A-Za-z0-9+/=._~-]{8,}/gi,
 	/(\bx-access-token:)[^@\s"']+/gi,
-	/(https?:\/\/[^:\s/@]+:)[^@\s/]+(@)/g, // credentials in URLs
+	/\bnpm_[A-Za-z0-9]{36}\b/g, // npm access tokens
+	/(\b[a-z][a-z0-9+.-]*:\/\/)[^@\s/?#]+(@)/gi, // any userinfo in URLs (user:pass@ or a bare token@)
 ];
 
 export function redactSecrets(text: string): string {

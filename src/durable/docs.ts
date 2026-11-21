@@ -36,6 +36,8 @@ export type PendingAsk = {
 	body: string;
 	authorCanWrite: boolean;
 	isPrAuthor: boolean;
+	/** Where the command was written (reactions use a different endpoint for inline review comments). */
+	source?: "issue" | "review";
 };
 
 export type PrState = {

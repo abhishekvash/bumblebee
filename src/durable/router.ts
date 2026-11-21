@@ -43,8 +43,7 @@ export type Effect =
 			reaction: "-1" | "eyes";
 			on: "issue" | "review";
 	  }
-	| { kind: "kick_index"; installationId: number; repo: string; sha: string }
-	| { kind: "kick_atlas"; installationId: number; repo: string };
+	| { kind: "kick_index"; installationId: number; repo: string; sha: string };
 
 // ─── pure reducer ────────────────────────────────────────────────────────
 
@@ -142,7 +141,7 @@ export function reduce(
 					pr: event.pr,
 					commentId: event.commentId,
 					reaction: "eyes",
-					on: "issue",
+					on: event.source ?? "issue",
 				});
 			}
 			break;
@@ -322,6 +321,7 @@ export async function route(
 				body: JSON.stringify(event.command),
 				authorCanWrite: false,
 				isPrAuthor: event.author === state.author,
+				source: event.source ?? "issue",
 			});
 		} else {
 			const r = reduce(state, event, now);
@@ -335,15 +335,7 @@ export async function route(
 
 		catalog.prs[pr] = { open: !state.closed, updatedAt: now };
 
-		if (event.type === "closed" && event.merged) {
-			const repo = await tx.doc(RepoStateDoc, repoName, { installationId });
-			repo.pendingMerges.push({
-				pr: Number(pr.slice(pr.indexOf("#") + 1)),
-				mergeSha: event.mergeSha ?? event.snap.headSha,
-				at: now,
-			});
-			effects.push({ kind: "kick_atlas", installationId, repo: repoName });
-		}
+		// merges would feed the atlas page builder; it doesn't exist yet, so nothing is queued (the list never drained)
 
 		await drainAsks(tx, state, pr, settings);
 		await kick(tx, settings);

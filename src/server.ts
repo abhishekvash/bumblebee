@@ -300,8 +300,8 @@ async function runEffect(app: GitHubApp, e: Effect): Promise<void> {
 		const { owner, repo } = parsePrKey(e.pr);
 		await app.installation(e.installationId).addReaction(owner, repo, e.commentId, e.reaction, e.on);
 	} else {
-		// kick_index / kick_atlas: the durable request (RepoStateDoc.pendingIndexSha / pendingMerges) is recorded by the
-		// router; no index or atlas builder task exists yet to consume it (the design check builds its index lazily)
+		// kick_index: the durable request (RepoStateDoc.pendingIndexSha) is recorded by the router; no index builder
+		// task exists yet to consume it (the design check builds its index lazily)
 		log.debug({ effect: e.kind, repo: e.repo }, "no handler for effect yet; request kept in repo state");
 	}
 }
