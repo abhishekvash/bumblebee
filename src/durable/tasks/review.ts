@@ -437,9 +437,20 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					? { by: st.forceLabel.by, via: "label" as const }
 					: undefined;
 			const tooLarge = p.plan.size === "tooLarge";
-			const refused = tooLarge && !forcedBy;
-			const sizeKind = refused ? "refused" : tooLarge ? "forced" : p.plan.size === "large" ? "large" : "normal";
-			if (tooLarge && forcedBy) limitTask(runtime.taskId as number);
+			const aiOn = task.input.aiEnabled && p.base.config.ai;
+			// the refusal (and its headline) only applies when AI would run: with AI off, forcing changes nothing
+			const refused = aiOn && tooLarge && !forcedBy;
+			// with AI off the size policy is moot: no size line at all
+			const sizeKind = !aiOn
+				? "normal"
+				: refused
+					? "refused"
+					: tooLarge
+						? "forced"
+						: p.plan.size === "large"
+							? "large"
+							: "normal";
+			if (aiOn && tooLarge && forcedBy) limitTask(runtime.taskId as number);
 			try {
 				const checksInput = {
 					checks: p.base.checks,
@@ -463,7 +474,6 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				};
 				// stage 1 in parallel: native OCR (Sol), focused checks, design review, the blind Opus hunter;
 				// scanners already ran in `scan`
-				const aiOn = task.input.aiEnabled && p.base.config.ai;
 				const readers = aiOn && !refused;
 				const pr = { title: st?.title ?? "", body: st?.body ?? "" };
 				const [ocr, checks, design, hunted] = await settleAll([

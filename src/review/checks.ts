@@ -12,7 +12,6 @@ import type { Context } from "@earendil-works/chord/context";
 import { checkInstructions, reviewerInput, untrusted } from "../agents/prompts.ts";
 import { pool, runSubagent } from "../agents/subagent.ts";
 import { type CheckDef, matchesAny } from "../config/repo-config.ts";
-import { prDiff } from "../git/workspace.ts";
 import { exportBase, regularFiles } from "../scanners/export.ts";
 import { POLICIES } from "../scanners/policy.ts";
 import { exec } from "../scanners/types.ts";
