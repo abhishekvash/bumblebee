@@ -442,6 +442,13 @@ export function cliAtlasUrl(env: NodeJS.ProcessEnv = process.env): string | unde
 	return raw ? raw : undefined;
 }
 
+/** Optional proxy auth headers for Atlas CLI calls behind Cloudflare Access service tokens. */
+export function cliAtlasHeaders(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+	const id = env.CF_ACCESS_CLIENT_ID?.trim();
+	const secret = env.CF_ACCESS_CLIENT_SECRET?.trim();
+	return id && secret ? { "CF-Access-Client-Id": id, "CF-Access-Client-Secret": secret } : {};
+}
+
 /** Import-time logger level; never throws so startup errors still flow through `main.ts`'s catch handler. */
 export function initialLogLevel(env: NodeJS.ProcessEnv = process.env): LogLevel {
 	const parsed = z.enum(LOG_LEVELS).safeParse(env.BB_LOG_LEVEL?.trim());

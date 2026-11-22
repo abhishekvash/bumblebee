@@ -1,7 +1,7 @@
 /**
  * Boot: services → Harness (all task kinds registered) → repair → reconciler task → HTTP + admin sockets.
  */
-import { mkdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { Server as HttpServer } from "node:http";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -43,6 +43,20 @@ function scannerSettings(config: Config): ScannerSettings {
 		opengrepRules: [join(ROOT, "rules/opengrep/bumblebee-blocking.yml")],
 		extra: ADVISORY_SCANNERS,
 	};
+}
+
+function osvDbStatus(dbDir: string): { ready: boolean; ageHours: number | null; stale: boolean } {
+	try {
+		const mtimeMs = statSync(join(dbDir, "current", ".bb-refreshed")).mtimeMs;
+		const ageMs = Math.max(0, Date.now() - mtimeMs);
+		return {
+			ready: true,
+			ageHours: Math.round((ageMs / 3600_000) * 10) / 10,
+			stale: ageMs > SERVER_DEFAULTS.osvMaxDbAgeMs,
+		};
+	} catch {
+		return { ready: false, ageHours: null, stale: true };
+	}
 }
 
 const STATUS_PROVIDERS: readonly ProviderId[] = ["openai-codex", "claude-code", "openai", "anthropic"];
@@ -190,12 +204,31 @@ export async function startServer(config: Config): Promise<void> {
 			);
 			const kinds: Record<string, number> = {};
 			for (const t of insp.tasks) kinds[t.record.kind] = (kinds[t.record.kind] ?? 0) + 1;
+			const ocrHomeDir = config.pipeline.ocrHome ?? null;
+			const ocrDir = ocrHomeDir ? join(ocrHomeDir, ".opencodereview") : null;
+			const atlasFeatures = config.atlas.enabled ? (await atlasStore.listFeatures().catch(() => [])).length : 0;
 			return {
 				paused: settings.paused,
 				scheduling: insp.scheduling,
 				liveTasks: kinds,
 				providers,
 				admission: admission.snapshot(),
+				osvDb: osvDbStatus(osv.dbDir),
+				ocr: {
+					home: ocrHomeDir,
+					apiKeyConfigured: Boolean(config.pipeline.ocrApiKey),
+					homeInitialized: Boolean(ocrDir && existsSync(ocrDir)),
+					configPresent: Boolean(ocrDir && existsSync(join(ocrDir, "config.json"))),
+				},
+				keys: {
+					openaiEmbeddings: Boolean(config.embed.apiKey),
+					typesafe: Boolean(config.TYPESAFE_API_KEY),
+				},
+				atlas: {
+					enabled: config.atlas.enabled,
+					mcpEnabled: config.atlas.mcpEnabled,
+					features: atlasFeatures,
+				},
 			};
 		},
 		"refresh-osv": async () => refreshOsv(),

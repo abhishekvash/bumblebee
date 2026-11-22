@@ -71,10 +71,6 @@ async function jevExtract(files: readonly string[], cwd: string): Promise<unknow
 		maxBuffer: 64 << 20,
 		timeout: 300_000,
 		env: toolEnv({
-			TYPESAFE_API_KEY: cfg.TYPESAFE_API_KEY ?? "",
-			TYPESAFE_MODEL: cfg.models.typesafeModel,
-			...(cfg.models.typesafeBaseUrl ? { TYPESAFE_BASE_URL: cfg.models.typesafeBaseUrl } : {}),
-			BB_JEV_QUESTIONS: join(DIR, "jev-questions.json"),
 			DESIGN_REVIEW_CACHE: cfg.paths.jevCache,
 		}),
 	});

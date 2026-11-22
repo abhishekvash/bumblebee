@@ -27,6 +27,17 @@ const AdminStatusSchema = z.object({
 			reason: z.string().nullable(),
 		}),
 	),
+	osvDb: z.object({ ready: z.boolean(), ageHours: z.number().nullable(), stale: z.boolean() }).optional(),
+	ocr: z
+		.object({
+			home: z.string().nullable(),
+			apiKeyConfigured: z.boolean(),
+			homeInitialized: z.boolean(),
+			configPresent: z.boolean(),
+		})
+		.optional(),
+	keys: z.object({ openaiEmbeddings: z.boolean(), typesafe: z.boolean() }).optional(),
+	atlas: z.object({ enabled: z.boolean(), mcpEnabled: z.boolean(), features: z.number() }).optional(),
 });
 
 export type AdminStatus = {
@@ -35,6 +46,17 @@ export type AdminStatus = {
 	readonly liveTasks: Record<string, number>;
 	readonly providers: { readonly id: ProviderId; readonly configured: boolean }[];
 	readonly admission: Record<string, { inFlight: number; coolingUntil: string | null; reason: string | null }>;
+	readonly osvDb?: { readonly ready: boolean; readonly ageHours: number | null; readonly stale: boolean } | undefined;
+	readonly ocr?:
+		| {
+				readonly home: string | null;
+				readonly apiKeyConfigured: boolean;
+				readonly homeInitialized: boolean;
+				readonly configPresent: boolean;
+		  }
+		| undefined;
+	readonly keys?: { readonly openaiEmbeddings: boolean; readonly typesafe: boolean } | undefined;
+	readonly atlas?: { readonly enabled: boolean; readonly mcpEnabled: boolean; readonly features: number } | undefined;
 };
 
 export type AdminProtocol = {

@@ -86,7 +86,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ripgrep ca-
 ARG OCR_VERSION=1.13.13
 ARG CLAUDE_CODE_VERSION=2.1.328
 RUN npm install -g "@alibaba-group/open-code-review@${OCR_VERSION}" "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && npm cache clean --force
-# python3 runs the vendored jev.py (design-check extract; BB_JEV_IMPL=py fallback)
+# python3 runs the vendored jev.py (design-check symbol/literal extract)
 RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
 COPY --from=scanners /out/ /usr/local/bin/
 # `bumblebee` runs the server. Everything that reads PR content (scanners, OCR, ast-grep, rg, jev.py) runs as

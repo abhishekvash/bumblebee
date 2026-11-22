@@ -40,11 +40,13 @@ Atlas assumes every engineer behind your private ingress may read all enrolled r
 - **Personal (Tailscale Serve):**
   1. Uncomment `ports: ["127.0.0.1:8008:8008"]` in `docker-compose.yml`.
   2. Run `tailscale serve --bg http://127.0.0.1:8008`.
-  3. Set `BB_MCP_USER_HEADER=Tailscale-User-Login` (optional).
+  3. Set `BB_MCP_ALLOWED_HOSTS=<machine>.<tailnet>.ts.net` in `.env` (required — Bumblebee validates the `Host` header against DNS rebinding and returns `403 host not allowed` for unlisted hostnames).
+  4. Set `BB_MCP_USER_HEADER=Tailscale-User-Login` (optional).
 - **Company (Cloudflare Tunnel + Cloudflare Access):**
   1. Keep `hooks.company.com -> http://bumblebee:3000` (public, webhook signature verified).
   2. Add a private tunnel hostname `atlas.company.com -> http://bumblebee:8008` protected by a **Cloudflare Access** policy (SSO + service tokens for CLI/CI).
-  3. Set `BB_MCP_USER_HEADER=Cf-Access-Authenticated-User-Email` (optional).
+  3. Set `BB_MCP_ALLOWED_HOSTS=atlas.company.com` in `.env` (required — Cloudflare Tunnel forwards `Host: atlas.company.com`, which is rejected with `403 host not allowed` unless listed).
+  4. Set `BB_MCP_USER_HEADER=Cf-Access-Authenticated-User-Email` (optional).
 
 Never mount `/mcp` or `/atlas/*` onto port `3000` or `deploy/Caddyfile`.
 
@@ -101,6 +103,9 @@ repos:
 ### Validate, Push, Pull, Audit & Revert
 ```sh
 export BB_ATLAS_URL=https://atlas.company.com   # or http://127.0.0.1:8008 / Tailscale URL
+# Optional (if behind Cloudflare Access with a service token):
+# export CF_ACCESS_CLIENT_ID=<id>
+# export CF_ACCESS_CLIENT_SECRET=<secret>
 
 # Validate offline
 node src/cli.ts atlas validate ./atlas-draft

@@ -22,5 +22,3 @@ Differences from jev.py, intentional:
 - `noul` questions are sent as pi-ai `bool` (the provider maps them back to wire `noul`); answers are read as `probability`.
 - Classifier calls retry twice on error (jev.py: 3 attempts), then degrade the way jev.py does (`full` tier; manual review).
 - `extract` still shells out to jev.py (pure regex, no API). `jgrep`/native-jev search engines are not ported: the OpenAI index replaces them.
-
-Implementation switch: `BB_JEV_IMPL=py` uses jev.py for triage and screen as well (fallback while thresholds move).

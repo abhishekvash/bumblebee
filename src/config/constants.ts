@@ -41,6 +41,7 @@ export const ADMIN_DEFAULTS = {
 	maxInFlight: 4,
 	idleMs: 5 * 60_000,
 	callTimeoutMs: 120_000,
+	reconcileCallTimeoutMs: 600_000,
 	osvRefreshCallTimeoutMs: 1_900_000,
 	loginDeadlineMs: 15 * 60_000,
 } as const;

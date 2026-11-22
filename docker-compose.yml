@@ -12,6 +12,8 @@ services:
       # MCP/Atlas runs on a dedicated unauthenticated port (8008); expose only behind Tailscale Serve or Cloudflare Access.
       BB_MCP_HOST: "0.0.0.0"
       BB_MCP_PORT: "8008"
+      # Keep tunnel credentials out of the bumblebee container (the tunnel service reads .env via Compose interpolation).
+      CLOUDFLARE_TUNNEL_TOKEN: ""
       GITHUB_PRIVATE_KEY_FILE: /run/secrets/github_private_key
       GITHUB_WEBHOOK_SECRET_FILE: /run/secrets/github_webhook_secret
     secrets: [github_private_key, github_webhook_secret]

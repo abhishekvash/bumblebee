@@ -4,7 +4,8 @@
 - One Linux VM with Docker **or** Podman, ≥4 vCPU and ≥8 GB RAM (CPU and memory are capped in `docker-compose.yml` via `BB_CPUS` / `BB_MEMORY`).
 - macOS (dev): `brew install podman && podman machine init && podman machine start`. `docker-compose` and `podman compose` both work against the Podman socket.
 
-## 2. GitHub App (created in M1; see `docs/github-app.md` once it exists)
+## 2. GitHub App
+See [`docs/github-app.md`](./github-app.md) for the full step-by-step setup and recommended branch ruleset. Summary:
 - Permissions:
   - Contents: Read & write (only for pushing `bumblebee/*` branches; restrict pushes with a repository ruleset);
   - Pull requests: RW;
@@ -12,7 +13,7 @@
   - Issues: RW;
   - Metadata: R.
 - Events: `pull_request`, `issue_comment`, `pull_request_review_comment`, `check_run`, `push`, `installation`, `installation_repositories`. (Merge queues aren't supported yet: Bumblebee doesn't handle `merge_group`, so don't make it a required check on a branch that uses a merge queue.)
-- Save the private key as `secrets/github-app.private-key.pem` and the webhook secret as `secrets/github-webhook-secret.txt`. Set `GITHUB_APP_ID` in `.env`.
+- Save the private key as `secrets/github-app.private-key.pem` and the webhook secret as `secrets/github-webhook-secret.txt`. Set `GITHUB_APP_ID` and `BB_BOT_LOGIN` in `.env`.
 
 ## 3. Configure
 ```sh
@@ -22,8 +23,12 @@ mkdir -p secrets            # private key + webhook secret (never commit)
 The container runs as uid 10001 and Compose bind-mounts file secrets with their host ownership and mode, so make them
 readable by that uid without making them world-readable:
 ```sh
+# Docker or rootful Podman:
 sudo chown 10001 secrets/github-app.private-key.pem secrets/github-webhook-secret.txt
 sudo chmod 0400 secrets/github-app.private-key.pem secrets/github-webhook-secret.txt
+# Rootless Podman (maps container uid 10001 into a host subuid):
+# podman unshare chown 10001 secrets/github-app.private-key.pem secrets/github-webhook-secret.txt
+# chmod 0400 secrets/github-app.private-key.pem secrets/github-webhook-secret.txt
 ```
 The image creates `/data` owned by uid 10001 (group `bbtool`, mode 0750), so a fresh `bb-data` volume works as is.
 A volume created by an older image, or a bind mount, needs a one-time fix: ownership to the server user, and the
@@ -42,36 +47,57 @@ hold. So don't run the container with `no-new-privileges` (or a `nosuid` mount f
 the helper. Unset `BB_TOOL_RUNAS` only for local development.
 Compose pins the server to port 3000 (Caddy and the healthcheck dial it); don't set `BB_PORT` in `.env`.
 
-## 4. Start
+## 4. Start (paused first on initial deploy)
+Set `BB_PAUSED=1` in `.env` for first boot so webhooks are accepted but no reviews start until logins and the OSV offline DB are ready:
 ```sh
 docker compose --profile cloudflared up -d --build      # or: --profile caddy (needs BB_DOMAIN + ports 80/443)
 # Podman: podman compose --profile cloudflared up -d --build
+docker compose logs -f bumblebee                        # confirm "tools run as the tool user" and "bumblebee listening"
 ```
-Only `POST /webhooks` on port `3000` is exposed publicly. `/healthz` and the admin sockets stay internal. When Atlas is enabled (`BB_ATLAS_ENABLED=1`), its unauthenticated MCP server listens on its own dedicated port (`BB_MCP_PORT=8008`) for Tailscale Serve or Cloudflare Access — see `docs/atlas.md`.
+Only `POST /webhooks` on port `3000` is exposed publicly. `/healthz` and the admin sockets stay internal. When Atlas is enabled (`BB_ATLAS_ENABLED=1`), its unauthenticated MCP server listens on its own dedicated port (`BB_MCP_PORT=8008`) for Tailscale Serve or Cloudflare Access — see `docs/atlas.md` (be sure to set `BB_MCP_ALLOWED_HOSTS`).
 
-## 5. Model logins (run inside the container; credentials live in the `/data` volume)
+## 5. Model logins, OSV warm-up & unpause (inside the container; credentials live in `/data`)
 ```sh
 docker compose exec bumblebee node src/cli.ts login openai-codex   # ChatGPT/Codex subscription (primary)
 docker compose exec bumblebee claude auth login                    # Claude subscription via Claude Code CLI
-docker compose exec bumblebee node src/cli.ts status                # shows which providers are configured
+# Scrubbed env so bbtool never inherits .env API keys during interactive login:
+docker compose exec -u bbtool bumblebee env -i HOME=/data/ocr-home PATH=/usr/local/bin:/usr/bin:/bin ocr auth login
+docker compose exec bumblebee node src/cli.ts refresh-osv          # downloads ~260 MB offline vuln DB (required before first lockfile PR)
+docker compose exec bumblebee node src/cli.ts status               # confirm providers, osvDb.ready === true, and ocr.homeInitialized / apiKeyConfigured
 ```
 - OCR keeps its own config, login and sessions in `/data/ocr-home` (it runs as `bbtool`, so it can't use the
-  server's credentials). Either log in with ChatGPT:
-  ```sh
-  docker compose exec -u bbtool -e HOME=/data/ocr-home bumblebee ocr auth login
-  ```
-  or use the API route: put an `openai-responses` provider in `/data/ocr-home/.opencodereview/config.json` and set
+  server's credentials). Either log in with ChatGPT (above), or use the API route: put an `openai-responses` provider in `/data/ocr-home/.opencodereview/config.json` and set
   `OPENAI_RESPONSES_API_KEY` in `.env`. OCR then runs 2 groups at a time (per-minute token limits). The tool user
-  necessarily sees that key, since OCR makes the calls.
+  necessarily sees that key, since OCR makes the calls. (`status` reports `ocr.homeInitialized` / `ocr.configPresent` / `ocr.apiKeyConfigured`; run `docker compose exec -u bbtool bumblebee env -i HOME=/data/ocr-home PATH=/usr/local/bin:/usr/bin:/bin ocr auth status` to verify the ChatGPT login directly.)
 - `OPENAI_API_KEY` (`.env`): the design check's similarity index (text-embedding-3-large @1024; ~$1 for a 1.7k-file repo) and a paid fallback.
   Put it in its own OpenAI project with a monthly budget cap.
 - `TYPESAFE_API_KEY` (`.env`): Jev classifier for the design check (triage + screening).
 - `ANTHROPIC_API_KEY` (optional): paid Claude fallback when the Claude Code subscription is rate-limited.
 - Use **dedicated bot seats** for subscriptions where possible.
+- Once `status` looks good, flip `BB_PAUSED=0` in `.env` and apply it:
+  ```sh
+  docker compose --profile cloudflared up -d            # or: --profile caddy
+  ```
+  > **Open-PR backlog note:** Once unpaused, the 15-minute reconciler queues a full AI review for every unseen open non-draft PR across installed repos (no age filter; ~$10 / ~36 min per PR). Start with 1–2 pilot repos that have few open PRs.
 
 ## 6. Operate
-- Kill switch: `BB_PAUSED=1` in `.env`, then `docker compose up -d`. Webhooks are still accepted, but no reviews start.
-- Backups: `/data` holds SQLite, credentials, and the atlas/index. Back it up nightly using `sqlite3 .backup` (not a file copy of a WAL DB).
+- Kill switch: `BB_PAUSED=1` in `.env`, then `docker compose --profile <profile> up -d`. Webhooks are still accepted, but no reviews start. If paused for more than 48 hours, run `docker compose exec bumblebee node src/cli.ts refresh-osv` before unpausing (the reconciler doesn't refresh the OSV DB while paused, so stale DBs fail closed on lockfile PRs).
+- Manual catch-up sync (warning: queues full AI reviews for every unseen open non-draft PR across installed repos):
+  ```sh
+  docker compose exec bumblebee node src/cli.ts reconcile
+  ```
+- Go-live smoke test (on a pilot repo, advisory-only before enabling branch protection):
+  1. Open a draft PR → verify HTTP `202` in GitHub App **Recent Deliveries** and neutral `Bumblebee (draft)` Check Run.
+  2. Mark it ready → verify `Bumblebee` Check Run completes, sticky summary + bounded PR description + Merge Confidence render.
+  3. Comment `@bumblebee review` → verify `eyes` reaction and re-review; reply in a Bumblebee review thread → verify bot reply.
+  4. If Atlas is enabled, verify from a client machine on the tailnet (or with Cloudflare Access service token env vars `CF_ACCESS_CLIENT_ID` & `CF_ACCESS_CLIENT_SECRET`):
+     - `node src/cli.ts atlas list --url https://<your-atlas-host>` (or `curl -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" https://<your-atlas-host>/healthz`).
+- Backups: `/data` holds SQLite (`bumblebee.sqlite`), **plaintext** OAuth subscription tokens (`/data/auth`), and `/data/atlas` (nothing is encrypted by Bumblebee on disk). Run [`deploy/backup.sh`](../deploy/backup.sh) on a nightly cron (takes a single read-only `VACUUM INTO` snapshot staged in `0700` `/data/run`, bundles `bumblebee.sqlite` + `/data/auth` + `/data/atlas` into a `0600` local tarball, and prunes old archives):
+  ```cron
+  0 3 * * * /path/to/bumblebee/deploy/backup.sh
+  ```
+  Encrypt backup archives with `age`, `restic`, or `gpg` before transferring them off-host. `/data/ocr-home` is not included (re-run `ocr auth login` after a restore).
+- Upgrades: `git pull && docker compose --profile <profile> up -d --build`. In-flight durable tasks resume from their last checkpoint after restart.
 
 ### Review size and cost
 Every PR is split once into a **review plan**: units of at most `BB_PLAN_CHARS` (100,000) characters of diff, grouped

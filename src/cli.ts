@@ -4,6 +4,7 @@
  *
  *   bumblebee status
  *   bumblebee refresh-osv
+ *   bumblebee reconcile
  *   bumblebee login <provider>
  *   bumblebee atlas <validate|push|pull|list|show|refresh|log|revert>
  */
@@ -13,7 +14,7 @@ import { callAdmin } from "./admin/socket.ts";
 import { readLocalBundle, writeLocalBundle } from "./atlas/bundle.ts";
 import { AtlasBundleSchema, type JournalEntry, toAtlasBundle } from "./atlas/schema.ts";
 import { ADMIN_DEFAULTS } from "./config/constants.ts";
-import { cliAtlasUrl, cliPaths } from "./config/env.ts";
+import { cliAtlasHeaders, cliAtlasUrl, cliPaths } from "./config/env.ts";
 import { errorMessage, isRecord } from "./core/errors.ts";
 import { redactSecrets } from "./core/redact.ts";
 
@@ -55,7 +56,7 @@ async function fetchJson(
 	url: string,
 	init: { method?: string; body?: string; headers?: Record<string, string> } = {},
 ): Promise<{ status: number; body: unknown }> {
-	const headers = new Headers(init.headers);
+	const headers = new Headers({ ...cliAtlasHeaders(), ...init.headers });
 	if (init.body && !headers.has("content-type")) headers.set("content-type", "application/json");
 	const res = await fetch(url, {
 		...(init.method !== undefined ? { method: init.method } : {}),
@@ -253,6 +254,12 @@ async function main(): Promise<void> {
 			process.exitCode = r.ok ? 0 : 1;
 			return;
 		}
+		case "reconcile": {
+			const r = await callAdmin(sockets.adminSocket, "reconcile", undefined, ADMIN_DEFAULTS.reconcileCallTimeoutMs);
+			console.log(JSON.stringify(r, null, 2));
+			process.exitCode = r.failed.length > 0 ? 1 : 0;
+			return;
+		}
 		case "login": {
 			const provider = args[0];
 			if (!provider) throw new Error("usage: bumblebee login <provider>   (e.g. openai-codex)");
@@ -293,11 +300,11 @@ async function main(): Promise<void> {
 			return;
 		}
 		case undefined:
-			console.log("usage: bumblebee <status|refresh-osv|login <provider>|atlas ...>");
+			console.log("usage: bumblebee <status|refresh-osv|reconcile|login <provider>|atlas ...>");
 			process.exitCode = 0;
 			return;
 		default:
-			console.log("usage: bumblebee <status|refresh-osv|login <provider>|atlas ...>");
+			console.log("usage: bumblebee <status|refresh-osv|reconcile|login <provider>|atlas ...>");
 			process.exitCode = 1;
 	}
 }
