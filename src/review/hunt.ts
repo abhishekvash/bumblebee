@@ -8,42 +8,63 @@
 
 import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
-import { defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { type ConversationId, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { z } from "zod";
 import { untrusted } from "../agents/prompts.ts";
 import { pool, runSubagent } from "../agents/subagent.ts";
 import { bindingOf, grepTool, listFilesTool, persistBinding, readFileTool } from "../agents/tools.ts";
-import { envInt } from "../config/tunables.ts";
+import { PIPELINE_DEFAULTS } from "../config/constants.ts";
 import type { Finding } from "../core/finding.ts";
 import type { AnyRuntime } from "../durable/util.ts";
+import { services } from "../runtime.ts";
 import {
 	checkQuotes,
 	type Evidence,
+	EvidenceZod,
 	evidenceSchema,
 	FACTS_GUIDE,
-	type Impact,
+	ImpactZod,
 	impactSchema,
-	type Reach,
+	ReachZod,
 	reachSchema,
 	related,
 	severityOf,
 } from "./evidence.ts";
 import { excludeHint } from "./prompts.ts";
 
-type RawRow = { item: string; kind: string; invariant: string; holds: "yes" | "no" | "unclear" };
-type RawFinding = {
-	path: string;
-	startLine: number;
-	endLine: number;
-	category: string;
-	title: string;
-	body: string;
-	suggestion?: string;
-	trigger: string;
-	reach: Reach;
-	impact: Impact;
-	evidence: Evidence[];
-};
+const RawRowSchema = z.object({
+	item: z.string(),
+	kind: z.string(),
+	invariant: z.string(),
+	holds: z.enum(["yes", "no", "unclear"]),
+});
+const RawFindingSchema = z.object({
+	path: z.string(),
+	startLine: z.number(),
+	endLine: z.number(),
+	category: z.string(),
+	title: z.string(),
+	body: z.string(),
+	suggestion: z.string().optional(),
+	trigger: z.string(),
+	reach: ReachZod,
+	impact: ImpactZod,
+	evidence: z.array(EvidenceZod).default([]),
+});
+const RawHuntNoteSchema = z.object({
+	ledger: z.array(RawRowSchema),
+	findings: z.array(RawFindingSchema),
+});
+
+export function parseHuntNote(
+	raw: unknown,
+): { ok: true; data: z.infer<typeof RawHuntNoteSchema> } | { ok: false; missing: boolean; error: string } {
+	if (raw === undefined) return { ok: false, missing: true, error: "ended without submit_hunt" };
+	const parsed = RawHuntNoteSchema.safeParse(raw);
+	if (!parsed.success) return { ok: false, missing: false, error: parsed.error.message };
+	return { ok: true, data: parsed.data };
+}
 
 const submitHuntTool = defineTool({
 	name: "submit_hunt",
@@ -75,7 +96,7 @@ const submitHuntTool = defineTool({
 		),
 	}),
 	execute: async (args, api, context) => {
-		const b = bindingOf(api.conversationId as number);
+		const b = bindingOf(api.conversationId);
 		b.notes.push({ ledger: args.ledger, findings: args.findings });
 		b.reported = true;
 		await persistBinding(api, context);
@@ -138,7 +159,7 @@ export type HuntOutcome = {
 	tokens: number;
 	usd: number;
 	model?: string;
-	conversations: number[];
+	conversations: ConversationId[];
 	/** Review areas the units belong to. */
 	areas?: number;
 	/** Plan units read (one conversation each). */
@@ -165,9 +186,6 @@ export type HuntUnit = {
 /** A review area (other areas are listed so the hunter knows what is someone else's). */
 export type HuntArea = { name: string; paths: string[] };
 
-/** Hunter conversations at a time (BB_HUNT_PARALLEL); an invalid value falls back to the default instead of 0 workers. */
-const HUNT_PARALLEL = envInt("BB_HUNT_PARALLEL", 4);
-
 const sha16 = (...xs: string[]) => {
 	const h = createHash("sha256");
 	for (const x of xs) h.update(x).update("\0");
@@ -190,9 +208,12 @@ export async function hunt(
 		/** The repo's `exclude` globs (a reach hint). */
 		exclude?: readonly string[];
 		slicesCut?: number;
+		/** Concurrent hunter conversations (default PIPELINE_DEFAULTS.huntParallel). */
+		parallel?: number;
 	},
 	context: Context,
 ): Promise<HuntOutcome> {
+	const unitReads: Record<number, { done: true } | { failed: string }> = {};
 	const out: HuntOutcome = {
 		status: "done",
 		findings: [],
@@ -204,7 +225,7 @@ export async function hunt(
 		tokens: 0,
 		usd: 0,
 		conversations: [],
-		unitReads: {},
+		unitReads,
 		...(a.slicesCut ? { slicesCut: a.slicesCut } : {}),
 	};
 	const units = a.units.filter((u) => u.paths.length > 0);
@@ -268,13 +289,19 @@ export async function hunt(
 			failures.set(unit.index, `${partName(unit)}: ${r.detail}`);
 			return;
 		}
-		const note = r.notes.at(-1) as { ledger: RawRow[]; findings: RawFinding[] } | undefined;
-		if (!note) {
-			failures.set(unit.index, `${partName(unit)}: ended without submit_hunt`);
+		const parsedNote = parseHuntNote(r.notes.at(-1));
+		if (!parsedNote.ok) {
+			if (!parsedNote.missing)
+				services().log.warn({ unit: unit.index, err: parsedNote.error }, "submit_hunt schema drift");
+			failures.set(
+				unit.index,
+				`${partName(unit)}: ${parsedNote.missing ? "ended without submit_hunt" : `invalid submit_hunt payload: ${parsedNote.error.slice(0, 120)}`}`,
+			);
 			return;
 		}
+		const note = parsedNote.data;
 		failures.delete(unit.index);
-		out.unitReads![unit.index] = { done: true };
+		unitReads[unit.index] = { done: true };
 		out.tokens += r.usage.tokens;
 		out.usd += r.usage.usd;
 		out.reads += r.calls;
@@ -318,11 +345,12 @@ export async function hunt(
 			});
 		}
 	}
-	await pool(units, HUNT_PARALLEL, runUnit);
+	const parallel = a.parallel ?? PIPELINE_DEFAULTS.huntParallel;
+	await pool(units, parallel, runUnit);
 	// a failed unit gets one more try in this task (runSubagent starts a fresh round for a settled failure)
 	const retry = units.filter((u) => failures.has(u.index));
-	if (retry.length) await pool(retry, HUNT_PARALLEL, runUnit);
-	for (const [k, why] of failures) out.unitReads![k] = { failed: why };
+	if (retry.length) await pool(retry, parallel, runUnit);
+	for (const [k, why] of failures) unitReads[k] = { failed: why };
 	const failed = [...failures.values()];
 	if (failed.length === units.length) return { ...out, status: "failed", detail: failed.join("; ").slice(0, 400) };
 	if (failed.length) return { ...out, status: "partial", detail: failed.join("; ").slice(0, 400) };

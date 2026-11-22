@@ -1,4 +1,5 @@
 import pino from "pino";
+import { initialLogLevel } from "./config/env.ts";
 import { redactSecrets } from "./core/redact.ts";
 
 /**
@@ -6,25 +7,30 @@ import { redactSecrets } from "./core/redact.ts";
  * `execFile` error message that repeats git's `Authorization:` argument) is redacted too.
  */
 export const log = pino({
-	level: process.env.BB_LOG_LEVEL ?? "info",
+	level: initialLogLevel(),
 	redact: {
 		paths: ["*.token", "*.apiKey", "*.access", "*.refresh", "*.privateKey", "*.authorization", "headers.authorization"],
 		censor: "[redacted]",
 	},
 	formatters: {
-		log: (o) => deepRedact(o) as Record<string, unknown>,
+		log: (o) => deepRedactRecord(o),
 	},
 	hooks: {
 		logMethod(args, method) {
-			const a = args as unknown[];
-			for (let i = 0; i < a.length; i++) if (typeof a[i] === "string") a[i] = redactSecrets(a[i] as string);
-			return method.apply(this, a as Parameters<typeof method>);
+			const redacted = args.map((item) => (typeof item === "string" ? redactSecrets(item) : item));
+			return method.apply(this, redacted as Parameters<typeof method>);
 		},
 	},
 	base: { svc: "bumblebee" },
 });
 
 export type Log = typeof log;
+
+function deepRedactRecord(o: Record<string, unknown>, depth = 0): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	for (const [k, x] of Object.entries(o)) out[k] = deepRedact(x, depth + 1);
+	return out;
+}
 
 /** Redact credential-shaped text in every string, including ones nested in arrays and objects (bounded depth). */
 function deepRedact(v: unknown, depth = 0): unknown {
@@ -33,7 +39,5 @@ function deepRedact(v: unknown, depth = 0): unknown {
 	if (v instanceof Error)
 		return { name: v.name, message: redactSecrets(v.message), stack: redactSecrets(v.stack ?? "") };
 	if (Array.isArray(v)) return v.map((x) => deepRedact(x, depth + 1));
-	const out: Record<string, unknown> = {};
-	for (const [k, x] of Object.entries(v)) out[k] = deepRedact(x, depth + 1);
-	return out;
+	return deepRedactRecord(v as Record<string, unknown>, depth);
 }

@@ -1,9 +1,17 @@
 /**
  * All Bumblebee durable state: pi-durable documents in the Harness storage (no side tables).
- * Validated shapes and the M0 spike: spikes/durable-toy/FINDINGS.md.
  */
-import { defineDoc, defineDocFamily, type JsonObject } from "@earendil-works/pi-durable";
+import {
+	type ConversationId,
+	defineDoc,
+	defineDocFamily,
+	type JsonObject,
+	type TaskId,
+} from "@earendil-works/pi-durable";
+import { SERVER_DEFAULTS } from "../config/constants.ts";
+import type { Severity } from "../core/finding.ts";
 import type { PrKey } from "../core/pr-key.ts";
+import type { Command } from "../github/events.ts";
 
 export type { PrKey };
 
@@ -16,6 +24,7 @@ export type ReviewReason =
 	| "command"
 	| "rerequested"
 	| "reconcile";
+
 export type PendingReview = {
 	generation: number;
 	reason: ReviewReason;
@@ -25,21 +34,28 @@ export type PendingReview = {
 	/** `@bumblebee review --force` by this writer: review in full even above the size ceiling (this head only). */
 	force?: string;
 };
-export type PendingAsk = {
-	id: string;
-	commentId: number;
-	threadCommentId: number | null;
-	author: string;
-	body: string;
-	authorCanWrite: boolean;
-	isPrAuthor: boolean;
-	/** Where the command was written (reactions use a different endpoint for inline review comments). */
-	source?: "issue" | "review";
-};
+
+export type PendingAsk =
+	| {
+			kind: "thread_reply";
+			id: string;
+			commentId: number;
+			threadCommentId: number;
+			author: string;
+			body: string;
+	  }
+	| {
+			kind: "command";
+			id: string;
+			commentId: number;
+			source: "issue" | "review";
+			author: string;
+			command: Command;
+	  };
 
 export type PrState = {
 	installationId: number;
-	conversationId: number | null;
+	conversationId: ConversationId | null;
 	epoch: number;
 	generation: number;
 	headSha: string;
@@ -54,13 +70,13 @@ export type PrState = {
 	body: string;
 	pending: PendingReview | null;
 	asks: PendingAsk[];
-	active: { taskId: number; generation: number } | null;
-	activeReplies: number[];
+	active: { taskId: TaskId; generation: number } | null;
+	activeReplies: TaskId[];
 	lastReviewedSha: string | null;
 	/** Code paths no reviewer read in the last published review: the next incremental review reads them whole. */
-	unreadPaths?: string[];
+	unreadPaths: string[];
 	/** The force-review label, recorded only when a writer added it; cleared when it is removed. */
-	forceLabel?: { by: string; at: number } | null;
+	forceLabel: { by: string; at: number } | null;
 	updatedAt: number;
 };
 
@@ -89,6 +105,7 @@ export const PrStateDoc = defineDocFamily<PrState, { installationId: number }>({
 		active: null,
 		activeReplies: [],
 		lastReviewedSha: null,
+		unreadPaths: [],
 		forceLabel: null,
 		updatedAt: 0,
 	}),
@@ -104,7 +121,7 @@ export type LedgerEntry = {
 	startLine: number;
 	endLine: number;
 	side: "LEFT" | "RIGHT";
-	severity: string;
+	severity: Severity;
 	title: string;
 	deterministic: boolean;
 	blocking: boolean;
@@ -130,7 +147,7 @@ export const LedgerDoc = defineDocFamily<Ledger, null>({
 
 /** Delivery ids already routed. Pruned by the reconciler after `INBOX_TTL_MS`. */
 export type Inbox = { seen: Record<string, number> };
-export const INBOX_TTL_MS = 7 * 24 * 3600_000;
+export const INBOX_TTL_MS = SERVER_DEFAULTS.inboxTtlMs;
 export const InboxDoc = defineDoc<Inbox>({
 	kind: "bb.inbox",
 	version: 1,
@@ -143,13 +160,13 @@ export type Slots = {
 	held: Record<string, PrKey>; // taskId → pr
 	waiting: { pr: PrKey; priority: boolean; since: number }[];
 	/** Priority reviews started in a row since the last normal one (fairness across kicks). */
-	priorityBurst?: number;
+	priorityBurst: number;
 };
 export const SlotsDoc = defineDoc<Slots>({
 	kind: "bb.slots",
 	version: 1,
 	scope: "session",
-	initial: () => ({ held: {}, waiting: [] }),
+	initial: () => ({ held: {}, waiting: [], priorityBurst: 0 }),
 	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 50,
 });
 
@@ -166,38 +183,12 @@ export const OutboxDoc = defineDocFamily<Outbox, null>({
 	checkpointWhen: () => true,
 });
 
-export type RepoState = {
-	installationId: number;
-	defaultBranch: string;
-	indexSha: string | null;
-	pendingMerges: { pr: number; mergeSha: string; at: number }[];
-	atlasTaskId: number | null;
-	indexTaskId: number | null;
-	pendingIndexSha: string | null;
-};
-export const RepoStateDoc = defineDocFamily<RepoState, { installationId: number }>({
-	kind: "bb.repoState",
-	version: 1,
-	scope: "session",
-	family: true,
-	initial: (seed) => ({
-		installationId: seed.installationId,
-		defaultBranch: "main",
-		indexSha: null,
-		pendingMerges: [],
-		atlasTaskId: null,
-		indexTaskId: null,
-		pendingIndexSha: null,
-	}),
-	checkpointWhen: () => true,
-});
-
-/** Session-wide registry of known PRs and repos (docs can't be scanned by family). */
-export type Catalog = { prs: Record<PrKey, { open: boolean; updatedAt: number }>; repos: Record<string, number> };
+/** Session-wide registry of known PRs (docs can't be scanned by family). */
+export type Catalog = { prs: Record<PrKey, { open: boolean; updatedAt: number }> };
 export const CatalogDoc = defineDoc<Catalog>({
 	kind: "bb.catalog",
 	version: 1,
 	scope: "session",
-	initial: () => ({ prs: {}, repos: {} }),
+	initial: () => ({ prs: {} }),
 	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 50,
 });

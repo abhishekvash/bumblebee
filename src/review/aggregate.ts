@@ -121,7 +121,7 @@ export function aggregate(input: AggregateInput): Aggregated {
 			const keepP = SEVERITY_RANK[a.severity] >= SEVERITY_RANK[b.severity];
 			const [win, lose] = keepP ? [p, q] : [q, p];
 			kept.delete(lose);
-			const agreed = new Set([...((win.finding.meta?.agreedBy as string[] | undefined) ?? [keepP ? ra : rb]), ra, rb]);
+			const agreed = new Set([...(win.finding.meta?.agreedBy ?? [keepP ? ra : rb]), ra, rb]);
 			win.finding = { ...win.finding, meta: { ...win.finding.meta, agreedBy: [...agreed] } };
 			if (!keepP) break;
 		}

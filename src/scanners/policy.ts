@@ -3,21 +3,23 @@
  * merge-base AND match their scanner's policy here. Bump POLICY_VERSION when this changes; it is printed in the
  * Check Run so reviewers can tell which policy judged a PR.
  */
-import type { Severity } from "../core/finding.ts";
+import type { FindingMeta, Severity } from "../core/finding.ts";
 
 export const POLICY_VERSION = "2026-11-21.2";
+
+export type ScannerName = "betterleaks" | "osv" | "opengrep" | "ast-grep" | "zizmor" | "actionlint";
 
 export type ScannerPolicy = {
 	readonly security: boolean;
 	/** Decide whether one finding blocks. Unknown severities are handled explicitly per scanner. */
-	readonly blocks: (f: { severity: Severity; rule: string; meta?: Record<string, unknown> }) => boolean;
+	readonly blocks: (f: { severity: Severity; rule: string; meta?: FindingMeta }) => boolean;
 	readonly description: string;
 };
 
 /** Opengrep: only rules we curated (bundled, pinned) can block, and only at ERROR/HIGH confidence. */
 export const OPENGREP_BLOCKING_RULE_PREFIX = "bumblebee.blocking.";
 
-export const POLICIES: Record<string, ScannerPolicy> = {
+export const POLICIES: Record<ScannerName, ScannerPolicy> = {
 	betterleaks: {
 		security: true,
 		blocks: () => true,

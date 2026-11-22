@@ -59,7 +59,7 @@ export function exec(
 				timeout: opts.timeoutMs ?? 300_000,
 				// bounded per child (scanners run in parallel, two children each): over-budget output fails the run
 				maxBuffer: 64 << 20,
-				signal: opts.signal,
+				...(opts.signal ? { signal: opts.signal } : {}),
 				env: toolEnv(opts.env),
 			},
 			(error, stdout, stderr) => {

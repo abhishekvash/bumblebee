@@ -7,6 +7,8 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import type { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { errorMessage, isRecord } from "../core/errors.ts";
+import { KeyedQueue } from "../core/keyed-queue.ts";
 import { parsePrKey } from "../core/pr-key.ts";
 import { PrStateDoc } from "../durable/docs.ts";
 import { applyAborts, type Effect, type RouteSettings, route } from "../durable/router.ts";
@@ -38,15 +40,15 @@ export function mountWebhooks(http: Hono, deps: WebhookDeps): void {
 		if (!delivery) return c.json({ error: "missing delivery id" }, 400);
 		let event: BbEvent;
 		try {
-			const payload = JSON.parse(raw) as unknown;
-			if (typeof payload !== "object" || payload === null || Array.isArray(payload)) throw new Error("not an object");
-			event = normalize(name, payload as Record<string, unknown>, {
+			const payload: unknown = JSON.parse(raw);
+			if (!isRecord(payload)) throw new Error("not an object");
+			event = normalize(name, payload, {
 				mention: deps.mention,
 				botLogin: deps.botLogin,
 				appId: deps.app.appId,
 			});
-		} catch (e) {
-			deps.log.warn({ delivery, event: name, err: (e as Error).message }, "malformed webhook payload");
+		} catch (e: unknown) {
+			deps.log.warn({ delivery, event: name, err: errorMessage(e) }, "malformed webhook payload");
 			return c.json({ error: "malformed payload" }, 400);
 		}
 		const log = deps.log.child({ delivery, event: name, type: event.type });
@@ -61,9 +63,9 @@ export function mountWebhooks(http: Hono, deps: WebhookDeps): void {
 			let perm: string;
 			try {
 				perm = await deps.app.installation(event.installationId).permission(owner, repo, event.by);
-			} catch (err) {
+			} catch (err: unknown) {
 				// a lookup failure is not a denial: nothing is recorded, so a redelivery can retry it
-				log.warn({ err: (err as Error).message, by: event.by }, "permission lookup failed (force label)");
+				log.warn({ err: errorMessage(err), by: event.by }, "permission lookup failed (force label)");
 				return c.json({ error: "permission lookup failed" }, 503);
 			}
 			if (!["admin", "maintain", "write"].includes(perm)) {
@@ -81,9 +83,9 @@ export function mountWebhooks(http: Hono, deps: WebhookDeps): void {
 				let perm: string;
 				try {
 					perm = await gh.permission(owner, repo, event.author);
-				} catch (err) {
+				} catch (err: unknown) {
 					// a lookup failure is not a denial: nothing is recorded, so a redelivery can retry it
-					log.warn({ err: (err as Error).message, author: event.author }, "permission lookup failed");
+					log.warn({ err: errorMessage(err), author: event.author }, "permission lookup failed");
 					await gh.addReaction(owner, repo, event.commentId, "confused", on).catch(() => undefined);
 					return c.json({ error: "permission lookup failed" }, 503);
 				}
@@ -140,8 +142,8 @@ export function mountWebhooks(http: Hono, deps: WebhookDeps): void {
 		void (async () => {
 			await applyAborts(deps.harness, outcome.abort, deps.context);
 			for (const e of outcome.effects)
-				await runEffect(deps.app, deps.harness, deps.context, e).catch((err) =>
-					log.warn({ err: (err as Error).message, effect: e.kind }, "effect failed"),
+				await runEffect(deps.app, deps.harness, deps.context, e).catch((err: unknown) =>
+					log.warn({ err: errorMessage(err), effect: e.kind }, "effect failed"),
 				);
 		})();
 		return c.json({ ok: true }, 202);
@@ -150,10 +152,15 @@ export function mountWebhooks(http: Hono, deps: WebhookDeps): void {
 
 /** Post-commit route effects (GitHub API writes that need no durable state). */
 export async function runEffect(app: GitHubApp, harness: Harness, context: Context, e: Effect): Promise<void> {
-	if (e.kind === "neutral_check") await postDraftCheck(app, harness, context, e);
-	else if (e.kind === "react") {
-		const { owner, repo } = parsePrKey(e.pr);
-		await app.installation(e.installationId).addReaction(owner, repo, e.commentId, e.reaction, e.on);
+	switch (e.kind) {
+		case "neutral_check":
+			await postDraftCheck(app, harness, context, e);
+			break;
+		case "react": {
+			const { owner, repo } = parsePrKey(e.pr);
+			await app.installation(e.installationId).addReaction(owner, repo, e.commentId, e.reaction, e.on);
+			break;
+		}
 	}
 }
 
@@ -163,7 +170,7 @@ export async function runEffect(app: GitHubApp, harness: Harness, context: Conte
  * per PR and fenced on the current state (the PR may have been marked ready or pushed since the effect was made);
  * every caller (webhooks, reconcile) goes through here.
  */
-const draftLocks = new Map<string, Promise<unknown>>();
+const draftQueue = new KeyedQueue();
 export const DRAFT_CHECK_NAME = "Bumblebee (draft)";
 export function postDraftCheck(
 	app: GitHubApp,
@@ -171,30 +178,21 @@ export function postDraftCheck(
 	context: Context,
 	e: Extract<Effect, { kind: "neutral_check" }>,
 ): Promise<void> {
-	const prev = draftLocks.get(e.pr) ?? Promise.resolve();
-	const next = prev
-		.catch(() => undefined)
-		.then(async () => {
-			const st = await harness.snapshot(PrStateDoc, e.pr, context);
-			if (!st?.draft || st.closed || st.headSha !== e.headSha) return;
-			const { owner, repo } = parsePrKey(e.pr);
-			const gh = app.installation(e.installationId);
-			const ext = `${e.pr}:draft:${e.headSha}`;
-			if (!(await gh.findCheckRun(owner, repo, e.headSha, ext, DRAFT_CHECK_NAME)))
-				await gh.createCheckRun(owner, repo, {
-					headSha: e.headSha,
-					externalId: ext,
-					name: DRAFT_CHECK_NAME,
-					status: "completed",
-					conclusion: "neutral",
-					title: e.title,
-					summary: e.summary,
-				});
-		});
-	const tail = next.catch(() => undefined);
-	draftLocks.set(e.pr, tail);
-	void tail.then(() => {
-		if (draftLocks.get(e.pr) === tail) draftLocks.delete(e.pr);
+	return draftQueue.run(e.pr, async () => {
+		const st = await harness.snapshot(PrStateDoc, e.pr, context);
+		if (!st?.draft || st.closed || st.headSha !== e.headSha) return;
+		const { owner, repo } = parsePrKey(e.pr);
+		const gh = app.installation(e.installationId);
+		const ext = `${e.pr}:draft:${e.headSha}`;
+		if (!(await gh.findCheckRun(owner, repo, e.headSha, ext, DRAFT_CHECK_NAME)))
+			await gh.createCheckRun(owner, repo, {
+				headSha: e.headSha,
+				externalId: ext,
+				name: DRAFT_CHECK_NAME,
+				status: "completed",
+				conclusion: "neutral",
+				title: e.title,
+				summary: e.summary,
+			});
 	});
-	return next;
 }

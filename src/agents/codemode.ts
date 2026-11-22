@@ -6,6 +6,7 @@
  */
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
+import { services } from "../runtime.ts";
 import { grepTool, listFilesTool, readFileTool } from "./tools.ts";
 
 export const REVIEWER_CODEMODE = createCodemodeExtension({
@@ -14,7 +15,7 @@ export const REVIEWER_CODEMODE = createCodemodeExtension({
 	inlineBudget: 1500,
 });
 
-export const codemodeEnabled = (): boolean => process.env.BB_CODEMODE !== "0";
+export const codemodeEnabled = (): boolean => services().config.pipeline.codemode;
 
 /** Model-facing filter when code mode is on: hide the read tools from the model (scripts still call them). */
 export const CODEMODE_MODEL_TOOLS = { remove: [readFileTool, grepTool, listFilesTool] };

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import { type Finding, fingerprint } from "../src/core/finding.ts";
 import type { LedgerEntry } from "../src/durable/docs.ts";
 import { type FunnelWork, finalizeFunnel, funnelSummary } from "../src/review/funnel.ts";
@@ -59,7 +60,7 @@ describe("funnel & render determinism", () => {
 			tokens: 1000,
 			usd: 0.05,
 			model: "claude-opus-5-5",
-			conversations: [1],
+			conversations: [1 as ConversationId],
 			checks: {
 				[ocrFp]: {
 					status: "confirmed",
@@ -92,7 +93,7 @@ describe("funnel & render determinism", () => {
 			tokens: 800,
 			usd: 0.04,
 			model: "claude-opus-5-5",
-			conversations: [1],
+			conversations: [1 as ConversationId],
 			areas: 1,
 			units: 1,
 		},

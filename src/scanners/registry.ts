@@ -7,6 +7,8 @@
  */
 import { existsSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
+import { SCANNER_DEFAULTS } from "../config/constants.ts";
+import { errorMessage } from "../core/errors.ts";
 import { redactSecrets } from "../core/redact.ts";
 import { removeTree, toolDir } from "../tooluser.ts";
 import { OPT_IN_SCANNERS } from "./advisory.ts";
@@ -57,8 +59,6 @@ const isInfraFailure = (r: ScanResult) =>
 	r.completion === "infra_unavailable" || (r.completion === "tool_failed" && SPAWN_ERROR.test(r.detail ?? ""));
 
 const breaker = new Map<string, { failures: number; openUntil: number }>();
-const BREAKER_THRESHOLD = 3;
-const BREAKER_COOLDOWN_MS = 10 * 60_000;
 
 export async function runScanners(
 	scanners: readonly Scanner[],
@@ -87,7 +87,7 @@ export async function runScanners(
 				security: s.security,
 				findings: [],
 				durationMs: 0,
-				detail: (e as Error).message,
+				detail: errorMessage(e),
 			});
 			let r: ScanResult;
 			try {
@@ -102,7 +102,8 @@ export async function runScanners(
 			else if (isInfraFailure(r)) {
 				const cur = breaker.get(s.name) ?? { failures: 0, openUntil: 0 };
 				cur.failures++;
-				if (cur.failures >= BREAKER_THRESHOLD) cur.openUntil = Date.now() + BREAKER_COOLDOWN_MS;
+				if (cur.failures >= SCANNER_DEFAULTS.breakerThreshold)
+					cur.openUntil = Date.now() + SCANNER_DEFAULTS.breakerCooldownMs;
 				breaker.set(s.name, cur);
 			}
 			// details are checkpointed and published (summary, Check Run): never carry a credential from tool output

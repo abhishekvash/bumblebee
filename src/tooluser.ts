@@ -14,13 +14,18 @@ import { execFile } from "node:child_process";
 import { chmodSync, chownSync, existsSync, promises as fs, lstatSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { hostProcessEnv, toolUserEnv } from "./config/env.ts";
+import { errorMessage, isRecord } from "./core/errors.ts";
 
 const run = promisify(execFile);
 
+function currentUid(): number {
+	if (typeof process.getuid !== "function") throw new Error("process.getuid is unavailable on this platform");
+	return process.getuid();
+}
+
 /** Path of the bb-runas helper, or undefined when tools run as the current user. Read per call (dry runs, tests). */
-export const runasHelper = (): string | undefined => process.env.BB_TOOL_RUNAS || undefined;
-const toolGid = () => Number(process.env.BB_TOOL_GID ?? 10002);
-const toolHome = () => process.env.BB_TOOL_HOME ?? "/home/bbtool";
+export const runasHelper = (): string | undefined => toolUserEnv().runas;
 
 /** argv for running `cmd args…` as the tool user (unchanged when no helper is configured). */
 export function asTool(cmd: string, args: readonly string[]): [string, string[]] {
@@ -33,23 +38,21 @@ export function asTool(cmd: string, args: readonly string[]): [string, string[]]
  * try to rewrite a read-only index), and `safe.directory=*` so git accepts repos owned by the server user.
  */
 export function toolEnv(extra: Record<string, string> = {}): Record<string, string> {
+	const host = hostProcessEnv();
+	const tu = toolUserEnv();
 	const env: Record<string, string> = {
 		// absolute entries only: an empty or relative PATH entry would resolve a bare tool name from the tool's cwd,
 		// which is the PR checkout
-		PATH:
-			(process.env.PATH ?? "")
-				.split(":")
-				.filter((d) => d.startsWith("/"))
-				.join(":") || "/usr/local/bin:/usr/bin:/bin",
-		HOME: process.env.HOME ?? "/tmp",
+		PATH: host.sanitizedPath,
+		HOME: host.home,
 		LC_ALL: "C",
 	};
-	if (runasHelper()) {
-		env.HOME = toolHome();
+	if (tu.runas) {
+		env.HOME = tu.home;
 		env.GIT_OPTIONAL_LOCKS = "0";
 	}
 	Object.assign(env, extra);
-	if (runasHelper()) {
+	if (tu.runas) {
 		const n = Number(env.GIT_CONFIG_COUNT ?? 0) || 0;
 		env[`GIT_CONFIG_KEY_${n}`] = "safe.directory";
 		env[`GIT_CONFIG_VALUE_${n}`] = "*";
@@ -74,13 +77,14 @@ type Shared = "readable" | "writable";
 /** Give a directory the shared tool group and mode (no-op without the helper). Must be owned by the server user. */
 function share(path: string, kind: Shared): void {
 	const mode = kind === "writable" ? 0o2770 : 0o2750;
+	const gid = toolUserEnv().gid;
 	try {
-		chownSync(path, process.getuid!(), toolGid());
+		chownSync(path, currentUid(), gid);
 		chmodSync(path, mode);
-	} catch (e) {
+	} catch (e: unknown) {
 		// created by an earlier run with the right bits (or by bbtool itself inside a writable dir): fine
 		const st = statSync(path);
-		if (st.gid !== toolGid() || (st.mode & 0o7777 & mode) !== mode) throw e;
+		if (st.gid !== gid || (st.mode & 0o7777 & mode) !== mode) throw e;
 	}
 }
 
@@ -89,11 +93,12 @@ function share(path: string, kind: Shared): void {
  * group: group bbtool, group-readable (directories also traversable). Entries owned by anyone else are left alone.
  */
 function adoptTree(path: string): void {
-	const uid = process.getuid!();
+	const uid = currentUid();
+	const gid = toolUserEnv().gid;
 	const walk = (p: string) => {
 		const st = lstatSync(p);
 		if (st.uid !== uid || st.isSymbolicLink()) return;
-		if (st.gid !== toolGid()) chownSync(p, uid, toolGid());
+		if (st.gid !== gid) chownSync(p, uid, gid);
 		if (st.isDirectory()) {
 			chmodSync(p, (st.mode & 0o7777) | 0o2750);
 			for (const e of readdirSync(p)) walk(join(p, e));
@@ -124,9 +129,8 @@ export async function removeTree(path: string): Promise<void> {
 	try {
 		await fs.rm(path, { recursive: true, force: true });
 		return;
-	} catch (e) {
-		const helper = runasHelper();
-		if (!helper) throw e;
+	} catch (e: unknown) {
+		if (!runasHelper()) throw e;
 	}
 	await run(...asTool("rm", ["-rf", "--", path]), { env: toolEnv(), timeout: 120_000 }).catch(() => undefined);
 	await fs.rm(path, { recursive: true, force: true });
@@ -141,12 +145,13 @@ export async function removeTree(path: string): Promise<void> {
  */
 export function prepareDataDir(
 	dataDir: string,
-	paths: { db: string; private: string[]; readable: string[]; writable: string[] },
-) {
-	if (!runasHelper()) return;
+	paths: { db: string; private: readonly string[]; readable: readonly string[]; writable: readonly string[] },
+): void {
+	const tu = toolUserEnv();
+	if (!tu.runas) return;
 	process.umask(0o027);
 	mkdirSync(dataDir, { recursive: true });
-	chownSync(dataDir, process.getuid!(), toolGid());
+	chownSync(dataDir, currentUid(), tu.gid);
 	chmodSync(dataDir, 0o750);
 	for (const p of paths.private) {
 		mkdirSync(p, { recursive: true, mode: 0o700 });
@@ -168,21 +173,30 @@ export function prepareDataDir(
  * Prove the separation before serving: the helper really switches to the tool uid, the tool user can't read any
  * secret path, and it can read checkouts and write its own directories. Throws (the server refuses to start).
  */
-export async function selfCheck(c: { secret: string[]; readable: string[]; writable: string[] }): Promise<void> {
-	const helper = runasHelper();
+export async function selfCheck(c: {
+	secret: readonly string[];
+	readable: readonly string[];
+	writable: readonly string[];
+}): Promise<void> {
+	const tu = toolUserEnv();
+	const helper = tu.runas;
 	if (!helper) return;
 	const as = (cmd: string, args: string[]) =>
 		run(...asTool(cmd, args), { env: toolEnv(), timeout: 30_000 }).then(
 			(r) => ({ ok: true, out: r.stdout.trim(), err: "" }),
-			(e: { stdout?: string; stderr?: string; message?: string }) => ({
-				ok: false,
-				out: String(e.stdout ?? "").trim(),
-				err: String(e.stderr ?? e.message ?? "").trim(),
-			}),
+			(e: unknown) => {
+				const stdout = isRecord(e) && typeof e.stdout === "string" ? e.stdout : "";
+				const stderr = isRecord(e) && typeof e.stderr === "string" ? e.stderr : "";
+				return {
+					ok: false,
+					out: stdout.trim(),
+					err: (stderr || errorMessage(e)).trim(),
+				};
+			},
 		);
 	const problems: string[] = [];
 	const id = await as("id", ["-u"]);
-	const want = String(process.env.BB_TOOL_UID ?? 10002);
+	const want = String(tu.uid);
 	if (!id.ok || id.out !== want)
 		problems.push(
 			`${helper} does not switch to uid ${want} (got ${id.out || "nothing"}${id.err ? `: ${id.err}` : ""})`,

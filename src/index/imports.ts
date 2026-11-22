@@ -8,6 +8,8 @@
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
+import { z } from "zod";
+import { isRecord } from "../core/errors.ts";
 import { git } from "../git/workspace.ts";
 import { listBlobs, readBlobs } from "./blobs.ts";
 
@@ -17,7 +19,13 @@ const TS_IMPORT =
 const PY_IMPORT = /^[ \t]*(?:from[ \t]+([.\w]+)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\n#;]+))|import[ \t]+([.\w]+))/gm;
 const GO_IMPORT = /^\s*(?:import\s+)?(?:[\w.]+\s+)?"([^"]+)"\s*(?:\/\/.*|\/\*.*\*\/\s*)?$/gm;
 
-export type ImportGraph = { sha: string; imports: Record<string, string[]>; importedBy: Record<string, string[]> };
+const ImportGraphSchema = z.object({
+	sha: z.string(),
+	imports: z.record(z.string(), z.array(z.string())),
+	importedBy: z.record(z.string(), z.array(z.string())),
+});
+
+export type ImportGraph = z.infer<typeof ImportGraphSchema>;
 
 type Alias = { root: string; prefix: string; exact: boolean; targets: string[] };
 
@@ -25,7 +33,7 @@ type Alias = { root: string; prefix: string; exact: boolean; targets: string[] }
 function stripJsonc(text: string): string {
 	let out = "";
 	for (let i = 0; i < text.length; i++) {
-		const c = text[i]!;
+		const c = text.charAt(i);
 		if (c === '"') {
 			const s = i;
 			for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === "\\") i++;
@@ -40,8 +48,6 @@ function stripJsonc(text: string): string {
 	}
 	return out.replace(/,(\s*[}\]])/g, "$1");
 }
-
-const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
 
 /** tsconfig `compilerOptions.paths` per project root, e.g. web-app: "@/*" → ["./src/*"]. */
 async function loadAliases(mirror: string, sha: string, all: readonly string[]): Promise<Alias[]> {
@@ -125,17 +131,17 @@ function resolvePy(
 	files: ReadonlySet<string>,
 	pyFiles: readonly string[],
 ): string | undefined {
-	const relative = mod.startsWith(".");
+	const dots = /^\.+/.exec(mod)?.[0];
 	let base: string;
-	if (relative) {
-		const ups = mod.match(/^\.+/)![0].length;
+	if (dots) {
+		const ups = dots.length;
 		const dir = from.split("/").slice(0, -ups);
 		base = [...dir, ...mod.slice(ups).split(".").filter(Boolean)].join("/");
 	} else base = mod.split(".").join("/");
 	const cands = [`${base}.py`, `${base}/__init__.py`];
 	for (const c of cands) if (files.has(c)) return c;
 	// common layouts for absolute imports: src/<pkg>, backend/src/<pkg>
-	if (!relative) for (const c of cands) for (const f of pyFiles) if (f.endsWith(`/${c}`)) return f;
+	if (!dots) for (const c of cands) for (const f of pyFiles) if (f.endsWith(`/${c}`)) return f;
 	return undefined;
 }
 
@@ -170,7 +176,7 @@ export async function buildImportGraph(mirror: string, sha: string, maxFiles = 2
 		sha,
 		tree.map((b) => b.path),
 	);
-	const imports: Record<string, string[]> = Object.create(null);
+	const imports: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
 	await readBlobs(
 		mirror,
 		sources.filter((b) => b.size <= 500_000),
@@ -179,12 +185,14 @@ export async function buildImportGraph(mirror: string, sha: string, maxFiles = 2
 			const deps = new Set<string>();
 			if (/\.(ts|tsx|js|jsx|mjs)$/.test(f))
 				for (const m of text.matchAll(TS_IMPORT)) {
-					const r = resolveTs(f, m[1]!, files, aliases);
+					const spec = m[1];
+					if (!spec) continue;
+					const r = resolveTs(f, spec, files, aliases);
 					if (r) deps.add(r);
 				}
 			else if (f.endsWith(".py"))
 				for (const m of text.matchAll(PY_IMPORT)) {
-					const mods = m[4] ? [m[4]] : pyTargets(m[1]!, m[2] ?? m[3] ?? "");
+					const mods = m[4] ? [m[4]] : m[1] ? pyTargets(m[1], m[2] ?? m[3] ?? "") : [];
 					for (const mod of mods) {
 						const r = resolvePy(f, mod, files, pyFiles);
 						if (r) deps.add(r);
@@ -192,7 +200,8 @@ export async function buildImportGraph(mirror: string, sha: string, maxFiles = 2
 				}
 			else if (f.endsWith(".go") && goModule)
 				for (const m of text.matchAll(GO_IMPORT)) {
-					const p = m[1]!;
+					const p = m[1];
+					if (!p) continue;
 					const dir = p === goModule ? "" : p.startsWith(`${goModule}/`) ? p.slice(goModule.length + 1) : undefined;
 					if (dir === undefined) continue;
 					for (const g of goDirs.get(dir) ?? []) deps.add(g);
@@ -201,11 +210,12 @@ export async function buildImportGraph(mirror: string, sha: string, maxFiles = 2
 			if (deps.size) imports[f] = [...deps];
 		},
 	);
-	const importedBy: Record<string, string[]> = Object.create(null);
+	const importedBy: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
 	for (const [f, ds] of Object.entries(imports))
 		for (const d of ds) {
-			if (!Object.hasOwn(importedBy, d)) importedBy[d] = [];
-			importedBy[d]!.push(f);
+			const list = Object.hasOwn(importedBy, d) ? importedBy[d] : undefined;
+			if (list) list.push(f);
+			else importedBy[d] = [f];
 		}
 	return { sha, imports, importedBy };
 }
@@ -223,7 +233,7 @@ export async function graphFor(
 	const file = join(dir, `imports-${sha}.json`);
 	const cached = await fs
 		.readFile(file, "utf8")
-		.then((t) => JSON.parse(t) as ImportGraph)
+		.then((t) => ImportGraphSchema.parse(JSON.parse(t)))
 		.catch(() => undefined);
 	if (cached) {
 		await fs.utimes(file, new Date(), new Date()).catch(() => undefined);
@@ -235,7 +245,7 @@ export async function graphFor(
 		await fs.mkdir(dir, { recursive: true });
 		const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
 		await fs.writeFile(tmp, JSON.stringify(g));
-		await fs.rename(tmp, file).catch(async (e) => {
+		await fs.rename(tmp, file).catch(async (e: unknown) => {
 			await fs.rm(tmp, { force: true });
 			throw e;
 		});

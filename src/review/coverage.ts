@@ -6,6 +6,7 @@
  * reasons are an allow-list: OCR's own scope (unsupported extension, binary, deleted, the repo's exclude) is no gap;
  * a size, path or secret exclusion is a gap unless the Opus hunter read the file; anything else is a gap.
  */
+import { must } from "../core/must.ts";
 import type { OcrReviewOutcome } from "./ocr-review.ts";
 import { isSource, type ReviewPlan } from "./plan.ts";
 
@@ -164,15 +165,18 @@ export function planCoverage(i: CoverageInput): Coverage {
 			out.gaps.push({
 				stage,
 				units,
-				paths: [...new Set(units.flatMap((k) => plan.units[k]!.paths.filter(reads1)))],
+				paths: [...new Set(units.flatMap((k) => must(plan.units[k], `unknown unit ${k}`).paths.filter(reads1)))],
 				reason,
 			});
 	};
 	/** A path counts as read by a stage only when every unit holding it (among `units`) was read. */
 	const readPaths = (units: readonly number[], reads: UnitReads | undefined) => {
 		const ok = new Map<string, boolean>();
-		for (const k of units)
-			for (const p of plan.units[k]!.paths) ok.set(p, (ok.get(p) ?? true) && !!reads?.[k] && "done" in reads[k]!);
+		for (const k of units) {
+			const r = reads?.[k];
+			const done = !!r && "done" in r;
+			for (const p of must(plan.units[k], `unknown unit ${k}`).paths) ok.set(p, (ok.get(p) ?? true) && done);
+		}
 		return [...ok].filter(([, v]) => v).map(([p]) => p);
 	};
 
@@ -188,7 +192,14 @@ export function planCoverage(i: CoverageInput): Coverage {
 		const files = c.files ? new Set(c.files) : undefined;
 		unitGaps(`check ${c.name}`, expected, { kind: "ran" }, c.reads, files ? (p) => files.has(p) : undefined);
 		const read = new Set(readPaths(expected, c.reads));
-		const failedPaths = new Set(expected.filter((k) => !("done" in c.reads[k]!)).flatMap((k) => plan.units[k]!.paths));
+		const failedPaths = new Set(
+			expected
+				.filter((k) => {
+					const r = c.reads[k];
+					return !r || !("done" in r);
+				})
+				.flatMap((k) => must(plan.units[k], `unknown unit ${k}`).paths),
+		);
 		// a rule-backed check re-read every file ast-grep scanned (a clean file has no hits to examine)
 		const scanned = (c.scanned ?? []).filter((p) => !failedPaths.has(p));
 		out.reread[`check:${c.name}`] = [...new Set([...read, ...scanned])];
@@ -201,7 +212,9 @@ export function planCoverage(i: CoverageInput): Coverage {
 	const byReason = new Map<string, string[]>();
 	for (const g of ocr.gaps) byReason.set(g.reason, [...(byReason.get(g.reason) ?? []), g.path]);
 	for (const [reason, paths] of byReason) {
-		const units = codeUnits.filter((k) => plan.units[k]!.paths.some((p) => paths.includes(p)));
+		const units = codeUnits.filter((k) =>
+			must(plan.units[k], `unknown unit ${k}`).paths.some((p) => paths.includes(p)),
+		);
 		out.gaps.push({ stage: "OCR", units, paths, reason });
 	}
 

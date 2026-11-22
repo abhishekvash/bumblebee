@@ -1,17 +1,19 @@
 /**
  * Idempotent GitHub writes. Each write is an *intent* in bb.outbox (keyed per review run), executed, then marked
  * done in its own commit. After a crash, a pending intent is RECONCILED against GitHub by hidden markers before
- * retrying, so nothing is posted twice (validated in spikes/durable-toy + spikes/github).
+ * retrying, so nothing is posted twice.
  *
  * The outbox is driven from inside a task phase; `commit` is the task runtime's commit.
  */
 import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonObject, Tx } from "@earendil-works/pi-durable";
+import { errorMessage, httpStatus, isRecord } from "../core/errors.ts";
+import { must } from "../core/must.ts";
 import { redactSecrets } from "../core/redact.ts";
 import { type Outbox, OutboxDoc } from "../durable/docs.ts";
 import { parseFps, runMarker, SUMMARY_MARKER } from "../review/markers.ts";
-import type { GitHubPort, ReviewComment } from "./client.ts";
+import type { CheckConclusion, GitHubPort, ReviewComment } from "./client.ts";
 
 type Commit = <T>(change: (tx: Tx) => T | Promise<T>, context: Context) => Promise<T>;
 type Snapshot = (key: string) => Promise<Readonly<Outbox> | undefined>;
@@ -103,7 +105,7 @@ export class Publisher {
 		externalId = checkExternalId(externalId, this.#runId);
 		summary = redactSecrets(summary);
 		title = redactSecrets(title);
-		const r = await this.#intent(
+		const r = await this.#intent<{ id: number }>(
 			"check.create",
 			async () => {
 				const found = await this.#gh.findCheckRun(this.#owner, this.#repo, headSha, externalId, "Bumblebee");
@@ -122,10 +124,16 @@ export class Publisher {
 				).id,
 			}),
 		);
-		return r.id as number;
+		return r.id;
 	}
 
-	async completeCheck(id: number, conclusion: string, title: string, summary: string, text: string): Promise<void> {
+	async completeCheck(
+		id: number,
+		conclusion: CheckConclusion,
+		title: string,
+		summary: string,
+		text: string,
+	): Promise<void> {
 		// scanner diagnostics and model text can repeat a secret; Check Run output is visible to anyone with read access
 		title = redactSecrets(title);
 		summary = redactSecrets(summary);
@@ -153,7 +161,7 @@ export class Publisher {
 			const all = await this.#gh.listIssueComments(this.#owner, this.#repo, this.#number);
 			return all.find((c) => c.body.includes(SUMMARY_MARKER) && c.user === this.#botLogin);
 		};
-		const r = await this.#intent(
+		const r = await this.#intent<{ id: number }>(
 			`summary.${phase}`,
 			async () => {
 				const c = await find();
@@ -169,7 +177,7 @@ export class Publisher {
 				return { id: (await this.#gh.createIssueComment(this.#owner, this.#repo, this.#number, body)).id };
 			},
 		);
-		return r.id as number;
+		return r.id;
 	}
 
 	/**
@@ -196,6 +204,7 @@ export class Publisher {
 					for (const fp of parseFps(c.body)) m.set(fp, c.id);
 			return m;
 		};
+		const firstFp = (c: { fps: string[] }) => must(c.fps[0], "review comment missing fingerprint");
 		for (let i = 0; i < comments.length; i += CHUNK) {
 			const chunk = comments.slice(i, i + CHUNK);
 			// keyed by the chunk's fingerprints, not its position: a regrouped replay is a different intent
@@ -204,12 +213,12 @@ export class Publisher {
 				.digest("hex")
 				.slice(0, 16);
 			const name = `review.chunk.${fpKey}`;
-			const result = await this.#intent(
+			const result = await this.#intent<{ ids: number[]; rejected: string[][] }>(
 				name,
 				async () => {
 					const have = await existing();
 					return chunk.every((c) => c.fps.every((fp) => have.has(fp)))
-						? { ids: chunk.map((c) => have.get(c.fps[0]!)!), rejected: [] as string[][] }
+						? { ids: chunk.map((c) => must(have.get(firstFp(c)), "expected reconciled comment id")), rejected: [] }
 						: undefined;
 				},
 				async () => {
@@ -225,11 +234,11 @@ export class Publisher {
 								body: `${reviewBody}\n${runMarker(this.#runId)}`,
 								comments: list.map((c) => c.comment),
 							});
-						} catch (e) {
+						} catch (e: unknown) {
 							// bisect only anchor errors; request-wide 422s (validation, spam) propagate
-							if ((e as { status?: number }).status !== 422 || !isAnchorError(e)) throw e;
+							if (httpStatus(e) !== 422 || !isAnchorError(e)) throw e;
 							if (list.length === 1) {
-								bad.push(list[0]!.fps);
+								bad.push(must(list[0], "expected single comment").fps);
 								return;
 							}
 							const mid = Math.floor(list.length / 2);
@@ -240,7 +249,7 @@ export class Publisher {
 					await post(todo);
 					const badSet = new Set(bad.map((b) => b.join(",")));
 					const missing = (m: Map<string, number>) =>
-						chunk.filter((c) => !badSet.has(c.fps.join(",")) && !m.has(c.fps[0]!));
+						chunk.filter((c) => !badSet.has(c.fps.join(",")) && !m.has(firstFp(c)));
 					let after = new Map<string, number>();
 					// pace mutations (secondary rate limits), then wait for created comments to become listable
 					for (let attempt = 0; attempt < 3; attempt++) {
@@ -250,14 +259,15 @@ export class Publisher {
 					}
 					// still not visible: fall back to the summary rather than losing the finding
 					for (const c of missing(after)) bad.push(c.fps);
-					return { ids: chunk.map((c) => after.get(c.fps[0]!) ?? 0), rejected: bad };
+					return { ids: chunk.map((c) => after.get(firstFp(c)) ?? 0), rejected: bad };
 				},
 			);
-			const ids = result.ids as number[];
+			const ids = result.ids;
 			chunk.forEach((c, j) => {
-				if (ids[j]) for (const fp of c.fps) posted.set(fp, ids[j]!);
+				const id = ids[j];
+				if (id) for (const fp of c.fps) posted.set(fp, id);
 			});
-			rejected.push(...(result.rejected as string[][]));
+			rejected.push(...result.rejected);
 		}
 		return { posted, rejected };
 	}
@@ -306,8 +316,9 @@ export class Publisher {
 
 /** A 422 caused by an inline anchor (line/path/hunk outside the diff), as opposed to a request-wide rejection. */
 function isAnchorError(e: unknown): boolean {
-	const err = e as { message?: string; response?: { data?: { message?: string; errors?: unknown } } };
-	const data = err.response?.data;
-	const text = `${err.message ?? ""} ${data?.message ?? ""} ${JSON.stringify(data?.errors ?? "")}`;
+	const response = isRecord(e) && isRecord(e.response) ? e.response : undefined;
+	const data = response && isRecord(response.data) ? response.data : undefined;
+	const dataMsg = typeof data?.message === "string" ? data.message : "";
+	const text = `${errorMessage(e)} ${dataMsg} ${JSON.stringify(data?.errors ?? "")}`;
 	return /\b(line|start_line|path|position|hunk|side|diff)\b/i.test(text);
 }

@@ -51,7 +51,10 @@ export class GitHubApp {
 		// suspended installations are still listed but can't mint tokens
 		return all
 			.filter((i) => !i.suspended_at)
-			.map((i) => ({ id: Number(i.id), account: (i.account as { login?: string } | null)?.login ?? "" }));
+			.map((i) => ({
+				id: Number(i.id),
+				account: i.account && "login" in i.account ? i.account.login : "",
+			}));
 	}
 
 	async installationRepos(installationId: number): Promise<{ owner: string; repo: string; defaultBranch: string }[]> {
@@ -60,7 +63,7 @@ export class GitHubApp {
 			auth: { appId: this.#creds.appId, privateKey: this.#creds.privateKey, installationId },
 		});
 		const all = await octo.paginate(octo.rest.apps.listReposAccessibleToInstallation, { per_page: 100 });
-		return (all as unknown as { owner: { login: string }; name: string; default_branch: string; archived: boolean }[])
+		return all
 			.filter((r) => !r.archived)
 			.map((r) => ({ owner: r.owner.login, repo: r.name, defaultBranch: r.default_branch }));
 	}

@@ -3,8 +3,9 @@
  * open PRs on GitHub so missed webhooks (pushes, reopens, drafts, base changes, closes) are caught up.
  */
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import type { Harness } from "@earendil-works/pi-durable";
-import { parsePrKey, prKey } from "../core/pr-key.ts";
+import type { Harness, TaskId } from "@earendil-works/pi-durable";
+import { errorMessage } from "../core/errors.ts";
+import { isPrKey, type PrKey, parsePrKey, prKey } from "../core/pr-key.ts";
 import { CatalogDoc, INBOX_TTL_MS, PrStateDoc } from "../durable/docs.ts";
 import { applyAborts, type Effect, type RouteSettings, repair, route } from "../durable/router.ts";
 import { log } from "../log.ts";
@@ -27,40 +28,42 @@ export async function reconcilePass(
 	const failed: string[] = [];
 	const catalog = await harness.snapshot(CatalogDoc, ctx);
 	// open catalogued PRs grouped by repo, once (the catalog keeps every PR ever seen)
-	const openByRepo = new Map<string, string[]>();
+	const openByRepo = new Map<string, PrKey[]>();
 	for (const [key, c] of Object.entries(catalog?.prs ?? {})) {
-		if (!c.open) continue;
+		if (!c.open || !isPrKey(key)) continue;
 		const repo = key.slice(0, key.indexOf("#"));
 		openByRepo.set(repo, [...(openByRepo.get(repo) ?? []), key]);
 	}
-	const after = async (out: { abort: number[]; effects: Effect[] }) => {
+	const after = async (out: { abort: readonly TaskId[]; effects: Effect[] }) => {
 		await applyAborts(harness, out.abort, ctx);
 		for (const e of out.effects)
-			await onEffect?.(e).catch((err: Error) => log.warn({ err: err.message, effect: e.kind }, "effect failed"));
+			await onEffect?.(e).catch((err: unknown) =>
+				log.warn({ err: errorMessage(err), effect: e.kind }, "effect failed"),
+			);
 	};
 	const installations = await app.installations();
 	for (const inst of installations) {
 		const port: GitHubPort = app.installation(inst.id);
-		const repos = await app.installationRepos(inst.id).catch((e: Error) => {
-			failed.push(`installation ${inst.id}: ${e.message.slice(0, 200)}`);
+		const repos = await app.installationRepos(inst.id).catch((e: unknown) => {
+			failed.push(`installation ${inst.id}: ${errorMessage(e).slice(0, 200)}`);
 			return undefined;
 		});
 		if (!repos) continue;
 		for (const r of repos) {
 			// a webhook that lands after this point is newer than the listing: route() then skips the PR
 			const listedAt = Date.now();
-			const pulls = await port.listOpenPulls(r.owner, r.repo).catch((e: Error) => {
-				failed.push(`${r.owner}/${r.repo}: ${e.message.slice(0, 200)}`);
+			const pulls = await port.listOpenPulls(r.owner, r.repo).catch((e: unknown) => {
+				failed.push(`${r.owner}/${r.repo}: ${errorMessage(e).slice(0, 200)}`);
 				return undefined;
 			});
 			if (!pulls) continue;
-			const open = new Set<string>();
+			const open = new Set<PrKey>();
 			for (const p of pulls) {
 				const key = prKey(r.owner, r.repo, p.number);
 				open.add(key);
 				const st = await harness.snapshot(PrStateDoc, key, ctx);
-				const baseChanged = !!st && (st.baseRef !== p.baseRef || st.baseSha !== p.baseSha);
-				const metaChanged = !!st && (st.title !== p.title || st.body !== p.body);
+				const baseChanged = Boolean(st) && (st?.baseRef !== p.baseRef || st?.baseSha !== p.baseSha);
+				const metaChanged = Boolean(st) && (st?.title !== p.title || st?.body !== p.body);
 				if (st && st.headSha === p.headSha && !st.closed && st.draft === p.draft && !baseChanged && !metaChanged)
 					continue;
 				const snap: PrSnapshot = {
@@ -138,7 +141,6 @@ export async function reconcilePass(
 						type: "closed",
 						snap,
 						merged: p.merged,
-						mergeSha: p.merged ? (p.mergeSha ?? null) : null,
 					},
 					settings,
 					ctx,

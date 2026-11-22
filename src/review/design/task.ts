@@ -1,15 +1,13 @@
 /**
- * Design check (M7a): triage → design reviewer subagent with design tools → ≤7 findings in the summary's Design
+ * Design check: triage → design reviewer subagent with design tools → ≤7 findings in the summary's Design
  * section (never inline, never blocking).
  *
  *   design_extract  → jev.py extract (symbols + literals of the changed files)
  *   design_search   → OpenAI-embedding index of the DEFAULT branch (src/index/embed.ts) + rg on literals
- *   design_screen   → jev.py screen --hits (Jev pick-best + pair-screen, composite tiers)
+ *   design_screen   → Jev (jev.ts: pick-best + pair-screen, composite tiers)
  *
- * Triage and screen use the TS port (jev.ts, M7b; calibration in spikes/m7/calibrate.ts); BB_JEV_IMPL=py falls back to
- * jev.py. Extract still uses jev.py.
- * Triage: Without TYPESAFE_API_KEY the tier is "full" and screening is skipped (jev.py's own
- * no-key fallback); without an index the sweep is "degraded" (rg-only) and says so.
+ * Without TYPESAFE_API_KEY triage returns "full" and screening is skipped; without an index the sweep is
+ * "degraded" (rg-only) and says so.
  */
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -19,12 +17,14 @@ import { promisify } from "node:util";
 import type { Context } from "@earendil-works/chord/context";
 import { type ConversationId, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { z } from "zod";
 import { codemodeEnabled, REVIEWER_CODEMODE } from "../../agents/codemode.ts";
 import { untrusted } from "../../agents/prompts.ts";
 import { ensureTaskConversation, pool, RetryLater, reportedTurn } from "../../agents/subagent.ts";
 import { bindReviewer, grepTool, listFilesTool, readFileTool, unbindReviewer } from "../../agents/tools.ts";
-import { envInt } from "../../config/tunables.ts";
+import { errorMessage } from "../../core/errors.ts";
 import type { Finding } from "../../core/finding.ts";
+import { must } from "../../core/must.ts";
 import type { AnyRuntime } from "../../durable/util.ts";
 import { git, isAncestor, showFile } from "../../git/workspace.ts";
 import { buildSnapshot, loadSnapshot, search } from "../../index/embed.ts";
@@ -40,23 +40,49 @@ const run = promisify(execFile);
 const DIR = import.meta.dirname;
 const JEV = join(DIR, "jev.py");
 
-async function jev(args: string[], cwd: string): Promise<unknown> {
-	const { stdout } = await run(...asTool("python3", ["-I", JEV, ...args, "--repo", cwd]), {
+const HitSchema = z.object({
+	file: z.string(),
+	start: z.number(),
+	end: z.number(),
+	p: z.number(),
+	via: z.string(),
+	text: z.string(),
+});
+const HitsMapSchema = z.record(z.string(), z.array(HitSchema));
+
+const DesignFindingSchema = z.object({
+	lens: z.string(),
+	path: z.string(),
+	line: z.number(),
+	title: z.string(),
+	principle: z.string(),
+	refactoring: z.string(),
+	cost: z.enum(["small", "medium", "large"]),
+});
+const DesignResultSchema = z.object({
+	report: z.string(),
+	findings: z.array(DesignFindingSchema),
+});
+
+async function jevExtract(files: readonly string[], cwd: string): Promise<unknown> {
+	const cfg = services().config;
+	const { stdout } = await run(...asTool("python3", ["-I", JEV, "extract", "--new", ...files, "--repo", cwd]), {
 		cwd,
 		maxBuffer: 64 << 20,
 		timeout: 300_000,
 		env: toolEnv({
-			TYPESAFE_API_KEY: services().config.TYPESAFE_API_KEY ?? "",
-			...(process.env.TYPESAFE_MODEL ? { TYPESAFE_MODEL: process.env.TYPESAFE_MODEL } : {}),
-			...(process.env.TYPESAFE_BASE_URL ? { TYPESAFE_BASE_URL: process.env.TYPESAFE_BASE_URL } : {}),
+			TYPESAFE_API_KEY: cfg.TYPESAFE_API_KEY ?? "",
+			TYPESAFE_MODEL: cfg.models.typesafeModel,
+			...(cfg.models.typesafeBaseUrl ? { TYPESAFE_BASE_URL: cfg.models.typesafeBaseUrl } : {}),
 			BB_JEV_QUESTIONS: join(DIR, "jev-questions.json"),
-			DESIGN_REVIEW_CACHE: join(services().config.BB_DATA_DIR, "jev-cache"),
+			DESIGN_REVIEW_CACHE: cfg.paths.jevCache,
 		}),
 	});
-	return JSON.parse(stdout);
+	return JSON.parse(stdout) as unknown;
 }
 
-type Hit = { file: string; start: number; end: number; p: number; via: string; text: string };
+type Hit = z.infer<typeof HitSchema>;
+type DesignResult = { report: string; findings: DesignFinding[] };
 type Binding = {
 	worktree: string;
 	mirror: string;
@@ -65,9 +91,13 @@ type Binding = {
 	scratch: string;
 	/** design_search results by query id, merged across calls (also persisted to scratch/hits.json). */
 	hits: Map<string, Hit[]>;
-	result?: { report: string; findings: DesignFinding[] };
+	result?: DesignResult;
 };
-const designBindings = new Map<number, Binding>();
+const designBindings = new Map<ConversationId, Binding>();
+
+function requireDesignBinding(id: ConversationId): Binding {
+	return must(designBindings.get(id), `no design binding for conversation ${id}`);
+}
 
 const extractTool = defineTool({
 	name: "design_extract",
@@ -76,8 +106,8 @@ const extractTool = defineTool({
 	parameters: obj({ files: arr(str()) }),
 	replay: "safe",
 	execute: async (args, api) => {
-		const b = designBindings.get(api.conversationId as number)!;
-		const out = await jev(["extract", "--new", ...args.files], b.worktree).catch((e: Error) => ({ error: e.message }));
+		const b = requireDesignBinding(api.conversationId);
+		const out = await jevExtract(args.files, b.worktree).catch((e: unknown) => ({ error: errorMessage(e) }));
 		return { output: [{ type: "text", text: JSON.stringify(out).slice(0, 40_000) }] };
 	},
 });
@@ -92,7 +122,7 @@ const searchTool = defineTool({
 	}),
 	replay: "safe",
 	execute: async (args, api) => {
-		const b = designBindings.get(api.conversationId as number)!;
+		const b = requireDesignBinding(api.conversationId);
 		const result: Record<string, Hit[]> = {};
 		const snap = await loadSnapshot(b.snapshotDir).catch(() => undefined);
 		let semanticError: string | undefined;
@@ -105,11 +135,13 @@ const searchTool = defineTool({
 						self: q.file && q.start && q.end ? { path: q.file, start: q.start, end: q.end } : undefined,
 					})),
 					15,
+					{ config: services().config.embed },
 				);
 				for (const [i, q] of args.queries.entries()) {
+					const queryHits = hits[i] ?? [];
 					// candidate text from the indexed revision the offsets belong to, not the PR checkout
 					result[q.id] = await Promise.all(
-						hits[i]!.map(async (h) => ({
+						queryHits.map(async (h) => ({
 							...h,
 							via: "ck",
 							text: await blobRange(b.mirror, snap.sha, h.file, h.start, h.end),
@@ -117,7 +149,7 @@ const searchTool = defineTool({
 					);
 				}
 			} catch (e) {
-				semanticError = `semantic search failed: ${(e as Error).message.slice(0, 200)}`;
+				semanticError = `semantic search failed: ${errorMessage(e).slice(0, 200)}`;
 				b.degraded = b.degraded ? `${b.degraded}; ${semanticError}` : semanticError;
 			}
 		}
@@ -162,13 +194,11 @@ const screenTool = defineTool({
 	parameters: obj({ id: str(), newCode: str() }),
 	replay: "safe",
 	execute: async (args, api) => {
-		const b = designBindings.get(api.conversationId as number)!;
+		const b = requireDesignBinding(api.conversationId);
 		if (b.hits.size === 0) {
-			const saved = JSON.parse(await fs.readFile(join(b.scratch, "hits.json"), "utf8").catch(() => "{}")) as Record<
-				string,
-				Hit[]
-			>;
-			for (const [id, hs] of Object.entries(saved)) b.hits.set(id, hs);
+			const raw = await fs.readFile(join(b.scratch, "hits.json"), "utf8").catch(() => "{}");
+			const parsed = HitsMapSchema.safeParse(JSON.parse(raw));
+			if (parsed.success) for (const [id, hs] of Object.entries(parsed.data)) b.hits.set(id, hs);
 		}
 		const hits = b.hits.get(args.id);
 		if (!hits)
@@ -177,20 +207,12 @@ const screenTool = defineTool({
 					{ type: "text", text: JSON.stringify({ error: `unknown query id ${args.id}: run design_search first` }) },
 				],
 			};
-		let out: unknown;
-		if (process.env.BB_JEV_IMPL === "py") {
-			const hitsFile = join(b.scratch, `hits-${args.id.replace(/\W/g, "_")}.json`);
-			await fs.writeFile(hitsFile, JSON.stringify(hits));
-			out = await jev(["screen", "--new-code", args.newCode, "--hits", hitsFile], b.worktree).catch((e: Error) => ({
-				error: e.message,
-			}));
-		} else
-			out = await screenWithPort(b.worktree, args.newCode, hits).catch((e: Error) => ({
-				new_code: args.newCode,
-				screened: false,
-				reason: `jev unavailable: ${e.message.slice(0, 200)}`,
-				ranked: hits.slice(0, 3).map((h) => ({ ...h, tier: "review" })),
-			}));
+		const out = await screenWithPort(b.worktree, args.newCode, hits).catch((e: unknown) => ({
+			new_code: args.newCode,
+			screened: false,
+			reason: `jev unavailable: ${errorMessage(e).slice(0, 200)}`,
+			ranked: hits.slice(0, 3).map((h) => ({ ...h, tier: "review" })),
+		}));
 		return { output: [{ type: "text", text: JSON.stringify(out).slice(0, 20_000) }] };
 	},
 });
@@ -214,9 +236,9 @@ const submitTool = defineTool({
 		),
 	}),
 	execute: async (args, api) => {
-		const b = designBindings.get(api.conversationId as number);
+		const b = designBindings.get(api.conversationId);
 		if (b) {
-			b.result = { report: args.report, findings: args.findings.slice(0, 7) as DesignFinding[] };
+			b.result = { report: args.report, findings: args.findings.slice(0, 7) };
 			// durable before acknowledging: a restart after the conversation finishes reloads it (see designArea)
 			const tmp = join(b.scratch, `result.json.${randomUUID()}.tmp`);
 			await fs.writeFile(tmp, JSON.stringify(b.result));
@@ -241,8 +263,9 @@ async function screenWithPort(
 	hits: { file: string; start: number; end: number; text: string; p?: number }[],
 ) {
 	const m = /^(.*):(\d+)-(\d+)$/.exec(newCode);
-	const code = m ? await readRange(root, m[1]!, Number(m[2]), Number(m[3])) : newCode;
-	return new Jev(services().models, undefined, services().config.TYPESAFE_API_KEY).screen(code, hits);
+	const code = m?.[1] ? await readRange(root, m[1], Number(m[2]), Number(m[3])) : newCode;
+	const s = services();
+	return new Jev(s.models, undefined, s.config.TYPESAFE_API_KEY, s.config.models.typesafeModel).screen(code, hits);
 }
 
 const sliceRange = (t: string, start: number, end: number) =>
@@ -289,42 +312,36 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 	const snapshotDir = join(s.config.paths.index, p.repo.replace("/", "__"));
 	// huge generated/lock/excluded files stay out of the triage diff (they could overflow git's output buffer)
 	const skipHuge = p.plan.bigNonCode.length ? ["--", ...p.plan.bigNonCode.map((f) => `:(exclude,literal)${f}`)] : [];
-	// 1. triage on the PR diff (jev.py runs in the worktree: base...HEAD)
-	const triage: { tier: string; structure?: number; reason?: string } =
-		process.env.BB_JEV_IMPL === "py"
-			? ((await jev(["triage-diff", "--base", p.mergeBase], p.worktree).catch((e: Error) => ({
-					tier: "full",
-					reason: e.message,
-				}))) as { tier: string; structure?: number; reason?: string })
-			: await new Jev(s.models, undefined, s.config.TYPESAFE_API_KEY).triage(
-					await git(p.mirror, ["diff", "--stat", `${p.mergeBase}..${p.headSha}`, ...skipHuge]),
-					await git(p.mirror, ["diff", "-U0", `${p.mergeBase}..${p.headSha}`, ...skipHuge]),
-				);
+	// 1. triage on the PR diff
+	const triage = await new Jev(s.models, undefined, s.config.TYPESAFE_API_KEY, s.config.models.typesafeModel).triage(
+		await git(p.mirror, ["diff", "--stat", `${p.mergeBase}..${p.headSha}`, ...skipHuge]),
+		await git(p.mirror, ["diff", "-U0", `${p.mergeBase}..${p.headSha}`, ...skipHuge]),
+	);
 	if (triage.tier === "skip")
 		return { status: "skipped", detail: `skipped by triage (structure ${triage.structure ?? "?"})`, findings: [] };
 	// 2. ensure the index is of the current default branch (built lazily; incremental thanks to the vector cache).
 	// `defaultSha` is the default branch's tip for every PR. Never seed from a stacked PR's merge base: that commit is on
-	// the parent PR's branch, and the forward-only rule would then refuse every later refresh. A checkpoint from an
-	// older version (no defaultSha) of a stacked PR keeps whatever snapshot exists.
+	// the parent PR's branch, and the forward-only rule would then refuse every later refresh.
 	let degraded: string | null = null;
 	const current = (await fs.readFile(join(snapshotDir, "current"), "utf8").catch(() => "")).trim();
-	const want = p.defaultSha ?? (p.stackedOn ? undefined : p.baseSha);
+	const want = p.defaultSha;
 	// only move forward: a review of a PR on an older base must not roll the shared index back
 	const target =
 		want && want !== current && (!current || (await isAncestor(p.mirror, current, want).catch(() => false)))
 			? want
 			: undefined;
 	if (target) {
-		if (!process.env.OPENAI_API_KEY) degraded = current ? null : "OPENAI_API_KEY not set";
+		if (!s.config.embed.apiKey) degraded = current ? null : "OPENAI_API_KEY not set";
 		else
 			await buildSnapshot(p.mirror, target, snapshotDir, {
 				cacheDir: join(s.config.paths.index, "cache"),
+				config: s.config.embed,
 				signal: runtime.signal,
 				// re-checked under the build lock: another review may have moved the index past `target` meanwhile
 				forwardOnly: (cur) => isAncestor(p.mirror, cur, target).catch(() => false),
-			}).catch((e: Error) => {
+			}).catch((e: unknown) => {
 				if (runtime.signal.aborted) throw e;
-				degraded = `index ${current ? "refresh" : "build"} failed: ${e.message.slice(0, 200)}`;
+				degraded = `index ${current ? "refresh" : "build"} failed: ${errorMessage(e).slice(0, 200)}`;
 			});
 	}
 	// 3. design reviewer conversations over the plan's source units: consecutive units' source sections packed up to the
@@ -352,7 +369,7 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 	type Result = {
 		job: number;
 		name: string;
-		result?: { report: string; findings: DesignFinding[] };
+		result?: DesignResult;
 		error?: string;
 		/** e.g. a semantic search failure inside this job's sweep */
 		degraded?: string | null;
@@ -361,10 +378,11 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 	const designJob = async (job: Job, i: number): Promise<void> => {
 		results.set(i, await runJob(job, i));
 	};
-	await pool(jobs, envInt("BB_DESIGN_PARALLEL", 3), designJob);
+	const parallel = s.config.pipeline.designParallel;
+	await pool(jobs, parallel, designJob);
 	// a failed job gets one more try in this task (a fresh round: new conversation and request id)
 	const retry = jobs.map((job, i) => ({ job, i })).filter(({ i }) => !results.get(i)?.result);
-	if (retry.length) await pool(retry, envInt("BB_DESIGN_PARALLEL", 3), ({ job, i }) => designJob(job, i));
+	if (retry.length) await pool(retry, parallel, ({ job, i }) => designJob(job, i));
 	async function runJob(job: Job, i: number): Promise<Result> {
 		const name = jobName(job);
 		const others = jobs
@@ -391,8 +409,8 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 		const memoKey = `design:${h}`;
 		const scratch = join(p.worktree, "..", `${p.worktree.split("/").pop()}.design-${h}`);
 		toolDir(scratch);
-		const done = (await runtime.memo(`${memoKey}:result`, context)) as Binding["result"] | undefined;
-		if (done) return { job: i, name, result: done };
+		const memoResult = DesignResultSchema.safeParse(await runtime.memo(`${memoKey}:result`, context));
+		if (memoResult.success) return { job: i, name, result: memoResult.data };
 		// a turn that settled without a result must not be replayed: its requestId is idempotent, so a rerun would get the
 		// old failure back forever. Each failed round gets a write-once marker and a fresh conversation and request id.
 		const failedKey = (n: number) => `${memoKey}:failed:${n}`;
@@ -423,15 +441,15 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 			scratch,
 			hits: new Map(),
 		};
-		designBindings.set(conversationId as number, binding);
-		bindReviewer(conversationId as number, p.worktree);
+		designBindings.set(conversationId, binding);
+		bindReviewer(conversationId, p.worktree);
 		try {
-			await withTaskLimit(runtime.taskId as number, "design", () =>
+			await withTaskLimit(runtime.taskId, "design", () =>
 				s.admission.with(
 					model.provider,
 					() =>
-						reportedTurn(runtime, model.provider, conversationId as number, requestId, context, async () => {
-							const conv = await runtime.conversation(conversationId as ConversationId, context);
+						reportedTurn(runtime, model.provider, conversationId, requestId, context, async () => {
+							const conv = await runtime.conversation(conversationId, context);
 							if (!conv) throw new Error(`design conversation ${conversationId} missing`);
 							const sub = await conv.submit({ type: "input", requestId, content }, context);
 							return sub.wait(context);
@@ -440,10 +458,13 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 				),
 			);
 			// a rerun after a restart finds the request already answered: the submission was saved before it was acked
-			binding.result ??= await fs
-				.readFile(join(scratch, "result.json"), "utf8")
-				.then((t) => JSON.parse(t) as Binding["result"])
-				.catch(() => undefined);
+			if (!binding.result) {
+				const loaded = await fs
+					.readFile(join(scratch, "result.json"), "utf8")
+					.then((t) => DesignResultSchema.safeParse(JSON.parse(t)))
+					.catch(() => undefined);
+				if (loaded?.success) binding.result = loaded.data;
+			}
 			if (!binding.result) {
 				await settledFailure();
 				return { job: i, name, error: "ended without submit_design" };
@@ -453,19 +474,25 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 		} catch (e) {
 			if (runtime.signal.aborted || e instanceof RetryLater) throw e;
 			await settledFailure();
-			return { job: i, name, error: (e as Error).message.slice(0, 200) };
+			return { job: i, name, error: errorMessage(e).slice(0, 200) };
 		} finally {
-			designBindings.delete(conversationId as number);
-			unbindReviewer(conversationId as number);
+			designBindings.delete(conversationId);
+			unbindReviewer(conversationId);
 			await removeTree(scratch).catch(() => undefined);
 		}
 	}
-	const all = jobs.map((_, i) => results.get(i)!).filter(Boolean);
+	const all: Result[] = [];
+	for (const i of jobs.keys()) {
+		const res = results.get(i);
+		if (res) all.push(res);
+	}
 	// coverage atoms: a finished job marks every unit it packed as read, a failed one marks them all as gaps
 	const unitReads: Record<number, { done: true } | { failed: string }> = {};
-	for (const r of all)
-		for (const k of jobs[r.job]!.units) unitReads[k] = r.result ? { done: true } : { failed: r.error ?? "failed" };
-	const ok = all.filter((r) => r.result);
+	for (const r of all) {
+		const job = must(jobs[r.job], `missing design job ${r.job}`);
+		for (const k of job.units) unitReads[k] = r.result ? { done: true } : { failed: r.error ?? "failed" };
+	}
+	const ok = all.flatMap((r) => (r.result ? [{ name: r.name, result: r.result }] : []));
 	if (ok.length === 0)
 		return {
 			status: "failed",
@@ -478,7 +505,7 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 		};
 	// at most 7 findings across all jobs, each with its whole report section (never sliced mid-finding)
 	const composed = composeDesign(
-		ok.map((r) => ({ name: r.name, report: r.result!.report, findings: r.result!.findings })),
+		ok.map((r) => ({ name: r.name, report: r.result.report, findings: r.result.findings })),
 		{ multiArea: jobs.length > 1 },
 	);
 	const findings: Finding[] = composed.kept.map(({ area, finding: f }) => ({

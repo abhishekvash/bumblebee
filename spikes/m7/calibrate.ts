@@ -22,7 +22,7 @@ execFileSync("gh", ["repo", "clone", "abhishekvash/bumblebee-sandbox", work, "--
 const g = (...a: string[]) =>
 	execFileSync("git", ["-C", work, "--no-pager", ...a], { encoding: "utf8", maxBuffer: 64 << 20 });
 g("fetch", "-q", "origin", "+refs/pull/*/head:refs/pr/*");
-const py = (args: string[]) =>
+const py = <T>(args: string[]): T =>
 	JSON.parse(
 		execFileSync("python3", ["-I", PY, ...args, "--repo", work], {
 			encoding: "utf8",
@@ -32,11 +32,10 @@ const py = (args: string[]) =>
 				DESIGN_REVIEW_CACHE: join(work, ".jevcache"),
 			},
 		}),
-	);
-const models = await createBumblebeeModels(
-	loadConfig({ ...process.env, BB_DATA_DIR: work, BB_CREDENTIALS: devCredentials() }),
-);
-const jev = new Jev(models);
+	) as T;
+const cfg = loadConfig({ ...process.env, BB_DATA_DIR: work, BB_CREDENTIALS: devCredentials() });
+const models = await createBumblebeeModels(cfg);
+const jev = new Jev(models, undefined, cfg.TYPESAFE_API_KEY, cfg.models.typesafeModel);
 
 const rows: string[] = [];
 let agree = 0;
@@ -44,7 +43,7 @@ let total = 0;
 for (const pr of [1, 2, 5, 7]) {
 	g("checkout", "-q", "--detach", `refs/pr/${pr}`);
 	const mb = g("merge-base", "origin/main", "HEAD").trim();
-	const p = py(["triage-diff", "--base", mb]);
+	const p = py<{ tier: string; structure?: number }>(["triage-diff", "--base", mb]);
 	const t = await jev.triage(g("diff", "--stat", `${mb}...HEAD`), g("diff", "-U0", `${mb}...HEAD`));
 	total++;
 	if (p.tier === t.tier) agree++;
@@ -82,7 +81,7 @@ const pairs: [string, string, string, { file: string; start: number; end: number
 for (const [label, range, code, hits] of pairs) {
 	const f = join(work, `hits-${total}.json`);
 	writeFileSync(f, JSON.stringify(hits.map((h) => ({ ...h, via: "ck" }))));
-	const p = py(["screen", "--new-code", range, "--hits", f]);
+	const p = py<{ ranked?: { tier?: string; composite?: number }[] }>(["screen", "--new-code", range, "--hits", f]);
 	const t = await jev.screen(code, hits);
 	const pt = p.ranked?.[0]?.tier ?? "none";
 	const tt = t.ranked?.[0]?.tier ?? "none";

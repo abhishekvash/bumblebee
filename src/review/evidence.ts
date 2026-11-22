@@ -7,16 +7,29 @@
  */
 import { promises as fs } from "node:fs";
 import { int, lit, obj, str, union } from "@earendil-works/pi-schema";
+import { z } from "zod";
 import { contain, type ReadSpan } from "../agents/tools.ts";
 import type { Severity } from "../core/finding.ts";
 
-export type Reach = "normal" | "specific" | "unusual";
-export type Impact = "security" | "data_loss" | "broken" | "degraded" | "cosmetic";
+export const REACH_VALUES = ["normal", "specific", "unusual"] as const;
+export const IMPACT_VALUES = ["security", "data_loss", "broken", "degraded", "cosmetic"] as const;
+
+export type Reach = (typeof REACH_VALUES)[number];
+export type Impact = (typeof IMPACT_VALUES)[number];
 export type Evidence = { path: string; startLine: number; endLine: number; quote: string };
 
 export const evidenceSchema = obj({ path: str(), startLine: int(), endLine: int(), quote: str() });
-export const reachSchema = union([lit("normal"), lit("specific"), lit("unusual")]);
-export const impactSchema = union([lit("security"), lit("data_loss"), lit("broken"), lit("degraded"), lit("cosmetic")]);
+export const reachSchema = union(REACH_VALUES.map((v) => lit(v)));
+export const impactSchema = union(IMPACT_VALUES.map((v) => lit(v)));
+
+export const EvidenceZod = z.object({
+	path: z.string(),
+	startLine: z.number(),
+	endLine: z.number(),
+	quote: z.string(),
+});
+export const ReachZod = z.enum(REACH_VALUES);
+export const ImpactZod = z.enum(IMPACT_VALUES);
 
 export const FACTS_GUIDE = `reach: normal = on a common user or caller path in the product's default configuration;
 specific = needs a particular but realistic sequence, timing or input (double click, slow network, reopening a dialog,
@@ -102,9 +115,13 @@ export async function checkQuotes(
 	evidence: readonly Evidence[],
 ): Promise<{ valid: Evidence[]; invalid: Evidence[] }> {
 	const files = new Map<string, string[]>();
-	const lines = async (p: string) => {
-		if (!files.has(p)) files.set(p, (await readContained(root, p)).split("\n"));
-		return files.get(p)!;
+	const lines = async (p: string): Promise<string[]> => {
+		let cached = files.get(p);
+		if (!cached) {
+			cached = (await readContained(root, p)).split("\n");
+			files.set(p, cached);
+		}
+		return cached;
 	};
 	const valid: Evidence[] = [];
 	const invalid: Evidence[] = [];

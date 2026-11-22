@@ -4,6 +4,8 @@
  * markdown mid-finding.
  */
 
+import { must } from "../../core/must.ts";
+
 /** One structured finding as the design reviewer submits it (submit_design). */
 export type DesignFinding = {
 	lens: string;
@@ -61,7 +63,7 @@ const fallbackSection = (f: DesignFinding) =>
 
 /** Pair each structured finding with its report section: by position when the counts match, else by its heading. */
 function pairSections(findings: readonly DesignFinding[], sections: readonly string[]): (string | undefined)[] {
-	const heads = sections.map((s) => s.split("\n", 1)[0]!);
+	const heads = sections.map((s) => s.split("\n", 1)[0] ?? "");
 	const lineOf = (h: string) => Number(/:L(\d+)/.exec(h)?.[1] ?? Number.NaN);
 	const used = new Set<number>();
 	const out: (string | undefined)[] = findings.map(() => undefined);
@@ -70,8 +72,12 @@ function pairSections(findings: readonly DesignFinding[], sections: readonly str
 		used.add(j);
 	};
 	// 1. by position, when the counts match and the heading names the finding's file
-	if (findings.length === sections.length)
-		for (const [fi, f] of findings.entries()) if (heads[fi]!.includes(f.path)) pair(fi, fi);
+	if (findings.length === sections.length) {
+		for (const [fi, f] of findings.entries()) {
+			const head = heads[fi];
+			if (head?.includes(f.path)) pair(fi, fi);
+		}
+	}
 	// 2. the heading names the finding's file and line
 	for (const [fi, f] of findings.entries()) {
 		if (out[fi] !== undefined) continue;
@@ -82,10 +88,14 @@ function pairSections(findings: readonly DesignFinding[], sections: readonly str
 	for (const [fi, f] of findings.entries()) {
 		if (out[fi] !== undefined) continue;
 		let best = -1;
+		let bestDist = Number.POSITIVE_INFINITY;
 		for (const [k, h] of heads.entries()) {
 			if (used.has(k) || !h.includes(f.path)) continue;
 			const d = Math.abs((lineOf(h) || 0) - f.line);
-			if (best < 0 || d < Math.abs((lineOf(heads[best]!) || 0) - f.line)) best = k;
+			if (best < 0 || d < bestDist) {
+				best = k;
+				bestDist = d;
+			}
 		}
 		if (best >= 0) pair(fi, best);
 	}
@@ -103,8 +113,9 @@ export function composeDesign(
 	const candidates: Candidate[] = [];
 	let unpaired = 0;
 	for (const [ai, a] of areas.entries()) {
-		const paired = pairSections(a.findings, split[ai]!.sections);
-		unpaired += Math.max(0, split[ai]!.sections.length - paired.filter(Boolean).length);
+		const areaSplit = must(split[ai], `missing split for area ${ai}`);
+		const paired = pairSections(a.findings, areaSplit.sections);
+		unpaired += Math.max(0, areaSplit.sections.length - paired.filter(Boolean).length);
 		for (const [fi, f] of a.findings.entries())
 			candidates.push({ ai, fi, finding: f, text: paired[fi] ?? fallbackSection(f) });
 	}
@@ -114,7 +125,8 @@ export function composeDesign(
 	const kept = candidates.slice(0, cap);
 	let omitted = candidates.length - kept.length + unpaired;
 
-	const header = (ai: number, body: string) => (opts.multiArea ? `#### Area: ${areas[ai]!.name}\n\n${body}` : body);
+	const areaName = (ai: number) => must(areas[ai], `missing area ${ai}`).name;
+	const header = (ai: number, body: string) => (opts.multiArea ? `#### Area: ${areaName(ai)}\n\n${body}` : body);
 	// one line per finding, its full section folded (blank lines around the body so GitHub renders its markdown)
 	const fold = (summary: string, body: string) =>
 		`<details><summary>${escapeHtml(summary)}</summary>\n\n${body}\n\n</details>`;
@@ -124,7 +136,7 @@ export function composeDesign(
 		for (const ai of areas.keys()) {
 			const mine = ks.filter((k) => k.ai === ai).sort((x, y) => x.fi - y.fi);
 			if (mine.length === 0) continue;
-			const pre = shorten(split[ai]!.preamble, PREAMBLE_MAX);
+			const pre = shorten(must(split[ai], `missing split for area ${ai}`).preamble, PREAMBLE_MAX);
 			const body = [pre ? fold("Reviewer's overview", pre) : "", ...mine.map((k) => fold(oneLine(k.finding), k.text))];
 			parts.push(header(ai, body.filter(Boolean).join("\n")));
 		}
@@ -146,7 +158,7 @@ export function composeDesign(
 		omitted++;
 	}
 	if (build(kept).length + note(omitted).length > budget) {
-		const only = kept[0]!;
+		const only = must(kept[0], "kept must be non-empty");
 		const rest = build([{ ...only, text: "" }]).length + note(omitted).length;
 		kept[0] = { ...only, text: shorten(only.text, Math.max(200, budget - rest)) };
 	}
@@ -155,7 +167,7 @@ export function composeDesign(
 		kept: kept
 			.slice()
 			.sort((x, y) => x.ai - y.ai || x.fi - y.fi)
-			.map((k) => ({ area: areas[k.ai]!.name, finding: k.finding })),
+			.map((k) => ({ area: areaName(k.ai), finding: k.finding })),
 		omitted,
 	};
 }

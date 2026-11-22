@@ -109,7 +109,7 @@ review, also when that push touches them again; until then the summary names the
 | `BB_CHECK_PARALLEL` | 2 | LLM focused-check jobs at a time, across checks. |
 | `BB_OCR_TIMEOUT_MIN` | 30 + 3 per unit, ≤ 180 | OCR's task budget in minutes (0: unlimited). |
 
-Invalid values (not a whole number, or below the minimum) fall back to the default.
+Invalid values (not a whole number, or below the minimum) fail startup fast.
 
 ## Pinned components (bump deliberately)
 | Component | Version | Verified by |

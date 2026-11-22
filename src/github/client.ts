@@ -7,9 +7,22 @@ import { Octokit as Core } from "@octokit/core";
 import { paginateGraphQL } from "@octokit/plugin-paginate-graphql";
 import { paginateRest } from "@octokit/plugin-paginate-rest";
 import { restEndpointMethods } from "@octokit/plugin-rest-endpoint-methods";
+import { httpStatus } from "../core/errors.ts";
 
 export const Octokit = Core.plugin(restEndpointMethods, paginateRest, paginateGraphQL);
 export type Octo = InstanceType<typeof Octokit>;
+
+export type CheckConclusion =
+	| "action_required"
+	| "cancelled"
+	| "failure"
+	| "neutral"
+	| "success"
+	| "skipped"
+	| "stale"
+	| "timed_out";
+
+export type RepoPermission = "admin" | "maintain" | "write" | "triage" | "read" | "none";
 
 export type ReviewComment = {
 	path: string;
@@ -36,8 +49,6 @@ export type PullInfo = {
 	cloneUrl: string;
 	/** The repo's default branch (stacked PRs read config from it, not from their parent PR's branch). */
 	defaultBranch?: string;
-	/** GitHub's merge commit for a merged PR (null otherwise). */
-	mergeSha?: string | null;
 	/** The PR's current label names (absent when the source doesn't report them). */
 	labels?: string[];
 };
@@ -55,11 +66,7 @@ export interface GitHubPort {
 	token(): Promise<string>;
 	pull(owner: string, repo: string, number: number): Promise<PullInfo>;
 	listOpenPulls(owner: string, repo: string): Promise<PullInfo[]>;
-	permission(
-		owner: string,
-		repo: string,
-		user: string,
-	): Promise<"admin" | "maintain" | "write" | "triage" | "read" | "none">;
+	permission(owner: string, repo: string, user: string): Promise<RepoPermission>;
 	createReview(
 		owner: string,
 		repo: string,
@@ -93,7 +100,7 @@ export interface GitHubPort {
 			externalId: string;
 			name: string;
 			status: "queued" | "in_progress" | "completed";
-			conclusion?: string;
+			conclusion?: CheckConclusion;
 			title: string;
 			summary: string;
 			text?: string;
@@ -103,7 +110,13 @@ export interface GitHubPort {
 		owner: string,
 		repo: string,
 		id: number,
-		args: { status: "in_progress" | "completed"; conclusion?: string; title: string; summary: string; text?: string },
+		args: {
+			status: "in_progress" | "completed";
+			conclusion?: CheckConclusion;
+			title: string;
+			summary: string;
+			text?: string;
+		},
 	): Promise<void>;
 	findCheckRun(
 		owner: string,
@@ -113,6 +126,15 @@ export interface GitHubPort {
 		name: string,
 	): Promise<{ id: number; status: string } | undefined>;
 }
+
+const VALID_PERMS: ReadonlySet<string> = new Set<RepoPermission>([
+	"admin",
+	"maintain",
+	"write",
+	"triage",
+	"read",
+	"none",
+]);
 
 export class OctokitPort implements GitHubPort {
 	readonly #octo: Octo;
@@ -141,13 +163,13 @@ export class OctokitPort implements GitHubPort {
 		return all.map(toPull);
 	}
 
-	async permission(owner: string, repo: string, user: string) {
+	async permission(owner: string, repo: string, user: string): Promise<RepoPermission> {
 		try {
 			const { data } = await this.#octo.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username: user });
 			// `permission` is always the base level; `role_name` can be a custom role name (e.g. "security-writer")
-			return data.permission as "admin" | "maintain" | "write" | "triage" | "read" | "none";
-		} catch (e) {
-			if ((e as { status?: number }).status === 404) return "none";
+			return VALID_PERMS.has(data.permission) ? (data.permission as RepoPermission) : "none";
+		} catch (e: unknown) {
+			if (httpStatus(e) === 404) return "none";
 			throw e;
 		}
 	}
@@ -300,7 +322,7 @@ export class OctokitPort implements GitHubPort {
 			externalId: string;
 			name: string;
 			status: "queued" | "in_progress" | "completed";
-			conclusion?: string;
+			conclusion?: CheckConclusion;
 			title: string;
 			summary: string;
 			text?: string;
@@ -313,7 +335,7 @@ export class OctokitPort implements GitHubPort {
 			head_sha: a.headSha,
 			external_id: a.externalId,
 			status: a.status,
-			...(a.conclusion ? { conclusion: a.conclusion as "success" } : {}),
+			...(a.conclusion ? { conclusion: a.conclusion } : {}),
 			output: { title: a.title, summary: a.summary, ...(a.text ? { text: a.text } : {}) },
 		});
 		return { id: Number(data.id) };
@@ -323,14 +345,20 @@ export class OctokitPort implements GitHubPort {
 		owner: string,
 		repo: string,
 		id: number,
-		a: { status: "in_progress" | "completed"; conclusion?: string; title: string; summary: string; text?: string },
+		a: {
+			status: "in_progress" | "completed";
+			conclusion?: CheckConclusion;
+			title: string;
+			summary: string;
+			text?: string;
+		},
 	) {
 		await this.#octo.rest.checks.update({
 			owner,
 			repo,
 			check_run_id: id,
 			status: a.status,
-			...(a.conclusion ? { conclusion: a.conclusion as "success" } : {}),
+			...(a.conclusion ? { conclusion: a.conclusion } : {}),
 			output: { title: a.title, summary: a.summary, ...(a.text ? { text: a.text } : {}) },
 		});
 	}
@@ -351,13 +379,30 @@ export class OctokitPort implements GitHubPort {
 	}
 }
 
-// biome-ignore lint/suspicious/noExplicitAny: octokit pull shapes differ between get/list
-export function toPull(p: any): PullInfo {
+/** Structural subset shared by Octokit `pulls.get` and `pulls.list` items. */
+export type OctokitPullLike = {
+	readonly number: number;
+	readonly state: string;
+	readonly merged_at?: string | null;
+	readonly draft?: boolean;
+	readonly head: { readonly sha: string; readonly ref: string };
+	readonly base: {
+		readonly sha: string;
+		readonly ref: string;
+		readonly repo: { readonly clone_url: string; readonly default_branch?: string };
+	};
+	readonly user?: { readonly login?: string; readonly type?: string } | null;
+	readonly title?: string | null;
+	readonly body?: string | null;
+	readonly labels?: readonly { readonly name?: string }[];
+};
+
+export function toPull(p: OctokitPullLike): PullInfo {
 	return {
 		number: p.number,
-		state: p.state,
-		merged: !!p.merged_at,
-		draft: !!p.draft,
+		state: p.state === "closed" ? "closed" : "open",
+		merged: Boolean(p.merged_at),
+		draft: Boolean(p.draft),
 		headSha: p.head.sha,
 		headRef: p.head.ref,
 		baseSha: p.base.sha,
@@ -367,13 +412,10 @@ export function toPull(p: any): PullInfo {
 		title: p.title ?? "",
 		body: p.body ?? "",
 		cloneUrl: p.base.repo.clone_url,
-		...(p.base.repo.default_branch ? { defaultBranch: p.base.repo.default_branch as string } : {}),
-		mergeSha: (p.merge_commit_sha as string | null | undefined) ?? null,
-		...(Array.isArray(p.labels)
+		...(p.base.repo.default_branch ? { defaultBranch: p.base.repo.default_branch } : {}),
+		...(p.labels
 			? {
-					labels: (p.labels as { name?: unknown }[])
-						.map((l) => l?.name)
-						.filter((n): n is string => typeof n === "string"),
+					labels: p.labels.map((l) => l.name).filter((n): n is string => typeof n === "string"),
 				}
 			: {}),
 	};

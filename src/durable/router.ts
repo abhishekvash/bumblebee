@@ -5,20 +5,18 @@
  *   3. enqueues/coalesces a pending review and asks,
  *   4. starts work for free slots (`kick`) and replies,
  * and returns the task ids to abort *after* the commit (abort is not transactional; recoverOnBoot + reconciler
- * re-issue lost aborts). Patterns validated in spikes/durable-toy.
+ * re-issue lost aborts).
  */
 import type { Context } from "@earendil-works/chord/context";
 import type { Harness, TaskId, Tx } from "@earendil-works/pi-durable";
-import type { PrKey } from "../core/pr-key.ts";
+import { isPrKey, type PrKey } from "../core/pr-key.ts";
 import type { BbEvent, PrSnapshot } from "../github/events.ts";
 import {
 	CatalogDoc,
 	InboxDoc,
-	type PendingAsk,
 	type PendingReview,
 	type PrState,
 	PrStateDoc,
-	RepoStateDoc,
 	type ReviewReason,
 	SlotsDoc,
 } from "./docs.ts";
@@ -30,7 +28,7 @@ export type { RouteSettings };
 
 export type RouteOutcome = {
 	duplicate: boolean;
-	abort: number[];
+	abort: TaskId[];
 	/** Side effects the caller performs after commit (they need the GitHub API, not durable state). */
 	effects: Effect[];
 };
@@ -45,17 +43,19 @@ export type Effect =
 			on: "issue" | "review";
 	  };
 
+/** Subset of `BbEvent` reduced directly into `PrState` (ignore and thread_reply are handled before `reduce`). */
+export type ReducibleEvent = Exclude<BbEvent, { type: "ignore" } | { type: "thread_reply" }>;
+
 // ─── pure reducer ────────────────────────────────────────────────────────
 
 /** Event + current state → next state mutations (applied to the draft) + effects. No I/O. */
 export function reduce(
 	state: PrState,
-	event: BbEvent,
+	event: ReducibleEvent,
 	now: number,
 ): {
 	enqueue: PendingReview | null;
 	abortActive: boolean;
-	asks: PendingAsk[];
 	effects: Effect[];
 	/** The pending review was promoted to priority: move its waiting-queue entry up too. */
 	promote?: boolean;
@@ -64,7 +64,6 @@ export function reduce(
 	let enqueue: PendingReview | null = null;
 	let abortActive = false;
 	let promote = false;
-	const asks: PendingAsk[] = [];
 	const applySnap = (s: PrSnapshot) => {
 		state.headSha = s.headSha;
 		state.baseSha = s.baseSha;
@@ -209,10 +208,8 @@ export function reduce(
 			};
 			break;
 		}
-		default:
-			break;
 	}
-	return { enqueue, abortActive, asks, effects, promote };
+	return { enqueue, abortActive, effects, promote };
 }
 
 // ─── commit-side helpers ─────────────────────────────────────────────────
@@ -227,7 +224,7 @@ async function drainAsks(tx: Tx, state: PrState, pr: PrKey, settings: RouteSetti
 			{ pr, ask, installationId: state.installationId },
 			{ ownership: { kind: "conversation" }, conversationId },
 		);
-		state.activeReplies.push(id as number);
+		state.activeReplies.push(id);
 	}
 }
 
@@ -250,14 +247,6 @@ export async function route(
 
 		if (event.type === "ignore") return { duplicate: false, abort: [], effects: [] };
 
-		if (event.type === "push_default") {
-			const repo = await tx.doc(RepoStateDoc, event.repo, { installationId: event.installationId });
-			repo.pendingIndexSha = event.sha;
-			const catalog = await tx.doc(CatalogDoc);
-			catalog.repos[event.repo] = event.installationId;
-			return { duplicate: false, abort: [], effects: [] };
-		}
-
 		const pr = event.type === "pr" || event.type === "closed" ? event.snap.pr : event.pr;
 		const installationId =
 			event.type === "pr" || event.type === "closed" ? event.snap.installationId : event.installationId;
@@ -268,35 +257,30 @@ export async function route(
 		}
 		state.installationId = installationId;
 		const catalog = await tx.doc(CatalogDoc);
-		const repoName = pr.slice(0, pr.indexOf("#"));
-		catalog.repos[repoName] = installationId;
 
 		const effects: Effect[] = [];
-		const abort: number[] = [];
+		const abort: TaskId[] = [];
 
 		if (event.type === "thread_reply") {
 			// authorization and classification happen in bb.reply; here we only queue the ask
 			if (event.authorIsBot || state.closed) return { duplicate: false, abort, effects };
 			state.asks.push({
+				kind: "thread_reply",
 				id: delivery,
 				commentId: event.commentId,
 				threadCommentId: event.inReplyTo,
 				author: event.author,
 				body: event.body,
-				authorCanWrite: false,
-				isPrAuthor: event.author === state.author,
 			});
 		} else if (event.type === "comment" && event.command.kind !== "review") {
 			if (event.authorIsBot || state.closed) return { duplicate: false, abort, effects };
 			state.asks.push({
+				kind: "command",
 				id: delivery,
 				commentId: event.commentId,
-				threadCommentId: null,
-				author: event.author,
-				body: JSON.stringify(event.command),
-				authorCanWrite: false,
-				isPrAuthor: event.author === state.author,
 				source: event.source ?? "issue",
+				author: event.author,
+				command: event.command,
 			});
 		} else {
 			const r = reduce(state, event, now);
@@ -310,16 +294,14 @@ export async function route(
 
 		catalog.prs[pr] = { open: !state.closed, updatedAt: now };
 
-		// merges would feed the atlas page builder; it doesn't exist yet, so nothing is queued (the list never drained)
-
 		await drainAsks(tx, state, pr, settings);
 		await kick(tx, settings, ReviewTask);
 		return { duplicate: false, abort, effects };
 	}, context);
 }
 
-export async function applyAborts(harness: Harness, ids: readonly number[], context: Context): Promise<void> {
-	for (const id of ids) await harness.abortTask(id as TaskId, context).catch(() => undefined);
+export async function applyAborts(harness: Harness, ids: readonly TaskId[], context: Context): Promise<void> {
+	for (const id of ids) await harness.abortTask(id, context).catch(() => undefined);
 }
 
 /**
@@ -332,32 +314,31 @@ export async function repair(
 	context: Context,
 	inboxTtlMs: number,
 	now = Date.now(),
-): Promise<{ freed: string[]; reAborted: number[] }> {
+): Promise<{ freed: string[]; reAborted: TaskId[] }> {
 	// slots BEFORE liveness: a review created after this snapshot is not a candidate, and one in it that inspect()
 	// doesn't list really ended (task ids are never reused); the commit re-checks the entry is unchanged.
 	const slots = await harness.snapshot(SlotsDoc, context);
-	const live = new Set((await harness.inspect(context)).tasks.map((t) => t.record.id as number));
-	const freed: string[] = [];
-	const reAborted: number[] = [];
+	const liveByKey = new Map<string, TaskId>(
+		(await harness.inspect(context)).tasks.map((t) => [String(t.record.id), t.record.id]),
+	);
+	const freed: { taskId: string; pr: PrKey }[] = [];
+	const reAborted: TaskId[] = [];
 	for (const [taskId, pr] of Object.entries(slots?.held ?? {})) {
-		if (!live.has(Number(taskId))) {
-			freed.push(`${taskId}:${pr}`);
+		const liveId = liveByKey.get(taskId);
+		if (liveId === undefined) {
+			freed.push({ taskId, pr });
 			continue;
 		}
 		const st = await harness.snapshot(PrStateDoc, pr, context);
-		if (st && (st.closed || st.draft || (st.active && st.active.generation < st.generation)))
-			reAborted.push(Number(taskId));
+		if (st && (st.closed || st.draft || (st.active && st.active.generation < st.generation))) reAborted.push(liveId);
 	}
 	await harness.commit(async (tx) => {
 		const s = await tx.doc(SlotsDoc);
-		for (const f of freed) {
-			const i = f.indexOf(":");
-			const taskId = f.slice(0, i);
-			const pr = f.slice(i + 1);
+		for (const { taskId, pr } of freed) {
 			if (s.held[taskId] !== pr) continue;
 			delete s.held[taskId];
 			const st = await tx.doc(PrStateDoc, pr, { installationId: 0 });
-			if (st.active?.taskId === Number(taskId)) st.active = null;
+			if (st.active && String(st.active.taskId) === taskId) st.active = null;
 			if (st.pending && !st.closed) enqueueWaiting(s, pr, st.pending.priority, now);
 		}
 		const inbox = await tx.doc(InboxDoc);
@@ -366,7 +347,7 @@ export async function repair(
 		if (!settings.paused) {
 			const catalog = await tx.doc(CatalogDoc);
 			for (const [pr, c] of Object.entries(catalog.prs)) {
-				if (!c.open) continue;
+				if (!c.open || !isPrKey(pr)) continue;
 				const st = await tx.doc(PrStateDoc, pr, { installationId: 0 });
 				await drainAsks(tx, st, pr, settings);
 			}
@@ -374,5 +355,5 @@ export async function repair(
 		await kick(tx, settings, ReviewTask, s);
 	}, context);
 	await applyAborts(harness, reAborted, context);
-	return { freed, reAborted };
+	return { freed: freed.map((f) => `${f.taskId}:${f.pr}`), reAborted };
 }

@@ -1,6 +1,6 @@
 /**
- * Advisory scanners (never block; their completion failures are notes, not gate failures). Scope rule (user decision,
- * 2026-11-20): general lint and type checking belong to the repo's own CI, so Bumblebee only runs analysis whose
+ * Advisory scanners (never block; their completion failures are notes, not gate failures). Scope rule:
+ * general lint and type checking belong to the repo's own CI, so Bumblebee only runs analysis whose
  * findings need triage: zizmor (GitHub Actions workflow security).
  *   actionlint (workflow lint) is off by default; a repo can enable it with `scanners: { actionlint: true }`.
  * Each runs only on changed files of its kind, and only findings on lines that are NEW versus merge-base count:
@@ -9,9 +9,11 @@
  */
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
+import { z } from "zod";
+import { errorMessage } from "../core/errors.ts";
 import type { Finding, Severity } from "../core/finding.ts";
 import { exportBase, regularFiles } from "./export.ts";
-import { POLICIES } from "./policy.ts";
+import { POLICIES, type ScannerName } from "./policy.ts";
 import { exec, type ScanContext, type Scanner, type ScanResult, tail } from "./types.ts";
 
 type Raw = {
@@ -24,6 +26,55 @@ type Raw = {
 	body: string;
 	category: string;
 };
+
+const ActionlintOutputSchema = z.array(
+	z.object({
+		message: z.string(),
+		filepath: z.string(),
+		line: z.number(),
+		kind: z.string(),
+	}),
+);
+
+const ZizmorLocSchema = z.object({
+	symbolic: z.object({
+		key: z.object({
+			Local: z
+				.object({
+					given_path: z.string().nullish(),
+					verbatim_path: z.string().nullish(),
+				})
+				.nullish(),
+		}),
+		annotation: z.string().nullish(),
+	}),
+	concrete: z.object({
+		location: z.object({
+			start_point: z.object({ row: z.number() }),
+			end_point: z.object({ row: z.number() }),
+		}),
+	}),
+});
+
+const ZizmorOutputSchema = z.array(
+	z.object({
+		ident: z.string(),
+		desc: z.string(),
+		url: z.string().nullish(),
+		determinations: z.object({ severity: z.string(), confidence: z.string() }),
+		locations: z.array(ZizmorLocSchema),
+	}),
+);
+
+export function parseActionlintOutput(raw: unknown) {
+	const parsed = ActionlintOutputSchema.safeParse(raw);
+	return parsed.success ? parsed.data : undefined;
+}
+
+export function parseZizmorOutput(raw: unknown) {
+	const parsed = ZizmorOutputSchema.safeParse(raw);
+	return parsed.success ? parsed.data : undefined;
+}
 
 /** Normalized text of 1-based `line` in root/path; each file is read once per scan. */
 function lineReader(root: string): (path: string, line: number) => Promise<string> {
@@ -46,7 +97,7 @@ function lineReader(root: string): (path: string, line: number) => Promise<strin
  * relative to root. Head = the worktree; base = files exported at merge-base into scratch.
  */
 function advisory(
-	name: string,
+	name: ScannerName,
 	select: (p: string) => boolean,
 	runOn: (ctx: ScanContext, root: string, files: string[]) => Promise<Raw[] | { error: string }>,
 ): Scanner {
@@ -71,7 +122,7 @@ function advisory(
 			const baseFiles = exported.files;
 			const [head, base] = await Promise.all([
 				runOn(ctx, ctx.worktree, headFiles),
-				baseFiles.length ? runOn(ctx, baseRoot, baseFiles) : Promise.resolve([] as Raw[]),
+				baseFiles.length ? runOn(ctx, baseRoot, baseFiles) : Promise.resolve<Raw[]>([]),
 			]);
 			const durationMs = Date.now() - t0;
 			if ("error" in head) return failed(head.error);
@@ -89,8 +140,9 @@ function advisory(
 			for (const r of head) {
 				const text = await headLine(r.path, r.startLine);
 				const k = `${r.rule}|${r.path}|${text}`;
-				const pre = (baseKeys.get(k) ?? 0) > 0;
-				if (pre) baseKeys.set(k, baseKeys.get(k)! - 1);
+				const baseCount = baseKeys.get(k) ?? 0;
+				const pre = baseCount > 0;
+				if (pre) baseKeys.set(k, baseCount - 1);
 				// identical hits on identical lines are distinct occurrences (own fingerprint, thread, waiver)
 				const n = (occurrences.get(k) ?? 0) + 1;
 				occurrences.set(k, n);
@@ -106,7 +158,7 @@ function advisory(
 					body: `${r.body}\n\n<sub>${name} · advisory</sub>`,
 					anchorText: `${text || `L${r.startLine}`}${n > 1 ? ` #${n}` : ""}`,
 					// advisory: the versioned policy table says these never block
-					blocking: !pre && (POLICIES[name]?.blocks({ severity: r.severity, rule: r.rule }) ?? false),
+					blocking: !pre && POLICIES[name].blocks({ severity: r.severity, rule: r.rule }),
 					meta: { preexisting: pre },
 				});
 			}
@@ -137,21 +189,25 @@ export const actionlint = advisory("actionlint", WORKFLOW, async (ctx, root, fil
 	const r = await exec(
 		ctx.bin("actionlint"),
 		["-config-file", cfg, "-format", "{{json .}}", "-no-color", "--", ...files],
-		{ cwd: root, timeoutMs: 60_000, signal: ctx.signal },
+		{ cwd: root, timeoutMs: 60_000, ...(ctx.signal ? { signal: ctx.signal } : {}) },
 	);
 	if (r.spawnError) return { error: r.spawnError };
 	if (r.code !== 0 && r.code !== 1) return { error: `exit ${r.code}: ${tail(r.stderr)}` };
-	type R = { message: string; filepath: string; line: number; kind: string };
-	return (JSON.parse(r.stdout || "[]") as R[]).map((x) => ({
-		rule: `actionlint.${x.kind}`,
-		path: x.filepath,
-		startLine: x.line,
-		endLine: x.line,
-		severity: /untrusted|injection/i.test(x.message) ? "high" : "low",
-		title: x.message.split(". ")[0]!,
-		body: x.message,
-		category: /untrusted|injection/i.test(x.message) ? "security" : "ci",
-	}));
+	try {
+		const raw: unknown = JSON.parse(r.stdout || "[]");
+		return ActionlintOutputSchema.parse(raw).map((x) => ({
+			rule: `actionlint.${x.kind}`,
+			path: x.filepath,
+			startLine: x.line,
+			endLine: x.line,
+			severity: /untrusted|injection/i.test(x.message) ? "high" : "low",
+			title: x.message.split(". ")[0] ?? x.message,
+			body: x.message,
+			category: /untrusted|injection/i.test(x.message) ? "security" : "ci",
+		}));
+	} catch (e: unknown) {
+		return { error: `bad JSON: ${errorMessage(e)}` };
+	}
 });
 
 // ── zizmor (workflow security) ─────────────────────────────────────────────
@@ -163,31 +219,28 @@ export const zizmor = advisory("zizmor", WORKFLOW, async (ctx, root, files) => {
 		{
 			cwd: root,
 			timeoutMs: 120_000,
-			signal: ctx.signal,
+			...(ctx.signal ? { signal: ctx.signal } : {}),
 		},
 	);
 	if (r.spawnError) return { error: r.spawnError };
 	// zizmor exits non-zero when it finds issues (10-14); >1 with empty stdout is a tool error
 	if (!r.stdout.trim().startsWith("[")) return { error: `exit ${r.code}: ${tail(r.stderr)}` };
-	type Loc = {
-		symbolic: { key: { Local?: { given_path?: string; verbatim_path?: string } }; annotation?: string };
-		concrete: { location: { start_point: { row: number }; end_point: { row: number } } };
-	};
-	type R = {
-		ident: string;
-		desc: string;
-		url?: string;
-		determinations: { severity: string; confidence: string };
-		locations: Loc[];
-	};
 	const SEV: Record<string, Severity> = { High: "high", Medium: "medium" };
 	const sev = (s: string): Severity => SEV[s] ?? "low";
+	let parsed: z.infer<typeof ZizmorOutputSchema>;
+	try {
+		const raw: unknown = JSON.parse(r.stdout);
+		parsed = ZizmorOutputSchema.parse(raw);
+	} catch (e: unknown) {
+		return { error: `bad JSON: ${errorMessage(e)}` };
+	}
 	const out: Raw[] = [];
-	for (const x of JSON.parse(r.stdout) as R[]) {
+	const fallbackPath = files[0] ?? "";
+	for (const x of parsed) {
 		if (x.determinations.confidence === "Low" && x.determinations.severity !== "High") continue;
 		const loc = x.locations[0];
 		if (!loc) continue;
-		const path = loc.symbolic.key.Local?.given_path ?? loc.symbolic.key.Local?.verbatim_path ?? files[0]!;
+		const path = loc.symbolic.key.Local?.given_path ?? loc.symbolic.key.Local?.verbatim_path ?? fallbackPath;
 		out.push({
 			rule: `zizmor.${x.ident}`,
 			path: rel(root, path),

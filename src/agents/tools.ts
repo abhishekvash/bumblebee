@@ -18,10 +18,25 @@ import {
 	type ToolExecutionApi,
 } from "@earendil-works/pi-durable";
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { z } from "zod";
+import { errorCode, errorMessage, isRecord } from "../core/errors.ts";
 import type { AnyRuntime } from "../durable/util.ts";
+import { services } from "../runtime.ts";
 import { asTool, toolEnv } from "../tooluser.ts";
 
 const run = promisify(execFile);
+
+export const ReportedFindingSchema = z.object({
+	path: z.string(),
+	startLine: z.number(),
+	endLine: z.number(),
+	severity: z.enum(["critical", "high", "medium", "low"]),
+	category: z.string(),
+	title: z.string(),
+	body: z.string(),
+	suggestion: z.string().optional(),
+	confidence: z.enum(["high", "medium", "low"]).optional(),
+});
 
 export type ReportedFinding = {
 	path: string;
@@ -34,6 +49,23 @@ export type ReportedFinding = {
 	suggestion?: string;
 	confidence?: "high" | "medium" | "low";
 };
+
+function toReportedFinding(f: z.infer<typeof ReportedFindingSchema>): ReportedFinding {
+	return {
+		path: f.path,
+		startLine: f.startLine,
+		endLine: f.endLine,
+		severity: f.severity,
+		category: f.category,
+		title: f.title,
+		body: f.body,
+		...(f.suggestion !== undefined ? { suggestion: f.suggestion } : {}),
+		...(f.confidence !== undefined ? { confidence: f.confidence } : {}),
+	};
+}
+
+export const ReadSpanSchema = z.object({ path: z.string(), start: z.number(), end: z.number() });
+export type ReadSpan = z.infer<typeof ReadSpanSchema>;
 
 type Binding = {
 	root: string;
@@ -48,8 +80,7 @@ type Binding = {
 	/** Identifies the turn the results belong to (its requestId), so a long-lived conversation never restores an older turn's. */
 	turn?: string;
 };
-export type ReadSpan = { path: string; start: number; end: number };
-const bindings = new Map<number, Binding>();
+const bindings = new Map<ConversationId, Binding>();
 
 /**
  * Durable copy of a binding's results (reports, notes, read spans). Tools write it when they record something, so a
@@ -65,6 +96,14 @@ const ReviewerStateDoc = defineDoc<{ json: string; turn: string }>({
 	initial: () => ({ json: "", turn: "" }),
 	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 20,
 });
+
+const PersistedSchema = z.object({
+	findings: z.array(ReportedFindingSchema),
+	reported: z.boolean(),
+	notes: z.array(z.unknown()),
+	calls: z.number(),
+	reads: z.array(ReadSpanSchema),
+});
 type Persisted = Pick<Binding, "findings" | "reported" | "notes" | "calls" | "reads">;
 
 /**
@@ -72,7 +111,7 @@ type Persisted = Pick<Binding, "findings" | "reported" | "notes" | "calls" | "re
  * overwrite a newer state with an older one. `deferred` for read spans (frequent, cheap to lose only on a crash).
  */
 export async function persistBinding(api: ToolExecutionApi, context: Context, deferred = false): Promise<void> {
-	const b = binding(api.conversationId as number);
+	const b = binding(api.conversationId);
 	await api.commit(
 		async (tx) => {
 			const state: Persisted = {
@@ -97,18 +136,17 @@ export async function persistBinding(api: ToolExecutionApi, context: Context, de
  */
 export async function restoreBinding(
 	runtime: Pick<AnyRuntime, "snapshot">,
-	conversationId: number,
+	conversationId: ConversationId,
 	b: Binding,
 	turn: string,
 	context: Context,
 ): Promise<void> {
 	b.turn = turn;
-	const doc = (await runtime.snapshot(ReviewerStateDoc, conversationId as ConversationId, context)) as
-		| { json: string; turn: string }
-		| undefined;
+	const doc = await runtime.snapshot(ReviewerStateDoc, conversationId, context);
 	if (!doc?.json || doc.turn !== turn) return;
-	const saved = JSON.parse(doc.json) as Persisted;
-	b.findings.push(...saved.findings);
+	const raw: unknown = JSON.parse(doc.json);
+	const saved = PersistedSchema.parse(raw);
+	b.findings.push(...saved.findings.map(toReportedFinding));
 	b.notes.push(...saved.notes);
 	b.reads.push(...saved.reads);
 	b.calls += saved.calls;
@@ -116,7 +154,11 @@ export async function restoreBinding(
 }
 
 /** Bind a conversation to its worktree before submitting to it. */
-export function bindReviewer(conversationId: number, root: string, allowedPaths?: ReadonlySet<string>): Binding {
+export function bindReviewer(
+	conversationId: ConversationId,
+	root: string,
+	allowedPaths?: ReadonlySet<string>,
+): Binding {
 	const b: Binding = {
 		root: realpathSync(root),
 		findings: [],
@@ -129,15 +171,15 @@ export function bindReviewer(conversationId: number, root: string, allowedPaths?
 	bindings.set(conversationId, b);
 	return b;
 }
-export function unbindReviewer(conversationId: number): Binding | undefined {
+export function unbindReviewer(conversationId: ConversationId): Binding | undefined {
 	const b = bindings.get(conversationId);
 	bindings.delete(conversationId);
 	return b;
 }
-export function bindingOf(conversationId: number): Binding {
+export function bindingOf(conversationId: ConversationId): Binding {
 	return binding(conversationId);
 }
-function binding(conversationId: number): Binding {
+function binding(conversationId: ConversationId): Binding {
 	const b = bindings.get(conversationId);
 	if (!b) throw new Error("tool called outside a bound review conversation");
 	return b;
@@ -163,7 +205,7 @@ export const readFileTool = defineTool({
 	parameters: obj({ path: str(), startLine: opt(int()), endLine: opt(int()) }),
 	replay: "safe",
 	execute: async (args, api, context) => {
-		const b = binding(api.conversationId as number);
+		const b = binding(api.conversationId);
 		b.calls++;
 		const p = contain(b.root, args.path);
 		const st = await fs.stat(p);
@@ -177,7 +219,7 @@ export const readFileTool = defineTool({
 		const out: string[] = [];
 		let size = 0;
 		for (let n = s; n <= e; n++) {
-			const line = `${n}\t${lines[n - 1]}`;
+			const line = `${n}\t${lines[n - 1] ?? ""}`;
 			if (out.length > 0 && size + line.length + 1 > MAX_OUT - 200) {
 				e = n - 1;
 				break;
@@ -200,7 +242,7 @@ export const grepTool = defineTool({
 	parameters: obj({ pattern: str(), glob: opt(str()), fixedString: opt(lit(true)) }),
 	replay: "safe",
 	execute: async (args, api) => {
-		const b = binding(api.conversationId as number);
+		const b = binding(api.conversationId);
 		b.calls++;
 		// tracked files only: hidden and gitignored files are searched too (a fresh checkout has nothing untracked)
 		const argv = [
@@ -230,10 +272,10 @@ export const grepTool = defineTool({
 				env: toolEnv(),
 			});
 			return text(stdout || "(no matches)");
-		} catch (e) {
-			const err = e as { code?: number; stdout?: string; stderr?: string };
-			if (err.code === 1) return text("(no matches)");
-			return text(`grep failed: ${err.stderr ?? String(e)}`);
+		} catch (e: unknown) {
+			if (errorCode(e) === 1) return text("(no matches)");
+			const stderr = isRecord(e) && typeof e.stderr === "string" ? e.stderr : undefined;
+			return text(`grep failed: ${stderr ?? errorMessage(e)}`);
 		}
 	},
 });
@@ -244,7 +286,7 @@ export const listFilesTool = defineTool({
 	parameters: obj({ dir: opt(str()) }),
 	replay: "safe",
 	execute: async (args, api) => {
-		const b = binding(api.conversationId as number);
+		const b = binding(api.conversationId);
 		b.calls++;
 		const dir = contain(b.root, args.dir ?? ".");
 		const { stdout } = await run(
@@ -281,7 +323,7 @@ export const reportFindingsTool = defineTool({
 		),
 	}),
 	execute: async (args, api, context) => {
-		const b = binding(api.conversationId as number);
+		const b = binding(api.conversationId);
 		const errors: string[] = [];
 		const ok: ReportedFinding[] = [];
 		for (const f of args.findings) {
@@ -299,9 +341,19 @@ export const reportFindingsTool = defineTool({
 				errors.push(`${f.path}: invalid line range ${f.startLine}-${f.endLine}`);
 				continue;
 			}
-			ok.push(f as ReportedFinding);
+			ok.push({
+				path: f.path,
+				startLine: f.startLine,
+				endLine: f.endLine,
+				severity: f.severity,
+				category: f.category,
+				title: f.title,
+				body: f.body,
+				...(f.suggestion !== undefined ? { suggestion: f.suggestion } : {}),
+				...(f.confidence !== undefined ? { confidence: f.confidence } : {}),
+			});
 		}
-		if (process.env.BB_DEBUG_REPORT)
+		if (services().config.pipeline.debugReport)
 			console.error(`[report] got=${args.findings.length} rejected=${errors.length} ${errors.slice(0, 5).join("; ")}`);
 		// a rejected batch records nothing and keeps the turn going, so the reviewer can correct it and resubmit
 		if (errors.length)

@@ -1,33 +1,62 @@
 /**
- * Per-repo configuration, always read from the PR's BASE commit, so a PR can't weaken its own review:
+ * Per-repo configuration, always read from the PR's BASE/default commit, so a PR can't weaken its own review:
  *   .bumblebee/config.yml, .bumblebee/review.md, .bumblebee/learnings.md, .bumblebee/checks/*.md (+ their rule files),
  *   .opencodereview/rule.json, and scanner config/ignore files.
  */
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
+import { isRecord, errorMessage } from "../core/errors.ts";
+import { must } from "../core/must.ts";
 import { listTree, showFile } from "../git/workspace.ts";
+import { POLICIES } from "../scanners/policy.ts";
 
-const RepoConfigSchema = z
-	.object({
-		enabled: z.boolean().default(true),
-		exclude: z.array(z.string()).default([]),
-		minSeverity: z.enum(["critical", "high", "medium", "low"]).default("medium"),
-		/** Optional cap on inline AI comments per review (the rest go to the summary). Off by default. */
-		maxInline: z.number().int().positive().optional(),
-		scanners: z.record(z.string(), z.boolean()).default({}),
-		checks: z
-			.object({ design: z.boolean().default(true) })
-			.partial()
-			.default({}),
-		background: z.string().optional(),
-		ai: z.boolean().default(true),
-		/** Retired in round 4 (the lead pass); parsed only to warn. */
-		lead: z.boolean().default(false),
-		/** Retired in round 4: the funnel is the only pipeline. `legacy` still parses, only to warn. */
-		pipeline: z.enum(["funnel", "legacy"]).default("funnel"),
-	})
-	.passthrough();
-export type RepoConfig = z.infer<typeof RepoConfigSchema>;
+/** Advisory scanners that repos may toggle via `scanners:` in `.bumblebee/config.yml`. Security scanners cannot be toggled. */
+export const CONFIGURABLE_SCANNERS = new Set(
+	Object.entries(POLICIES)
+		.filter(([name, p]) => !p.security && name !== "ast-grep")
+		.map(([name]) => name),
+);
+
+const RepoConfigSchema = z.object({
+	enabled: z.boolean().default(true),
+	exclude: z.array(z.string()).default([]),
+	minSeverity: z.enum(["critical", "high", "medium", "low"]).default("medium"),
+	/** Optional cap on inline AI comments per review (the rest go to the summary). Off by default. */
+	maxInline: z.number().int().positive().optional(),
+	scanners: z.record(z.string(), z.boolean()).default({}),
+	checks: z
+		.object({ design: z.boolean().default(true) })
+		.partial()
+		.default({}),
+	background: z.string().optional(),
+	ai: z.boolean().default(true),
+});
+
+const KNOWN_CONFIG_KEYS = new Set(Object.keys(RepoConfigSchema.shape));
+
+export type RepoConfig = {
+	readonly enabled: boolean;
+	readonly exclude: string[];
+	readonly minSeverity: "critical" | "high" | "medium" | "low";
+	readonly maxInline?: number;
+	readonly scanners: Record<string, boolean>;
+	readonly checks: { readonly design?: boolean };
+	readonly background?: string;
+	readonly ai: boolean;
+};
+
+function toRepoConfig(raw: z.infer<typeof RepoConfigSchema>): RepoConfig {
+	return {
+		enabled: raw.enabled,
+		exclude: raw.exclude,
+		minSeverity: raw.minSeverity,
+		...(raw.maxInline !== undefined ? { maxInline: raw.maxInline } : {}),
+		scanners: raw.scanners,
+		checks: raw.checks.design !== undefined ? { design: raw.checks.design } : {},
+		...(raw.background !== undefined ? { background: raw.background } : {}),
+		ai: raw.ai,
+	};
+}
 
 const CheckFrontmatter = z.object({
 	name: z.string().min(1),
@@ -38,13 +67,21 @@ const CheckFrontmatter = z.object({
 	rule: z.string().optional(),
 	llm: z.boolean().default(true),
 });
-export type CheckDef = z.infer<typeof CheckFrontmatter> & {
-	file: string;
-	instructions: string;
-	ruleYaml?: string;
+
+export type CheckDef = {
+	readonly name: string;
+	readonly paths: string[];
+	readonly severity: "critical" | "high" | "medium" | "low";
+	readonly model: "fast" | "deep";
+	readonly blocking: boolean;
+	readonly rule?: string;
+	readonly llm: boolean;
+	readonly file: string;
+	readonly instructions: string;
+	readonly ruleYaml?: string;
 	/** Defined but unusable (missing rule file, `llm: false` without a rule): runChecks fails it, so a blocking one
 	 * fails the gate instead of disappearing. */
-	invalid?: string;
+	readonly invalid?: string;
 };
 
 export type BaseConfig = {
@@ -57,9 +94,6 @@ export type BaseConfig = {
 	/** Scanner config files from base, by repo path (e.g. ".gitleaks.toml"). */
 	readonly scannerFiles: Record<string, string>;
 };
-
-/** Scanners Bumblebee no longer runs (no actionable findings); a config that still names them gets a config problem. */
-const REMOVED_SCANNERS = ["fallow", "ruff", "hadolint"] as const;
 
 const SCANNER_FILES = [
 	".gitleaks.toml",
@@ -77,48 +111,46 @@ const SCANNER_FILES = [
 function splitFrontmatter(text: string): { data: unknown; body: string } {
 	const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text);
 	if (!m) return { data: {}, body: text };
-	return { data: parseYaml(m[1]!) ?? {}, body: m[2]! };
+	const front = must(m[1], "frontmatter capture group missing");
+	const body = must(m[2], "frontmatter body capture group missing");
+	return { data: parseYaml(front) ?? {}, body };
 }
 
 export async function loadBaseConfig(mirror: string, baseSha: string): Promise<BaseConfig> {
 	const errors: string[] = [];
 	const read = (path: string) => showFile(mirror, baseSha, path);
-	let config = RepoConfigSchema.parse({});
+	let config = toRepoConfig(RepoConfigSchema.parse({}));
 	const rawConfig = (await read(".bumblebee/config.yml")) ?? (await read(".bumblebee/config.yaml"));
 	if (rawConfig !== undefined) {
 		let yaml: unknown;
 		try {
 			yaml = parseYaml(rawConfig) ?? {};
-		} catch (e) {
-			errors.push(`.bumblebee/config.yml: invalid YAML: ${(e as Error).message.split("\n")[0]}`);
+		} catch (e: unknown) {
+			errors.push(`.bumblebee/config.yml: invalid YAML: ${errorMessage(e).split("\n")[0] ?? ""}`);
 		}
 		if (yaml !== undefined) {
+			// Plain z.object strips unknown keys without triggering salvage() (which would fail-closed AI); unknown keys
+			// are reported separately below.
 			const parsed = RepoConfigSchema.safeParse(yaml);
-			if (parsed.success) config = parsed.data;
+			if (parsed.success) config = toRepoConfig(parsed.data);
 			else {
 				errors.push(
 					`.bumblebee/config.yml: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
 				);
 				config = salvage(yaml);
 			}
+			if (isRecord(yaml)) {
+				for (const key of Object.keys(yaml)) {
+					if (!KNOWN_CONFIG_KEYS.has(key)) errors.push(`.bumblebee/config.yml: unknown option "${key}"; remove it`);
+				}
+				if (isRecord(yaml.scanners)) {
+					for (const name of Object.keys(yaml.scanners)) {
+						if (!CONFIGURABLE_SCANNERS.has(name))
+							errors.push(`.bumblebee/config.yml: scanners.${name} is not configurable; remove it`);
+					}
+				}
+			}
 		} else config = { ...config, ai: false };
-		// removed options: the schema passes unknown keys through, so say they have no effect instead of ignoring them
-		// silently (a schema error would go through salvage() and could turn AI off)
-		if (yaml && typeof yaml === "object" && !Array.isArray(yaml)) {
-			const y = yaml as Record<string, unknown>;
-			if ("models" in y) errors.push(".bumblebee/config.yml: models is not supported (it had no effect); remove it");
-			if (y.pipeline === "legacy")
-				errors.push(".bumblebee/config.yml: pipeline: legacy was retired; the funnel ran instead. Remove it");
-			if (y.lead === true)
-				errors.push(".bumblebee/config.yml: lead was retired (the lead pass no longer exists); remove it");
-			const sc = y.scanners;
-			if (sc && typeof sc === "object" && !Array.isArray(sc))
-				for (const name of REMOVED_SCANNERS)
-					if (name in sc)
-						errors.push(
-							`.bumblebee/config.yml: scanners.${name} is not supported (the ${name} scanner was removed); remove it`,
-						);
-		}
 	}
 	const checks: CheckDef[] = [];
 	const checkFiles = await listTree(mirror, baseSha, ".bumblebee/checks");
@@ -129,8 +161,8 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 		let split: { data: unknown; body: string };
 		try {
 			split = splitFrontmatter(text);
-		} catch (e) {
-			errors.push(`${file}: invalid YAML frontmatter: ${(e as Error).message.split("\n")[0]}`);
+		} catch (e: unknown) {
+			errors.push(`${file}: invalid YAML frontmatter: ${errorMessage(e).split("\n")[0] ?? ""}`);
 			continue;
 		}
 		const { data, body } = split;
@@ -139,6 +171,17 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 			errors.push(`${file}: ${fm.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
 			continue;
 		}
+		const baseCheck = {
+			name: fm.data.name,
+			paths: fm.data.paths,
+			severity: fm.data.severity,
+			model: fm.data.model,
+			blocking: fm.data.blocking,
+			...(fm.data.rule !== undefined ? { rule: fm.data.rule } : {}),
+			llm: fm.data.llm,
+			file,
+			instructions: body.trim(),
+		};
 		let ruleYaml: string | undefined;
 		if (fm.data.rule) {
 			const rulePath = fm.data.rule.startsWith("./") ? `.bumblebee/checks/${fm.data.rule.slice(2)}` : fm.data.rule;
@@ -147,34 +190,32 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 				// running it without its rule would silently turn it into a different (LLM) check; keep the definition so
 				// runChecks fails it (a blocking one fails the gate)
 				errors.push(`${file}: rule file ${fm.data.rule} not found on base; check not run`);
-				checks.push({
-					...fm.data,
-					file,
-					instructions: body.trim(),
-					invalid: `rule file ${fm.data.rule} not found on base`,
-				});
+				checks.push({ ...baseCheck, invalid: `rule file ${fm.data.rule} not found on base` });
 				continue;
 			}
 		} else if (!fm.data.llm) {
 			// `llm: false` means "deterministic", which needs a rule; don't turn it into an LLM check
 			errors.push(`${file}: llm: false needs a rule file; check not run`);
-			checks.push({ ...fm.data, file, instructions: body.trim(), invalid: "llm: false without a rule file" });
+			checks.push({ ...baseCheck, invalid: "llm: false without a rule file" });
 			continue;
 		}
-		checks.push({ ...fm.data, file, instructions: body.trim(), ...(ruleYaml !== undefined ? { ruleYaml } : {}) });
+		checks.push({ ...baseCheck, ...(ruleYaml !== undefined ? { ruleYaml } : {}) });
 	}
 	const scannerFiles: Record<string, string> = {};
 	for (const f of SCANNER_FILES) {
 		const t = await showFile(mirror, baseSha, f);
 		if (t !== undefined) scannerFiles[f] = t;
 	}
+	const reviewMd = await read(".bumblebee/review.md");
+	const learningsMd = await read(".bumblebee/learnings.md");
+	const ocrRuleJson = await showFile(mirror, baseSha, ".opencodereview/rule.json");
 	return {
 		config,
 		configErrors: errors,
-		reviewMd: await read(".bumblebee/review.md"),
-		learningsMd: await read(".bumblebee/learnings.md"),
+		...(reviewMd !== undefined ? { reviewMd } : {}),
+		...(learningsMd !== undefined ? { learningsMd } : {}),
 		checks,
-		ocrRuleJson: await showFile(mirror, baseSha, ".opencodereview/rule.json"),
+		...(ocrRuleJson !== undefined ? { ocrRuleJson } : {}),
 		scannerFiles,
 	};
 }
@@ -185,10 +226,10 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
  * its opt-out even when another field is broken, and an unreadable `ai` means no AI.
  */
 function salvage(yaml: unknown): RepoConfig {
-	const raw = yaml && typeof yaml === "object" && !Array.isArray(yaml) ? (yaml as Record<string, unknown>) : {};
+	const raw = isRecord(yaml) ? yaml : {};
 	const kept: Record<string, unknown> = {};
 	for (const [k, v] of Object.entries(raw)) if (RepoConfigSchema.safeParse({ [k]: v }).success) kept[k] = v;
-	const config = RepoConfigSchema.parse(kept);
+	const config = toRepoConfig(RepoConfigSchema.parse(kept));
 	return { ...config, ai: "ai" in kept ? config.ai : false };
 }
 
@@ -196,7 +237,7 @@ function salvage(yaml: unknown): RepoConfig {
 export function globToRegExp(glob: string): RegExp {
 	let re = "";
 	for (let i = 0; i < glob.length; i++) {
-		const c = glob[i]!;
+		const c = glob.charAt(i);
 		if (c === "*") {
 			if (glob[i + 1] === "*") {
 				const slash = glob[i + 2] === "/";
@@ -232,7 +273,9 @@ export function expandBraces(glob: string): string[] {
 	const open = glob.indexOf("{");
 	const close = open < 0 ? -1 : glob.indexOf("}", open);
 	if (close < 0) return [glob];
-	const [pre, alts, post] = [glob.slice(0, open), glob.slice(open + 1, close), glob.slice(close + 1)];
+	const pre = glob.slice(0, open);
+	const alts = glob.slice(open + 1, close);
+	const post = glob.slice(close + 1);
 	return alts.split(",").flatMap((alt) => expandBraces(`${pre}${alt}${post}`));
 }
 

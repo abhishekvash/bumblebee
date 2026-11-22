@@ -10,61 +10,130 @@ import { chmodSync, rmSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { dirname } from "node:path";
 import type { AuthEvent, AuthPrompt, MutableModels } from "@earendil-works/pi-ai";
+import { z } from "zod";
+import { ADMIN_DEFAULTS, type ProviderId } from "../config/constants.ts";
+import { errorMessage } from "../core/errors.ts";
 import { preparePrivateDir, readLines } from "./socket.ts";
 
-type Frame = Record<string, unknown> & { type: string };
+export type LoginEvent =
+	| { type: "auth_url"; url: string; instructions?: string }
+	| { type: "device_code"; verificationUri: string; userCode: string }
+	| { type: "message"; text: string };
 
-/** Parse one NDJSON line into a frame; throws (closing the connection via `readLines`) on anything else. */
-function frames(socket: Socket, onFrame: (f: Frame) => void): void {
+const LoginEventSchema: z.ZodType<LoginEvent> = z.record(z.string(), z.unknown()).transform((raw): LoginEvent => {
+	if (raw.type === "auth_url" && typeof raw.url === "string") {
+		return {
+			type: "auth_url",
+			url: raw.url,
+			...(typeof raw.instructions === "string" ? { instructions: raw.instructions } : {}),
+		};
+	}
+	if (raw.type === "device_code" && typeof raw.verificationUri === "string" && typeof raw.userCode === "string") {
+		return { type: "device_code", verificationUri: raw.verificationUri, userCode: raw.userCode };
+	}
+	return { type: "message", text: typeof raw.message === "string" ? raw.message : JSON.stringify(raw) };
+});
+
+export type LoginPrompt =
+	| { type: "select"; message: string; options: { id: string; label: string }[] }
+	| { type: "text"; message: string };
+
+const SelectOptionSchema = z.object({ id: z.string(), label: z.string() });
+const LoginPromptSchema: z.ZodType<LoginPrompt> = z
+	.object({ type: z.string(), message: z.string(), options: z.unknown().optional() })
+	.transform((raw): LoginPrompt => {
+		if (raw.type === "select") {
+			const opts = z.array(SelectOptionSchema).safeParse(raw.options);
+			if (opts.success && opts.data.length > 0) {
+				return { type: "select", message: raw.message, options: opts.data };
+			}
+		}
+		return { type: "text", message: raw.message };
+	});
+
+const ClientFrameSchema = z.discriminatedUnion("type", [
+	z.object({ type: z.literal("start"), provider: z.string() }),
+	z.object({ type: z.literal("answer"), id: z.string(), value: z.string() }),
+]);
+
+const ServerFrameSchema = z.discriminatedUnion("type", [
+	z.object({ type: z.literal("event"), event: LoginEventSchema }),
+	z.object({ type: z.literal("prompt"), id: z.string(), prompt: LoginPromptSchema }),
+	z.object({ type: z.literal("cancel"), id: z.string() }),
+	z.object({ type: z.literal("done"), ok: z.boolean(), error: z.string().optional() }),
+]);
+
+export function parseServerFrame(raw: unknown) {
+	return ServerFrameSchema.safeParse(raw);
+}
+
+export function parseClientFrame(raw: unknown) {
+	return ClientFrameSchema.safeParse(raw);
+}
+
+function readFrames<T>(
+	socket: Socket,
+	schema: z.ZodType<T>,
+	onFrame: (f: T) => void,
+	onError?: (err: Error) => void,
+): void {
 	readLines(socket, (line) => {
-		const f: unknown = JSON.parse(line);
-		if (typeof f !== "object" || f === null || Array.isArray(f) || typeof (f as Frame).type !== "string")
-			throw new Error("invalid frame");
-		onFrame(f as Frame);
+		let raw: unknown;
+		try {
+			raw = JSON.parse(line);
+		} catch (e: unknown) {
+			const err = new Error(`invalid login frame JSON: ${errorMessage(e)}`);
+			onError?.(err);
+			throw err;
+		}
+		const parsed = schema.safeParse(raw);
+		if (!parsed.success) {
+			const err = new Error(`invalid login frame: ${parsed.error.message}`);
+			onError?.(err);
+			throw err;
+		}
+		onFrame(parsed.data);
 	});
 }
-const send = (s: Socket, f: Frame) => {
+
+const send = (s: Socket, f: unknown) => {
 	if (!s.destroyed) s.write(`${JSON.stringify(f)}\n`);
 };
-
-/** Interactive OAuth can take a while, but a login connection must not stay open forever. */
-const LOGIN_DEADLINE_MS = 15 * 60_000;
 
 export function serveLogin(
 	path: string,
 	models: MutableModels,
-	allowed: readonly string[],
-	onLogin?: (provider: string) => void,
+	allowed: readonly ProviderId[],
+	onLogin?: (provider: ProviderId) => void,
 ): Server {
 	preparePrivateDir(dirname(path));
 	rmSync(path, { force: true });
 	const server = createServer((socket) => {
 		const pending = new Map<string, (value: string) => void>();
 		const abort = new AbortController();
-		const deadline = setTimeout(() => socket.destroy(), LOGIN_DEADLINE_MS);
+		const deadline = setTimeout(() => socket.destroy(), ADMIN_DEFAULTS.loginDeadlineMs);
 		socket.on("close", () => {
 			clearTimeout(deadline);
 			abort.abort(new Error("client disconnected"));
 		});
 		socket.on("error", () => abort.abort(new Error("client error")));
 		let started = false;
-		frames(socket, (f) => {
+		readFrames(socket, ClientFrameSchema, (f) => {
 			if (f.type === "answer") {
-				const id = String(f.id);
-				pending.get(id)?.(String(f.value));
-				pending.delete(id);
+				pending.get(f.id)?.(f.value);
+				pending.delete(f.id);
 				return;
 			}
-			if (f.type !== "start" || started) return;
+			if (started) return;
 			started = true;
-			const provider = String(f.provider);
-			if (!allowed.includes(provider)) {
-				send(socket, { type: "done", ok: false, error: `login not supported for ${provider}` });
+			const provider = allowed.find((p) => p === f.provider);
+			if (!provider) {
+				send(socket, { type: "done", ok: false, error: `login not supported for ${f.provider}` });
 				socket.end();
 				return;
 			}
 			let seq = 0;
-			models
+			void models
 				.login(provider, "oauth", {
 					signal: abort.signal,
 					notify: (event: AuthEvent) => send(socket, { type: "event", event }),
@@ -79,10 +148,16 @@ export function serveLogin(
 							const onAbort = (ev: Event) => {
 								cleanup();
 								send(socket, { type: "cancel", id });
-								reject((ev.target as AbortSignal).reason);
+								const reason: unknown = (ev.target as AbortSignal | null)?.reason;
+								reject(reason instanceof Error ? reason : new Error(errorMessage(reason ?? "aborted")));
 							};
 							const already = signals.find((s) => s.aborted);
-							if (already) return reject(already.reason);
+							if (already) {
+								reject(
+									already.reason instanceof Error ? already.reason : new Error(String(already.reason ?? "aborted")),
+								);
+								return;
+							}
 							for (const s of signals) s.addEventListener("abort", onAbort, { once: true });
 							pending.set(id, (value) => {
 								cleanup();
@@ -96,9 +171,7 @@ export function serveLogin(
 					onLogin?.(provider);
 					send(socket, { type: "done", ok: true });
 				})
-				.catch((e: unknown) =>
-					send(socket, { type: "done", ok: false, error: e instanceof Error ? e.message : String(e) }),
-				)
+				.catch((e: unknown) => send(socket, { type: "done", ok: false, error: errorMessage(e) }))
 				.finally(() => socket.end());
 		});
 	});
@@ -114,8 +187,8 @@ export function runLogin(
 	path: string,
 	provider: string,
 	io: {
-		ask(prompt: Record<string, unknown>, signal: AbortSignal): Promise<string>;
-		print(event: Record<string, unknown>): void;
+		ask(prompt: LoginPrompt, signal: AbortSignal): Promise<string>;
+		print(event: LoginEvent): void;
 	},
 ): Promise<void> {
 	return new Promise((resolve, reject) => {
@@ -127,35 +200,48 @@ export function runLogin(
 			settled = true;
 			for (const c of prompts.values()) c.abort(err ?? new Error("login finished"));
 			prompts.clear();
-			err ? reject(err) : resolve();
+			if (err) reject(err);
+			else resolve();
 		};
 		socket.on("error", (e) => settle(new Error(`cannot reach bumblebee login socket at ${path}: ${e.message}`)));
 		socket.on("close", () => settle(new Error("login connection closed before the server finished")));
 		socket.on("connect", () => send(socket, { type: "start", provider }));
-		frames(socket, (f) => {
-			if (f.type === "event") io.print(f.event as Record<string, unknown>);
-			else if (f.type === "prompt") {
-				const id = String(f.id);
-				const ctl = new AbortController();
-				prompts.set(id, ctl);
-				io.ask(f.prompt as Record<string, unknown>, ctl.signal).then(
-					(value) => {
-						prompts.delete(id);
-						if (!ctl.signal.aborted) send(socket, { type: "answer", id, value });
-					},
-					(e: unknown) => {
-						prompts.delete(id);
-						if (ctl.signal.aborted) return; // cancelled by the server: nothing to answer
-						// the operator could not answer: drop the connection so the server aborts the login
-						socket.destroy();
-						settle(e instanceof Error ? e : new Error(String(e)));
-					},
-				);
-			} else if (f.type === "cancel") prompts.get(String(f.id))?.abort(new Error("prompt cancelled by server"));
-			else if (f.type === "done") {
-				socket.end();
-				settle(f.ok === true ? undefined : new Error(String(f.error)));
-			}
-		});
+		readFrames(
+			socket,
+			ServerFrameSchema,
+			(f) => {
+				switch (f.type) {
+					case "event":
+						io.print(f.event);
+						break;
+					case "prompt": {
+						const ctl = new AbortController();
+						prompts.set(f.id, ctl);
+						void io.ask(f.prompt, ctl.signal).then(
+							(value) => {
+								prompts.delete(f.id);
+								if (!ctl.signal.aborted) send(socket, { type: "answer", id: f.id, value });
+							},
+							(e: unknown) => {
+								prompts.delete(f.id);
+								if (ctl.signal.aborted) return; // cancelled by the server: nothing to answer
+								// the operator could not answer: drop the connection so the server aborts the login
+								socket.destroy();
+								settle(e instanceof Error ? e : new Error(errorMessage(e)));
+							},
+						);
+						break;
+					}
+					case "cancel":
+						prompts.get(f.id)?.abort(new Error("prompt cancelled by server"));
+						break;
+					case "done":
+						socket.end();
+						settle(f.ok ? undefined : new Error(f.error ?? "login failed"));
+						break;
+				}
+			},
+			(err) => settle(err),
+		);
 	});
 }

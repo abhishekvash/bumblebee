@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { MemoryStorage } from "@earendil-works/pi-durable";
+import { MemoryStorage, type TaskId } from "@earendil-works/pi-durable";
 import { INBOX_TTL_MS, InboxDoc, type PrState, PrStateDoc, SlotsDoc } from "../src/durable/docs.ts";
 import { openHarness } from "../src/durable/harness.ts";
 import { reduce, repair, route } from "../src/durable/router.ts";
@@ -29,6 +29,7 @@ function initialState(): PrState {
 		active: null,
 		activeReplies: [],
 		lastReviewedSha: null,
+		unreadPaths: [],
 		forceLabel: null,
 		updatedAt: 0,
 	};
@@ -66,7 +67,7 @@ describe("router.reduce", () => {
 		assert.equal(replay.enqueue, null);
 		assert.equal(st.generation, 1);
 
-		st.active = { taskId: 10, generation: 1 };
+		st.active = { taskId: 10 as TaskId, generation: 1 };
 		const r2 = reduce(st, { type: "pr", action: "push", snap: snap({ headSha: "h2" }) }, 300);
 		assert.equal(st.generation, 2);
 		assert.equal(r2.abortActive, true);
@@ -75,13 +76,13 @@ describe("router.reduce", () => {
 
 	it("handles draft, ready, close, reopen, command review --force, and force_label", () => {
 		const st = initialState();
-		st.active = { taskId: 10, generation: 1 };
+		st.active = { taskId: 10 as TaskId, generation: 1 };
 		st.generation = 1;
 		const draft = reduce(st, { type: "pr", action: "draft", snap: snap({ draft: true }) }, 100);
 		assert.equal(draft.abortActive, true);
 		assert.equal(draft.effects[0]?.kind, "neutral_check");
 
-		const closed = reduce(st, { type: "closed", snap: snap(), merged: false, mergeSha: null }, 200);
+		const closed = reduce(st, { type: "closed", snap: snap(), merged: false }, 200);
 		assert.equal(st.closed, true);
 		assert.equal(closed.abortActive, true);
 
@@ -121,7 +122,7 @@ describe("router.reduce", () => {
 
 describe("router.repair", () => {
 	it("frees slots held by dead tasks, re-queues pending work, and prunes expired inbox entries", async () => {
-		const h = await openHarness(new MemoryStorage(), createModels() as never);
+		const h = await openHarness(new MemoryStorage(), createModels());
 		after(() => h.close(ctx));
 		const settings = { maxReviews: 2, paused: true };
 		// seed dead slot holder + expired inbox entry
@@ -131,7 +132,7 @@ describe("router.repair", () => {
 			st.baseSha = "b1";
 			st.baseRef = "main";
 			st.generation = 2;
-			st.active = { taskId: 9999, generation: 1 };
+			st.active = { taskId: 9999 as TaskId, generation: 1 };
 			st.pending = { generation: 2, reason: "push", priority: false, full: false, aiEnabled: true };
 			const slots = await tx.doc(SlotsDoc);
 			slots.held["9999"] = "acme/api#5";

@@ -7,6 +7,8 @@
  */
 import { promises as fs } from "node:fs";
 import { join, sep } from "node:path";
+import { errorMessage } from "../core/errors.ts";
+import { must } from "../core/must.ts";
 import { git } from "../git/workspace.ts";
 
 /**
@@ -46,12 +48,12 @@ async function committedSymlinks(root: string, files: readonly string[]): Promis
 async function renames(mirror: string, from: string, to: string): Promise<Map<string, string>> {
 	const parts = (await git(mirror, ["diff", "--name-status", "-z", "-M", `${from}..${to}`])).split("\0");
 	const m = new Map<string, string>();
-	for (let i = 0; i < parts.length; ) {
+	for (let i = 0; i < parts.length;) {
 		const status = parts[i++];
 		if (!status) break;
 		if (status.startsWith("R") || status.startsWith("C")) {
-			const oldPath = parts[i++]!;
-			const newPath = parts[i++]!;
+			const oldPath = must(parts[i++], "git diff -z rename missing old path");
+			const newPath = must(parts[i++], "git diff -z rename missing new path");
 			if (status.startsWith("R")) m.set(newPath, oldPath);
 		} else i++;
 	}
@@ -88,7 +90,7 @@ export async function exportBase(
 			if (tab < 0) continue;
 			const [mode, type, oid] = entry.slice(0, tab).split(" ");
 			const path = entry.slice(tab + 1);
-			if (type === "blob" && mode !== "120000" && wanted.has(path)) blobs.set(path, oid!);
+			if (type === "blob" && mode !== "120000" && oid && wanted.has(path)) blobs.set(path, oid);
 		}
 		const out: string[] = [];
 		for (const [head, base] of src) {
@@ -100,7 +102,7 @@ export async function exportBase(
 			out.push(head);
 		}
 		return { files: out };
-	} catch (e) {
-		return { error: `baseline export failed: ${(e as Error).message.slice(0, 300)}` };
+	} catch (e: unknown) {
+		return { error: `baseline export failed: ${errorMessage(e).slice(0, 300)}` };
 	}
 }

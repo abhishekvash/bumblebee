@@ -11,8 +11,10 @@
  * A path in no unit is a planning bug: `buildPlan` throws, so the review fails loudly instead of claiming coverage.
  * Unit text is never stored; `unitDiff` recomputes it from the stored plan (same SHAs, paths and budget).
  */
+import { PIPELINE_DEFAULTS } from "../config/constants.ts";
+import type { PipelineConfig } from "../config/env.ts";
 import { type CheckDef, matchesAny } from "../config/repo-config.ts";
-import { envInt } from "../config/tunables.ts";
+import { must } from "../core/must.ts";
 import { prDiff } from "../git/workspace.ts";
 import type { ImportGraph } from "../index/imports.ts";
 import { type FileWeight, fileWeights, generatedByHeader, isSkippable, type PlanFile, planAreas } from "./areas.ts";
@@ -23,11 +25,11 @@ export const PLAN_VERSION = 1;
 export const CONSOLIDATE_CHARS = 600_000;
 
 export type PlanSettings = { budget: number; maxUnits: number; nudgeUnits: number };
-export function planSettings(): PlanSettings {
-	const maxUnits = envInt("BB_MAX_UNITS", 8, 1, true);
-	const nudge = envInt("BB_NUDGE_UNITS", 3, 1, true);
+export function planSettings(cfg?: Pick<PipelineConfig, "planChars" | "maxUnits" | "nudgeUnits">): PlanSettings {
+	const maxUnits = cfg?.maxUnits ?? PIPELINE_DEFAULTS.maxUnits;
+	const nudge = cfg?.nudgeUnits ?? PIPELINE_DEFAULTS.nudgeUnits;
 	return {
-		budget: envInt("BB_PLAN_CHARS", 100_000, 20_000),
+		budget: cfg?.planChars ?? PIPELINE_DEFAULTS.planChars,
 		maxUnits,
 		nudgeUnits: maxUnits > 0 && nudge > maxUnits ? maxUnits : nudge,
 	};
@@ -114,8 +116,12 @@ function areaDiff(mirror: string, head: string, area: PlanArea): Promise<string>
 	if (!p) {
 		p = prDiff(mirror, area.from, head, paths);
 		areaDiffCache.set(key, p);
-		p.catch(() => areaDiffCache.delete(key));
-		while (areaDiffCache.size > 8) areaDiffCache.delete(areaDiffCache.keys().next().value!);
+		void p.catch(() => areaDiffCache.delete(key));
+		while (areaDiffCache.size > 8) {
+			const oldest = areaDiffCache.keys().next().value;
+			if (oldest === undefined) break;
+			areaDiffCache.delete(oldest);
+		}
 	}
 	return p;
 }
@@ -142,7 +148,7 @@ export function sectionPaths(area: PlanArea, sec: { path: string; text: string }
 	};
 	add(sec.path);
 	const header = sec.text.slice(0, Math.max(0, sec.text.search(/^(@@ |--- |Binary files )/m)) || sec.text.length);
-	for (const m of header.matchAll(/^rename (?:from|to) (.+)$/gm)) add(unquote(m[1]!));
+	for (const m of header.matchAll(/^rename (?:from|to) (.+)$/gm)) if (m[1]) add(unquote(m[1]));
 	if (out.size === 0) {
 		const first = sec.text.split("\n", 1)[0] ?? "";
 		const known = [...area.paths, ...Object.values(area.renamedFrom)];
@@ -409,10 +415,10 @@ export async function homeUnit(
 	path: string,
 	line: number,
 ): Promise<number | undefined> {
-	const holding = candidates.filter((k) => p.plan.units[k]!.paths.includes(path));
+	const holding = candidates.filter((k) => must(p.plan.units[k], `unknown unit ${k}`).paths.includes(path));
 	if (holding.length <= 1) return holding[0];
 	for (const k of holding) {
-		const d = await unitDiff(p, p.plan.units[k]!, (f) => f === path);
+		const d = await unitDiff(p, must(p.plan.units[k], `unknown unit ${k}`), (f) => f === path);
 		if (d.ranges[path]?.some(([a, b]) => line >= a && line <= b)) return k;
 	}
 	return holding[0];
@@ -442,10 +448,10 @@ export async function packUnits(
 ): Promise<Packed[]> {
 	const jobs: Packed[] = [];
 	for (const k of indices) {
-		const u = p.plan.units[k]!;
+		const u = must(p.plan.units[k], `unknown unit ${k}`);
 		const d = await unitDiff(p, u, keep);
 		if (!d.text) continue;
-		const area = p.plan.areas[u.area]!;
+		const area = must(p.plan.areas[u.area], `unknown area ${u.area}`);
 		const name = u.of > 1 ? `${area.name} (part ${u.part + 1} of ${u.of})` : area.name;
 		const cur = jobs.at(-1);
 		if (cur && cur.text.length + d.text.length <= budget) {

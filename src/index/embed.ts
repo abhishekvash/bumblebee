@@ -1,5 +1,5 @@
 /**
- * Similarity index for the design check's reuse sweep (decided in M0: OpenAI embeddings, no ck).
+ * Similarity index for the design check's reuse sweep (OpenAI embeddings):
  *
  *   chunk: symbol-ish blocks of source files (top-level function/class/const blocks via a light indentation
  *          scanner, fixed windows as fallback); imports/banners dropped.
@@ -11,10 +11,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, promises as fs } from "node:fs";
 import { join } from "node:path";
+import { z } from "zod";
+import { EMBED_DEFAULTS } from "../config/constants.ts";
+import type { EmbedConfig } from "../config/env.ts";
+import { errorCode } from "../core/errors.ts";
+import { KeyedQueue } from "../core/keyed-queue.ts";
+import { must } from "../core/must.ts";
 import { listBlobs, readBlobs } from "./blobs.ts";
 
-export const EMBED_MODEL = process.env.BB_EMBED_MODEL ?? "text-embedding-3-large";
-export const EMBED_DIMS = Number(process.env.BB_EMBED_DIMS ?? 1024);
 const SOURCE = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|java|kt|rb|rs|vue|svelte)$/;
 const SKIP =
 	/(^|\/)(node_modules|dist|build|vendor|\.next|coverage|__generated__|generated|migrations)\/|\.min\.js$|\.d\.ts$|(^|\/)(package-lock|pnpm-lock|yarn)\b/;
@@ -26,46 +30,71 @@ export function isIndexable(path: string): boolean {
 }
 
 const BOILER = /^\s*(import\s|from\s+\S+\s+import|export\s+\*\s+from|package\s|#!|\/\/|#\s|\/\*|\*)/;
-const CHUNK_LINES = 120;
-/** UTF-8 bytes per embedded input (path line included): bytes bound tokens, so this stays under the per-input limit. */
-const CHUNK_BYTES = 6000;
-/** Bytes per embeddings request: well under the API's 300k-token request limit. */
-const REQUEST_BYTES = 250_000;
-const REQUEST_INPUTS = 96;
-const REQUEST_TIMEOUT_MS = 60_000;
-/** Matrix budget: chunks beyond it are not indexed (100k chunks × 1024 dims × 4 bytes ≈ 400 MiB). */
-const MAX_CHUNKS = Number(process.env.BB_INDEX_MAX_CHUNKS ?? 100_000);
-/** Shared vector cache budget; the oldest entries not used by the snapshot just built are evicted beyond it. */
-const CACHE_MAX_BYTES = Number(process.env.BB_EMBED_CACHE_MAX_BYTES ?? 2 * 1024 ** 3);
 
 const bytes = (t: string) => Buffer.byteLength(t, "utf8");
 
 /** The exact text embedded for a chunk. */
 const embedText = (c: { path: string; text: string }) => `${c.path}\n${c.text}`;
 
+const EmbeddingsResponseSchema = z.object({
+	data: z.array(
+		z.object({
+			index: z.number().int(),
+			embedding: z.array(z.number().refine(Number.isFinite)),
+		}),
+	),
+});
+
+const SnapshotMetaSchema = z.object({
+	sha: z.string(),
+	model: z.string(),
+	dims: z.number().int().positive(),
+	chunks: z.array(
+		z.object({
+			path: z.string(),
+			start: z.number(),
+			end: z.number(),
+			hash: z.string(),
+		}),
+	),
+});
+
 /**
  * Split a file into symbol-sized chunks: start a chunk at each top-level declaration; a declaration longer than
- * CHUNK_LINES lines or CHUNK_BYTES bytes continues in further chunks, so nothing is dropped and every chunk's line range
- * is exactly the text embedded for it.
+ * `chunkLines` lines or `chunkBytes` bytes continues in further chunks, so nothing is dropped and every chunk's line
+ * range is exactly the text embedded for it.
  */
-export function chunkFile(path: string, text: string): Chunk[] {
+export function chunkFile(
+	path: string,
+	text: string,
+	model: string = EMBED_DEFAULTS.model,
+	dims: number = EMBED_DEFAULTS.dims,
+): Chunk[] {
 	const lines = text.split("\n");
 	const starts: number[] = [];
 	const decl =
 		/^(export\s+)?(default\s+)?(async\s+)?(function|class|const|let|interface|type|enum|def|func|struct)\b|^(export\s+)?[A-Za-z_$][\w$]*\s*[:=]\s*(async\s*)?\(|^@\w+|^(pub\s+)?(fn|impl|struct|trait)\b/;
-	for (let i = 0; i < lines.length; i++) if (decl.test(lines[i]!)) starts.push(i);
+	for (const [i, line] of lines.entries()) if (decl.test(line)) starts.push(i);
 	if (starts.length === 0) for (let i = 0; i < lines.length; i += 80) starts.push(i);
-	const budget = CHUNK_BYTES - bytes(path) - 1;
+	const budget = EMBED_DEFAULTS.chunkBytes - bytes(path) - 1;
 	const chunks: Chunk[] = [];
-	for (let k = 0; k < starts.length; k++) {
-		let s = starts[k]!;
-		const stop = k + 1 < starts.length ? starts[k + 1]! : lines.length;
-		while (s < stop && (lines[s]!.trim() === "" || BOILER.test(lines[s]!))) s++;
+	for (const [k, startLine] of starts.entries()) {
+		let s = startLine;
+		const stop = starts[k + 1] ?? lines.length;
+		while (s < stop) {
+			const line = lines[s];
+			if (line === undefined || (line.trim() !== "" && !BOILER.test(line))) break;
+			s++;
+		}
 		while (s < stop) {
 			let e = s;
 			let used = 0;
-			while (e < stop && e - s < CHUNK_LINES && (e === s || used + bytes(lines[e]!) + 1 <= budget)) {
-				used += bytes(lines[e]!) + 1;
+			while (e < stop && e - s < EMBED_DEFAULTS.chunkLines) {
+				const line = lines[e];
+				if (line === undefined) break;
+				const sz = bytes(line) + 1;
+				if (e > s && used + sz > budget) break;
+				used += sz;
 				e++;
 			}
 			let body = lines.slice(s, e).join("\n");
@@ -77,7 +106,7 @@ export function chunkFile(path: string, text: string): Chunk[] {
 					path,
 					start: s + 1,
 					end: e,
-					hash: createHash("sha256").update(`${EMBED_MODEL}:${EMBED_DIMS}\n${t}`).digest("hex"),
+					hash: createHash("sha256").update(`${model}:${dims}\n${t}`).digest("hex"),
 					text: body,
 				});
 			s = e;
@@ -89,8 +118,10 @@ export function chunkFile(path: string, text: string): Chunk[] {
 /** Content-addressed vector cache: one small binary file per vector hash (sharded). */
 class VectorCache {
 	readonly #dir: string;
-	constructor(dir: string) {
+	readonly #dims: number;
+	constructor(dir: string, dims: number) {
 		this.#dir = dir;
+		this.#dims = dims;
 	}
 	#p(hash: string): string {
 		return join(this.#dir, hash.slice(0, 2), `${hash}.f32`);
@@ -98,7 +129,7 @@ class VectorCache {
 	async get(hash: string): Promise<Float32Array | undefined> {
 		try {
 			const b = await fs.readFile(this.#p(hash));
-			if (b.byteLength !== EMBED_DIMS * 4) return undefined;
+			if (b.byteLength !== this.#dims * 4) return undefined;
 			const v = new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
 			return v.every(Number.isFinite) ? v : undefined;
 		} catch {
@@ -115,8 +146,8 @@ class VectorCache {
 	/** Evicts the oldest entries beyond `maxBytes`, never one of `keep`. Best-effort. */
 	async prune(maxBytes: number, keep: ReadonlySet<string>): Promise<void> {
 		const entries: { p: string; size: number; t: number; hash: string }[] = [];
-		for (const shard of await fs.readdir(this.#dir).catch(() => [] as string[]))
-			for (const f of await fs.readdir(join(this.#dir, shard)).catch(() => [] as string[])) {
+		for (const shard of await fs.readdir(this.#dir).catch((): string[] => []))
+			for (const f of await fs.readdir(join(this.#dir, shard)).catch((): string[] => [])) {
 				const p = join(this.#dir, shard, f);
 				const st = await fs.stat(p).catch(() => undefined);
 				if (st?.isFile()) entries.push({ p, size: st.size, t: st.mtimeMs, hash: f.replace(/\..*$/, "") });
@@ -133,51 +164,55 @@ class VectorCache {
 }
 
 export type EmbedOptions = {
-	apiKey?: string | undefined;
-	signal?: AbortSignal | undefined;
+	readonly apiKey?: string;
+	readonly model?: string;
+	readonly dims?: number;
+	readonly signal?: AbortSignal;
 	/** Called with each validated batch as it completes (`offset` = index of its first text). */
-	onBatch?: (offset: number, vectors: Float32Array[]) => Promise<void>;
+	readonly onBatch?: (offset: number, vectors: Float32Array[]) => Promise<void>;
 };
 
 export async function embed(texts: readonly string[], opts: EmbedOptions = {}): Promise<Float32Array[]> {
-	const apiKey = opts.apiKey ?? process.env.OPENAI_API_KEY;
+	const apiKey = opts.apiKey;
 	if (!apiKey) throw new Error("OPENAI_API_KEY is not set (needed for the design-check similarity index)");
+	const model = opts.model ?? EMBED_DEFAULTS.model;
+	const dims = opts.dims ?? EMBED_DEFAULTS.dims;
 	const out: Float32Array[] = [];
-	for (let i = 0; i < texts.length; ) {
+	for (let i = 0; i < texts.length;) {
 		const input: string[] = [];
 		let size = 0;
-		while (
-			i + input.length < texts.length &&
-			input.length < REQUEST_INPUTS &&
-			(input.length === 0 || size + bytes(texts[i + input.length]!) <= REQUEST_BYTES)
-		) {
-			size += bytes(texts[i + input.length]!);
-			input.push(texts[i + input.length]!);
+		while (i + input.length < texts.length && input.length < EMBED_DEFAULTS.requestInputs) {
+			const next = texts[i + input.length];
+			if (next === undefined) break;
+			const sz = bytes(next);
+			if (input.length > 0 && size + sz > EMBED_DEFAULTS.requestBytes) break;
+			size += sz;
+			input.push(next);
 		}
 		let attempt = 0;
 		let vectors: Float32Array[];
 		for (;;) {
 			opts.signal?.throwIfAborted();
 			const signal = opts.signal
-				? AbortSignal.any([opts.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
-				: AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+				? AbortSignal.any([opts.signal, AbortSignal.timeout(EMBED_DEFAULTS.requestTimeoutMs)])
+				: AbortSignal.timeout(EMBED_DEFAULTS.requestTimeoutMs);
 			let res: Response;
 			let body: unknown;
 			try {
 				res = await fetch("https://api.openai.com/v1/embeddings", {
 					method: "POST",
 					headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-					body: JSON.stringify({ model: EMBED_MODEL, input, dimensions: EMBED_DIMS }),
+					body: JSON.stringify({ model, input, dimensions: dims }),
 					signal,
 				});
 				body = res.ok ? await res.json() : await res.text();
-			} catch (e) {
+			} catch (e: unknown) {
 				if (opts.signal?.aborted || attempt++ >= 5) throw e;
 				await sleep(1000 * 2 ** attempt, opts.signal);
 				continue;
 			}
 			if (res.ok) {
-				vectors = validEmbeddings(body, input.length);
+				vectors = validEmbeddings(body, input.length, dims);
 				break;
 			}
 			if ((res.status === 429 || res.status >= 500) && attempt++ < 5) {
@@ -200,28 +235,24 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 			"abort",
 			() => {
 				clearTimeout(t);
-				reject(signal.reason);
+				reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? "aborted")));
 			},
 			{ once: true },
 		);
 	});
 }
 
-/** Exactly one finite EMBED_DIMS vector per input, by index. */
-function validEmbeddings(body: unknown, n: number): Float32Array[] {
-	const data = (body as { data?: unknown })?.data;
-	if (!Array.isArray(data) || data.length !== n) throw new Error(`embeddings: expected ${n} vectors`);
-	const out: (Float32Array | undefined)[] = new Array(n);
-	for (const d of data as { index?: unknown; embedding?: unknown }[]) {
-		const i = d?.index;
-		const e = d?.embedding;
-		if (typeof i !== "number" || !Number.isInteger(i) || i < 0 || i >= n || out[i])
-			throw new Error("embeddings: missing or duplicate index");
-		if (!Array.isArray(e) || e.length !== EMBED_DIMS || !e.every((x) => typeof x === "number" && Number.isFinite(x)))
-			throw new Error(`embeddings: vector ${i} is not ${EMBED_DIMS} finite numbers`);
-		out[i] = Float32Array.from(e as number[]);
+/** Exactly one finite `dims`-length vector per input, by index. */
+function validEmbeddings(body: unknown, n: number, dims: number): Float32Array[] {
+	const parsed = EmbeddingsResponseSchema.safeParse(body);
+	if (!parsed.success || parsed.data.data.length !== n) throw new Error(`embeddings: expected ${n} vectors`);
+	const out: (Float32Array | undefined)[] = Array.from({ length: n });
+	for (const d of parsed.data.data) {
+		if (d.index < 0 || d.index >= n || out[d.index]) throw new Error("embeddings: missing or duplicate index");
+		if (d.embedding.length !== dims) throw new Error(`embeddings: vector ${d.index} is not ${dims} finite numbers`);
+		out[d.index] = Float32Array.from(d.embedding);
 	}
-	return out as Float32Array[];
+	return out.map((v, i) => must(v, `embeddings: missing vector ${i}`));
 }
 
 export type Snapshot = {
@@ -233,45 +264,42 @@ export type Snapshot = {
 };
 
 /** One build per snapshot dir at a time (reviews of two PRs can both find the index missing). */
-const building = new Map<string, Promise<unknown>>();
+const buildQueue = new KeyedQueue();
+
+export type BuildSnapshotOptions = {
+	readonly cacheDir: string;
+	readonly config: EmbedConfig;
+	readonly maxFiles?: number;
+	readonly signal?: AbortSignal;
+	/** Only build when `sha` is ahead of the current snapshot (checked under the build lock: never roll back). */
+	readonly forwardOnly?: (current: string) => Promise<boolean>;
+};
 
 /** Build (or incrementally refresh) the snapshot of `sha` from the bare mirror. Returns stats. */
-export async function buildSnapshot(
+export function buildSnapshot(
 	mirror: string,
 	sha: string,
 	dir: string,
-	opts: {
-		cacheDir: string;
-		maxFiles?: number;
-		signal?: AbortSignal;
-		/** Only build when `sha` is ahead of the current snapshot (checked under the build lock: never roll back). */
-		forwardOnly?: (current: string) => Promise<boolean>;
-	} = { cacheDir: "" },
+	opts: BuildSnapshotOptions,
 ): Promise<{ files: number; chunks: number; embedded: number; cached: number; ms: number; truncated: boolean }> {
-	for (let prev = building.get(dir); prev; prev = building.get(dir)) await prev.catch(() => undefined);
-	const run = (async () => {
+	return buildQueue.run(dir, async () => {
 		const current = (await fs.readFile(join(dir, "current"), "utf8").catch(() => "")).trim();
 		const none = { files: 0, chunks: 0, embedded: 0, cached: 0, ms: 0, truncated: false };
 		if (current === sha) return none;
 		if (current && opts.forwardOnly && !(await opts.forwardOnly(current))) return none;
 		return buildSnapshotLocked(mirror, sha, dir, opts);
-	})();
-	building.set(dir, run);
-	try {
-		return await run;
-	} finally {
-		if (building.get(dir) === run) building.delete(dir);
-	}
+	});
 }
 
 async function buildSnapshotLocked(
 	mirror: string,
 	sha: string,
 	dir: string,
-	opts: { cacheDir: string; maxFiles?: number; signal?: AbortSignal },
+	opts: BuildSnapshotOptions,
 ): Promise<{ files: number; chunks: number; embedded: number; cached: number; ms: number; truncated: boolean }> {
 	const t0 = Date.now();
-	const cache = new VectorCache(opts.cacheDir || join(dir, "..", "cache"));
+	const { model, dims, maxChunks, cacheMaxBytes, apiKey } = opts.config;
+	const cache = new VectorCache(opts.cacheDir || join(dir, "..", "cache"), dims);
 	const files = (await listBlobs(mirror, sha)).filter((b) => isIndexable(b.path)).slice(0, opts.maxFiles ?? 20_000);
 	const chunks: Chunk[] = [];
 	let truncated = false;
@@ -279,41 +307,45 @@ async function buildSnapshotLocked(
 		mirror,
 		files.filter((b) => b.size <= 400_000),
 		(b, text) => {
-			if (chunks.length >= MAX_CHUNKS) {
+			if (chunks.length >= maxChunks) {
 				truncated = true;
 				return;
 			}
-			const cs = chunkFile(b.path, text);
-			if (chunks.length + cs.length > MAX_CHUNKS) truncated = true;
-			chunks.push(...cs.slice(0, MAX_CHUNKS - chunks.length));
+			const cs = chunkFile(b.path, text, model, dims);
+			if (chunks.length + cs.length > maxChunks) truncated = true;
+			chunks.push(...cs.slice(0, maxChunks - chunks.length));
 		},
 	);
-	const matrix = new Float32Array(chunks.length * EMBED_DIMS);
+	const matrix = new Float32Array(chunks.length * dims);
 	const missing: number[] = [];
 	for (let i = 0; i < chunks.length; i += 256) {
 		const got = await Promise.all(chunks.slice(i, i + 256).map((c) => cache.get(c.hash)));
 		got.forEach((v, k) => {
-			if (v) matrix.set(normalize(v), (i + k) * EMBED_DIMS);
+			if (v) matrix.set(normalize(v), (i + k) * dims);
 			else missing.push(i + k);
 		});
 	}
 	if (missing.length)
 		await embed(
-			missing.map((i) => embedText(chunks[i]!)),
+			missing.map((idx) => embedText(must(chunks[idx], `missing chunk at ${idx}`))),
 			{
-				signal: opts.signal,
+				...(apiKey ? { apiKey } : {}),
+				model,
+				dims,
+				...(opts.signal ? { signal: opts.signal } : {}),
 				// cache each batch as it lands, so a later failure does not throw away what was already paid for
 				onBatch: async (offset, vectors) => {
 					for (const [k, v] of vectors.entries()) {
-						const i = missing[offset + k]!;
-						matrix.set(normalize(v), i * EMBED_DIMS);
-						await cache.put(chunks[i]!.hash, v);
+						const idx = must(missing[offset + k], `missing index at ${offset + k}`);
+						const chunk = must(chunks[idx], `missing chunk at ${idx}`);
+						matrix.set(normalize(v), idx * dims);
+						await cache.put(chunk.hash, v);
 					}
 				},
 			},
 		);
 	await fs.mkdir(dir, { recursive: true });
-	const meta = { sha, model: EMBED_MODEL, dims: EMBED_DIMS, chunks: chunks.map(({ text: _t, ...c }) => c) };
+	const meta = { sha, model, dims, chunks: chunks.map(({ text: _t, ...c }) => c) };
 	const tag = `${process.pid}.${randomUUID()}.tmp`;
 	await fs.writeFile(join(dir, `${sha}.json.${tag}`), JSON.stringify(meta));
 	await fs.writeFile(join(dir, `${sha}.f32.${tag}`), Buffer.from(matrix.buffer));
@@ -330,7 +362,7 @@ async function buildSnapshotLocked(
 		await fs.rm(join(dir, `${old}.json`), { force: true });
 		await fs.rm(join(dir, `${old}.f32`), { force: true });
 	}
-	await cache.prune(CACHE_MAX_BYTES, new Set(chunks.map((c) => c.hash))).catch(() => undefined);
+	await cache.prune(cacheMaxBytes, new Set(chunks.map((c) => c.hash))).catch(() => undefined);
 	return {
 		files: files.length,
 		chunks: chunks.length,
@@ -347,11 +379,16 @@ export async function loadSnapshot(dir: string): Promise<Snapshot | undefined> {
 		if (!existsSync(join(dir, "current"))) return undefined;
 		const sha = (await fs.readFile(join(dir, "current"), "utf8")).trim();
 		try {
-			const meta = JSON.parse(await fs.readFile(join(dir, `${sha}.json`), "utf8")) as Omit<Snapshot, "matrix">;
+			const raw: unknown = JSON.parse(await fs.readFile(join(dir, `${sha}.json`), "utf8"));
+			const meta = SnapshotMetaSchema.parse(raw);
 			const b = await fs.readFile(join(dir, `${sha}.f32`));
-			return { ...meta, matrix: new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4) };
-		} catch (e) {
-			if (attempt >= 1 || (e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+			const matrix = new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4);
+			const expected = meta.chunks.length * meta.dims;
+			if (b.byteLength % 4 !== 0 || matrix.length !== expected)
+				throw new Error(`snapshot ${sha}.f32 size mismatch: got ${matrix.length} floats, expected ${expected}`);
+			return { ...meta, matrix };
+		} catch (e: unknown) {
+			if (attempt >= 1 || errorCode(e) !== "ENOENT") throw e;
 		}
 	}
 }
@@ -373,40 +410,47 @@ export type SearchQuery = {
 export async function search(
 	snap: Snapshot,
 	queries: readonly (string | SearchQuery)[],
-	topk = 15,
-	opts: { signal?: AbortSignal } = {},
+	topk: number,
+	opts: { readonly config: EmbedConfig; readonly signal?: AbortSignal },
 ): Promise<{ file: string; start: number; end: number; p: number }[][]> {
-	if (snap.model !== EMBED_MODEL || snap.dims !== EMBED_DIMS)
-		throw new Error(`index built with ${snap.model}/${snap.dims}; current ${EMBED_MODEL}/${EMBED_DIMS}: rebuild`);
+	const { model, dims, apiKey } = opts.config;
+	if (snap.model !== model || snap.dims !== dims)
+		throw new Error(`index built with ${snap.model}/${snap.dims}; current ${model}/${dims}: rebuild`);
 	const qs = (
 		await embed(
 			queries.map((q) => (typeof q === "string" ? q : q.sentence)),
-			{ signal: opts.signal },
+			{ ...(apiKey ? { apiKey } : {}), model, dims, ...(opts.signal ? { signal: opts.signal } : {}) },
 		)
 	).map(normalize);
 	const D = snap.dims;
 	const n = snap.chunks.length;
 	const results: { file: string; start: number; end: number; p: number }[][] = [];
 	for (const [qi, q] of qs.entries()) {
-		const qq = queries[qi]!;
-		const self = typeof qq === "string" ? undefined : qq.self;
+		const qq = queries[qi];
+		const self = qq === undefined || typeof qq === "string" ? undefined : qq.self;
 		// bounded top-k (sorted descending) instead of sorting every chunk
 		const top: { i: number; s: number }[] = [];
 		for (let i = 0; i < n; i++) {
 			let s = 0;
 			const o = i * D;
-			for (let d = 0; d < D; d++) s += q[d]! * snap.matrix[o + d]!;
-			if (top.length >= topk && s <= top[top.length - 1]!.s) continue;
-			const c = snap.chunks[i]!;
+			for (let d = 0; d < D; d++) s += (q[d] ?? 0) * (snap.matrix[o + d] ?? 0);
+			const worst = top.at(-1);
+			if (top.length >= topk && worst && s <= worst.s) continue;
+			const c = snap.chunks[i];
+			if (!c) continue;
 			if (self && self.path === c.path && c.start <= self.end && self.start <= c.end) continue;
 			let at = top.length;
-			while (at > 0 && top[at - 1]!.s < s) at--;
+			while (at > 0) {
+				const prev = top[at - 1];
+				if (!prev || prev.s >= s) break;
+				at--;
+			}
 			top.splice(at, 0, { i, s });
 			if (top.length > topk) top.pop();
 		}
 		results.push(
 			top.map(({ i, s }) => {
-				const c = snap.chunks[i]!;
+				const c = must(snap.chunks[i], `missing snapshot chunk ${i}`);
 				return { file: c.path, start: c.start, end: c.end, p: +s.toFixed(4) };
 			}),
 		);

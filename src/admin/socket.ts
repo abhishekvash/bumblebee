@@ -10,17 +10,65 @@ import { chmodSync, lstatSync, mkdirSync, rmSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import { ADMIN_DEFAULTS, PROVIDER_IDS, type ProviderId } from "../config/constants.ts";
+import { errorMessage } from "../core/errors.ts";
 
-export type AdminRequest = { readonly id: string; readonly method: string; readonly params?: unknown };
-export type AdminResponse =
-	| { readonly id: string; readonly ok: true; readonly result: unknown }
-	| { readonly id: string; readonly ok: false; readonly error: string };
-export type AdminHandlers = Record<string, (params: unknown) => Promise<unknown>>;
+const AdminStatusSchema = z.object({
+	paused: z.boolean(),
+	scheduling: z.string(),
+	liveTasks: z.record(z.string(), z.number()),
+	providers: z.array(z.object({ id: z.enum(PROVIDER_IDS), configured: z.boolean() })),
+	admission: z.record(
+		z.string(),
+		z.object({
+			inFlight: z.number(),
+			coolingUntil: z.string().nullable(),
+			reason: z.string().nullable(),
+		}),
+	),
+});
+
+export type AdminStatus = {
+	readonly paused: boolean;
+	readonly scheduling: string;
+	readonly liveTasks: Record<string, number>;
+	readonly providers: { readonly id: ProviderId; readonly configured: boolean }[];
+	readonly admission: Record<string, { inFlight: number; coolingUntil: string | null; reason: string | null }>;
+};
+
+export type AdminProtocol = {
+	status: { params: undefined; result: AdminStatus };
+	"refresh-osv": { params: undefined; result: { ok: boolean; detail: string } };
+	reconcile: { params: undefined; result: { synced: number; failed: string[] } };
+};
+
+export type AdminMethod = keyof AdminProtocol;
+export type AdminHandlers = {
+	[M in AdminMethod]: (params: AdminProtocol[M]["params"]) => Promise<AdminProtocol[M]["result"]>;
+};
+
+const AdminResultSchemas: { [M in AdminMethod]: z.ZodType<AdminProtocol[M]["result"]> } = {
+	status: AdminStatusSchema,
+	"refresh-osv": z.object({ ok: z.boolean(), detail: z.string() }),
+	reconcile: z.object({ synced: z.number(), failed: z.array(z.string()) }),
+};
+
+const AdminRequestSchema = z.object({
+	id: z.string(),
+	method: z.string(),
+	params: z.unknown().optional(),
+});
+
+const AdminResponseSchema = z.discriminatedUnion("ok", [
+	z.object({ id: z.string(), ok: z.literal(true), result: z.unknown() }),
+	z.object({ id: z.string(), ok: z.literal(false), error: z.string() }),
+]);
+
+export type AdminResponse = z.infer<typeof AdminResponseSchema>;
 
 /** Largest NDJSON line either side accepts; anything bigger is a protocol error and closes the connection. */
-export const MAX_FRAME_BYTES = 1 << 20;
-const MAX_IN_FLIGHT = 4;
-const IDLE_MS = 5 * 60_000;
+export const MAX_FRAME_BYTES = ADMIN_DEFAULTS.maxFrameBytes;
 
 /**
  * Create the socket directory 0700 and refuse to bind if an existing one is not a directory owned by this user, or
@@ -47,9 +95,9 @@ export function acquireInstanceLock(path: string): void {
 	const db = new DatabaseSync(path, { timeout: 0 });
 	try {
 		db.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;");
-	} catch (e) {
+	} catch (e: unknown) {
 		db.close();
-		if (/locked|busy/i.test((e as Error).message))
+		if (/locked|busy/i.test(errorMessage(e)))
 			throw new Error(`another bumblebee server is using this data directory (lock ${path})`);
 		throw e;
 	}
@@ -87,7 +135,9 @@ export function readLines(socket: Socket, onLine: (line: string) => void): void 
 	});
 }
 
-const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+function isAdminMethod(handlers: AdminHandlers, method: string): method is AdminMethod {
+	return Object.hasOwn(handlers, method);
+}
 
 export function serveAdmin(path: string, handlers: AdminHandlers): Server {
 	preparePrivateDir(dirname(path));
@@ -95,18 +145,18 @@ export function serveAdmin(path: string, handlers: AdminHandlers): Server {
 	const server = createServer((socket) => {
 		let inFlight = 0;
 		// idle = nothing in flight: a long admin request (refresh-osv, ~30 min) keeps its connection
-		socket.setTimeout(IDLE_MS, () => {
+		socket.setTimeout(ADMIN_DEFAULTS.idleMs, () => {
 			if (inFlight === 0) socket.destroy();
 		});
 		socket.on("error", () => socket.destroy());
 		readLines(socket, (line) => {
-			if (inFlight >= MAX_IN_FLIGHT) {
+			if (inFlight >= ADMIN_DEFAULTS.maxInFlight) {
 				socket.write(`${JSON.stringify({ id: "?", ok: false, error: "too many requests in flight" })}\n`);
 				return;
 			}
 			inFlight++;
 			void handle(line)
-				.catch((e: unknown): AdminResponse => ({ id: "?", ok: false, error: String(e) }))
+				.catch((e: unknown): AdminResponse => ({ id: "?", ok: false, error: errorMessage(e) }))
 				.then((res) => {
 					inFlight--;
 					if (!socket.destroyed) socket.write(`${JSON.stringify(res)}\n`);
@@ -121,15 +171,14 @@ export function serveAdmin(path: string, handlers: AdminHandlers): Server {
 		} catch {
 			return { id: "?", ok: false, error: "invalid JSON" };
 		}
-		if (!isRecord(raw) || typeof raw.id !== "string" || typeof raw.method !== "string")
-			return { id: "?", ok: false, error: "invalid request" };
-		const req = raw as AdminRequest;
-		const fn = Object.hasOwn(handlers, req.method) ? handlers[req.method] : undefined;
-		if (!fn) return { id: req.id, ok: false, error: `unknown method ${req.method}` };
+		const parsed = AdminRequestSchema.safeParse(raw);
+		if (!parsed.success) return { id: "?", ok: false, error: "invalid request" };
+		const req = parsed.data;
+		if (!isAdminMethod(handlers, req.method)) return { id: req.id, ok: false, error: `unknown method ${req.method}` };
 		try {
-			return { id: req.id, ok: true, result: await fn(req.params) };
-		} catch (error) {
-			return { id: req.id, ok: false, error: error instanceof Error ? error.message : String(error) };
+			return { id: req.id, ok: true, result: await handlers[req.method](undefined) };
+		} catch (error: unknown) {
+			return { id: req.id, ok: false, error: errorMessage(error) };
 		}
 	}
 
@@ -137,8 +186,13 @@ export function serveAdmin(path: string, handlers: AdminHandlers): Server {
 	return server;
 }
 
-/** One request/response round trip. */
-export function callAdmin(path: string, method: string, params?: unknown, timeoutMs = 120_000): Promise<unknown> {
+/** One typed request/response round trip over the admin socket. */
+export function callAdmin<M extends AdminMethod>(
+	path: string,
+	method: M,
+	params?: AdminProtocol[M]["params"],
+	timeoutMs: number = ADMIN_DEFAULTS.callTimeoutMs,
+): Promise<AdminProtocol[M]["result"]> {
 	return new Promise((resolve, reject) => {
 		const socket = createConnection(path);
 		const id = Math.random().toString(36).slice(2);
@@ -156,19 +210,29 @@ export function callAdmin(path: string, method: string, params?: unknown, timeou
 		socket.on("connect", () => socket.write(`${JSON.stringify({ id, method, params })}\n`));
 		readLines(socket, (line) => {
 			socket.end();
-			let res: unknown;
+			let raw: unknown;
 			try {
-				res = JSON.parse(line);
+				raw = JSON.parse(line);
 			} catch {
 				settle(() => reject(new Error(`admin call ${method}: invalid response`)));
 				return;
 			}
-			if (!isRecord(res) || res.id !== id || typeof res.ok !== "boolean") {
+			const parsed = AdminResponseSchema.safeParse(raw);
+			if (!parsed.success || parsed.data.id !== id) {
 				settle(() => reject(new Error(`admin call ${method}: invalid response`)));
 				return;
 			}
-			const r = res as AdminResponse;
-			settle(() => (r.ok ? resolve(r.result) : reject(new Error(String(r.error)))));
+			const r = parsed.data;
+			if (!r.ok) {
+				settle(() => reject(new Error(r.error)));
+				return;
+			}
+			const resultParsed = AdminResultSchemas[method].safeParse(r.result);
+			if (!resultParsed.success) {
+				settle(() => reject(new Error(`admin call ${method}: invalid result payload`)));
+				return;
+			}
+			settle(() => resolve(resultParsed.data));
 		});
 		socket.on("error", (e) =>
 			settle(() => reject(new Error(`cannot reach bumblebee admin socket at ${path}: ${e.message}`))),

@@ -52,7 +52,7 @@ function unquote(p: string): string {
 	const bytes: number[] = [];
 	const body = p.slice(1, -1);
 	for (let i = 0; i < body.length; i++) {
-		const ch = body[i]!;
+		const ch = body.charAt(i);
 		if (ch !== "\\") {
 			bytes.push(...Buffer.from(ch, "utf8"));
 			continue;
@@ -81,7 +81,9 @@ function stripPrefix(p: string): string | null {
 function headerPaths(header: string): [string, string] | undefined {
 	const rest = header.slice("diff --git ".length);
 	const q = /^("(?:[^"\\]|\\.)*"|\S+) ("(?:[^"\\]|\\.)*"|\S+)$/.exec(rest);
-	if (q && (q[1]!.startsWith('"') || q[2]!.startsWith('"'))) return [q[1]!, q[2]!];
+	const q1 = q?.[1];
+	const q2 = q?.[2];
+	if (q1 && q2 && (q1.startsWith('"') || q2.startsWith('"'))) return [q1, q2];
 	// unquoted, no rename (renames carry "rename from/to"): `a/P b/P`, so split in the middle
 	if ((rest.length - 1) % 2 === 0) {
 		const half = (rest.length - 1) / 2;
@@ -89,7 +91,7 @@ function headerPaths(header: string): [string, string] | undefined {
 		const b = rest.slice(half + 1);
 		if (rest[half] === " " && a.startsWith("a/") && b.startsWith("b/") && a.slice(2) === b.slice(2)) return [a, b];
 	}
-	return q ? [q[1]!, q[2]!] : undefined;
+	return q1 && q2 ? [q1, q2] : undefined;
 }
 
 /** Parse `git diff` output (default prefixes, rename detection on). */
@@ -98,8 +100,8 @@ export function parseUnifiedDiff(text: string): FileDiff[] {
 	const lines = text.split("\n");
 	let i = 0;
 	while (i < lines.length) {
-		const header = lines[i]!;
-		if (!header.startsWith("diff --git ")) {
+		const header = lines[i];
+		if (header === undefined || !header.startsWith("diff --git ")) {
 			i++;
 			continue;
 		}
@@ -113,8 +115,9 @@ export function parseUnifiedDiff(text: string): FileDiff[] {
 		const hunks: Hunk[] = [];
 		i++;
 		// extended headers
-		while (i < lines.length && !lines[i]!.startsWith("diff --git ") && !lines[i]!.startsWith("@@")) {
-			const l = lines[i]!;
+		while (i < lines.length) {
+			const l = lines[i];
+			if (l === undefined || l.startsWith("diff --git ") || l.startsWith("@@")) break;
 			if (l.startsWith("--- ")) oldPath = stripPrefix(l.slice(4));
 			else if (l.startsWith("+++ ")) newPath = stripPrefix(l.slice(4));
 			else if (l.startsWith("rename from ")) renameFrom = unquote(l.slice(12));
@@ -125,8 +128,10 @@ export function parseUnifiedDiff(text: string): FileDiff[] {
 			i++;
 		}
 		// hunks
-		while (i < lines.length && lines[i]!.startsWith("@@")) {
-			const m = HUNK_RE.exec(lines[i]!);
+		while (i < lines.length) {
+			const hunkLine = lines[i];
+			if (hunkLine === undefined || !hunkLine.startsWith("@@")) break;
+			const m = HUNK_RE.exec(hunkLine);
 			if (!m) break;
 			const oldStart = Number(m[1]);
 			const oldLines = m[2] === undefined ? 1 : Number(m[2]);
@@ -140,7 +145,8 @@ export function parseUnifiedDiff(text: string): FileDiff[] {
 			let n = newStart;
 			i++;
 			while (i < lines.length) {
-				const l = lines[i]!;
+				const l = lines[i];
+				if (l === undefined) break;
 				if (l.startsWith("+")) {
 					right.add(n);
 					added.add(n);
@@ -203,7 +209,7 @@ export class AnchorMap {
 	}
 
 	changedPaths(): string[] {
-		return this.files.map((f) => f.newPath ?? f.oldPath!).filter(Boolean);
+		return this.files.map((f) => f.newPath ?? f.oldPath).filter((p): p is string => Boolean(p));
 	}
 
 	/**

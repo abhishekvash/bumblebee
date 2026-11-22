@@ -1,28 +1,31 @@
 /**
- * The review funnel (default pipeline):
+ * The review funnel:
  *   stage 1, in parallel: scanners (scan phase), native OCR review (Sol), focused checks, design review, and the
  *            Opus hunter (independent, blind to OCR);
  *   stage 2: the Opus verifier checks OCR, check and linter claims against the code (facts, quotes, reach × impact).
  * Placement: confirmed at or above minSeverity → inline; confirmed below it or unverified → the summary's review list;
  * refuted with checked quotes → filtered, listed with the quote. Security and blocking findings bypass stage 2.
- * (`pipeline: legacy` was retired in round 4; the funnel is the only pipeline.)
  */
 import type { Context } from "@earendil-works/chord/context";
+import type { JsonObject } from "@earendil-works/pi-durable";
+import { MODEL_DEFAULTS, PIPELINE_DEFAULTS } from "../config/constants.ts";
 import { matchesAny } from "../config/repo-config.ts";
+import { errorMessage } from "../core/errors.ts";
 import { type Finding, fingerprint, SEVERITY_RANK, type Severity } from "../core/finding.ts";
+import { must } from "../core/must.ts";
 import type { AnyRuntime } from "../durable/util.ts";
 import { commitMessages, prDiff } from "../git/workspace.ts";
 import { AnchorMap } from "../github/diff.ts";
 import { graphFor } from "../index/imports.ts";
 import { RetryLater } from "../models/admission.ts";
-import { ROLES } from "../models/index.ts";
+import { DEFAULT_ROLES } from "../models/index.ts";
 import { services } from "../runtime.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import type { ChecksOutcome } from "./checks.ts";
 import { applyConsolidation, type ConsolidateOutcome, consolidate } from "./consolidate.ts";
 import { type HuntOutcome, type HuntUnit, hunt } from "./hunt.ts";
 import { interfaceSlices } from "./interfaces.ts";
-import { type OcrPreview, type OcrReviewOutcome, ocrPreview, ocrReview } from "./ocr-review.ts";
+import { type OcrEnvOptions, type OcrPreview, type OcrReviewOutcome, ocrPreview, ocrReview } from "./ocr-review.ts";
 import type { AiOutcome, Prepared } from "./pipeline.ts";
 import { scratchFor } from "./pipeline.ts";
 import { unitDiff } from "./plan.ts";
@@ -39,19 +42,27 @@ const diffFor = (p: Prepared) => (paths: readonly string[]) => prDiff(p.mirror, 
 
 /**
  * OCR's task budget: 30 min plus 3 per unit, at most 180 (plan §3.6; big4's measured OCR stage took 26 min).
- * BB_OCR_TIMEOUT_MIN overrides it; 0 means unlimited.
+ * `override` (from BB_OCR_TIMEOUT_MIN) overrides it; 0 means unlimited.
  */
-export function ocrTimeoutMin(units: number): number {
-	const env = process.env.BB_OCR_TIMEOUT_MIN;
-	if (env !== undefined && env.trim() !== "" && Number.isInteger(Number(env)) && Number(env) >= 0) return Number(env);
-	return Math.min(180, Math.max(30, 30 + 3 * units));
+export function ocrTimeoutMin(units: number, override?: number): number {
+	if (override !== undefined) return override;
+	return Math.min(
+		PIPELINE_DEFAULTS.ocrMaxTimeoutMin,
+		Math.max(
+			PIPELINE_DEFAULTS.ocrBaseTimeoutMin,
+			PIPELINE_DEFAULTS.ocrBaseTimeoutMin + PIPELINE_DEFAULTS.ocrPerUnitTimeoutMin * units,
+		),
+	);
 }
-
-const OCR_QUOTA_RETRIES = 6;
-const OCR_QUOTA_WAIT_MS = 30 * 60_000;
 
 /** Native OCR review of the delta. Memoized per task, so a rerun after a crash doesn't pay for it twice. */
 export async function ocrStage(runtime: AnyRuntime, p: Prepared, context: Context): Promise<OcrReviewOutcome> {
+	const s = services();
+	const ocrEnvOpts: OcrEnvOptions = {
+		...(s.config.pipeline.ocrHome ? { home: s.config.pipeline.ocrHome } : {}),
+		...(s.config.pipeline.ocrApiKey ? { apiKey: s.config.pipeline.ocrApiKey } : {}),
+		extraHeaders: s.config.pipeline.ocrExtraHeaders,
+	};
 	const key = `ocr:${p.deltaFrom.slice(0, 12)}..${p.headSha.slice(0, 12)}`;
 	// OCR is told to skip excluded paths; a comment on one anyway is dropped (stored results stay raw)
 	const exclude = p.base.config.exclude;
@@ -59,7 +70,7 @@ export async function ocrStage(runtime: AnyRuntime, p: Prepared, context: Contex
 		exclude.length ? { ...r, findings: r.findings.filter((f) => !matchesAny(f.path, exclude)) } : r;
 	// the preview (no LLM) says which files OCR will review and why it excludes the rest: the expected set for coverage
 	const previewKey = `ocr-preview:${p.deltaFrom.slice(0, 12)}..${p.headSha.slice(0, 12)}`;
-	let preview = ((await runtime.memo(previewKey, context)) as { files: OcrPreview } | undefined)?.files;
+	let preview = (await runtime.memo<{ files: OcrPreview }>(previewKey, context))?.files;
 	let previewError: string | undefined;
 	if (!preview)
 		try {
@@ -71,12 +82,13 @@ export async function ocrStage(runtime: AnyRuntime, p: Prepared, context: Contex
 				...(p.base.ocrRuleJson !== undefined ? { baseRuleJson: p.base.ocrRuleJson } : {}),
 				exclude: p.base.config.exclude,
 				scratch: scratchFor(p.worktree, "ocr"),
+				ocrEnv: ocrEnvOpts,
 				signal: runtime.signal,
 			});
 			await runtime.memo(previewKey, { files: preview }, context);
 		} catch (e) {
 			if (runtime.signal?.aborted) throw e;
-			previewError = (e as Error).message.slice(0, 200);
+			previewError = errorMessage(e).slice(0, 200);
 		}
 	const withPreview = (r: OcrReviewOutcome): OcrReviewOutcome => ({
 		...r,
@@ -85,17 +97,17 @@ export async function ocrStage(runtime: AnyRuntime, p: Prepared, context: Contex
 	});
 	const memo = (await runtime.memo(key, context)) as OcrReviewOutcome | undefined;
 	if (memo) return kept(withPreview(memo));
+	const ocrPrimary = must(s.roles.ocr.chain[0], "ocr role chain is empty");
 	const r = await ocrReview({
 		bin: "ocr",
 		worktree: p.worktree,
 		from: p.deltaFrom,
 		to: p.headSha,
-		model: ROLES.ocr.chain[0]!.modelId,
-		effort: ROLES.ocr.thinking,
-		// the API route (an API key for OCR) shares a per-minute token limit: fewer groups at a time
-		concurrency: Number(process.env.BB_OCR_CONCURRENCY ?? (process.env.OPENAI_RESPONSES_API_KEY ? 2 : 4)),
-		/** OCR's task budget in minutes (scaled with the plan; BB_OCR_TIMEOUT_MIN overrides, 0 = unlimited). */
-		timeoutMin: ocrTimeoutMin(p.plan.units.filter((u) => !u.aux).length),
+		model: ocrPrimary.modelId,
+		effort: s.roles.ocr.thinking,
+		concurrency: s.config.pipeline.ocrConcurrency,
+		timeoutMin: ocrTimeoutMin(p.plan.units.filter((u) => !u.aux).length, s.config.pipeline.ocrTimeoutMin),
+		ocrEnv: ocrEnvOpts,
 		...(p.base.ocrRuleJson !== undefined ? { baseRuleJson: p.base.ocrRuleJson } : {}),
 		exclude: p.base.config.exclude,
 		scratch: scratchFor(p.worktree, "ocr"),
@@ -104,16 +116,16 @@ export async function ocrStage(runtime: AnyRuntime, p: Prepared, context: Contex
 	});
 	if (r.quota) {
 		// usage limit: wait for the model and rerun (resuming OCR's session) instead of trusting a partial pass; after
-		// OCR_QUOTA_RETRIES waits, go on with what it produced
-		for (let n = 0; n < OCR_QUOTA_RETRIES; n++) {
+		// ocrQuotaRetries waits, go on with what it produced
+		for (let n = 0; n < PIPELINE_DEFAULTS.ocrQuotaRetries; n++) {
 			const k = `${key}:quota:${n}`;
 			if (await runtime.memo(k, context)) continue;
 			await runtime.memo(k, true, context);
-			throw new RetryLater(Date.now() + OCR_QUOTA_WAIT_MS, r.detail ?? "OCR usage limit reached");
+			throw new RetryLater(Date.now() + PIPELINE_DEFAULTS.ocrQuotaWaitMs, r.detail ?? "OCR usage limit reached");
 		}
 	}
 	// pilot logging: the envelope's keys and coverage counts confirm OCR's output shape (no comment text)
-	services().log.info(
+	s.log.info(
 		{
 			repo: p.repo,
 			ocr: {
@@ -134,8 +146,7 @@ export async function ocrStage(runtime: AnyRuntime, p: Prepared, context: Contex
 		},
 		"ocr envelope",
 	);
-	if (r.status !== "failed" && !r.quota)
-		await runtime.memo(key, JSON.parse(JSON.stringify(r)) as import("@earendil-works/pi-durable").JsonObject, context);
+	if (r.status !== "failed" && !r.quota) await runtime.memo(key, JSON.parse(JSON.stringify(r)) as JsonObject, context);
 	return kept(withPreview(r));
 }
 
@@ -177,7 +188,7 @@ export async function huntStage(
 			{
 				index,
 				area,
-				areaName: plan.areas[u.area]!.name,
+				areaName: must(plan.areas[u.area], `unknown area ${u.area}`).name,
 				part: u.part,
 				of: u.of,
 				paths: u.paths,
@@ -198,6 +209,7 @@ export async function huntStage(
 			...(p.base.reviewMd ? { reviewMd: p.base.reviewMd } : {}),
 			exclude: p.base.config.exclude,
 			...(slicesCut ? { slicesCut } : {}),
+			parallel: services().config.pipeline.huntParallel,
 		},
 		context,
 	);
@@ -332,8 +344,8 @@ function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null | undef
 				similarTitles(o.title, h.title),
 		);
 		if (twin >= 0) {
-			const o = out[twin]!;
-			out[twin] = { ...o, meta: { ...o.meta, alsoFoundBy: "opus" } };
+			const o = out[twin];
+			if (o) out[twin] = { ...o, meta: { ...o.meta, alsoFoundBy: "opus" } };
 			continue;
 		}
 		added.push(h);
@@ -407,7 +419,11 @@ export function finalizeFunnel(findings: readonly Finding[], fw: FunnelWork | nu
 }
 
 /** The AI section of the work product for a funnel run. */
-export function funnelOutcome(ocr: OcrReviewOutcome | null, fw: FunnelWork): AiOutcome {
+export function funnelOutcome(
+	ocr: OcrReviewOutcome | null,
+	fw: FunnelWork,
+	ocrModelId: string = DEFAULT_ROLES.ocr.chain[0]?.modelId ?? MODEL_DEFAULTS.ocrModel,
+): AiOutcome {
 	if (!ocr && !fw.hunt)
 		return {
 			status: "disabled",
@@ -436,7 +452,7 @@ export function funnelOutcome(ocr: OcrReviewOutcome | null, fw: FunnelWork): AiO
 		reviewers: (ok(ocr?.status) ? 1 : 0) + (ok(h?.status) ? 1 : 0) + (ok(v?.status) ? 1 : 0),
 		tokens: (ocr?.tokens ?? 0) + (v?.tokens ?? 0) + (h?.tokens ?? 0),
 		usd: (v?.usd ?? 0) + (h?.usd ?? 0),
-		models: [`ocr/${ROLES.ocr.chain[0]!.modelId}`, ...new Set([v?.model, h?.model].filter((x): x is string => !!x))],
+		models: [`ocr/${ocrModelId}`, ...new Set([v?.model, h?.model].filter((x): x is string => !!x))],
 		fallbackUsed: false,
 		// only a complete pass re-reviewed every delta path; a partial one must not mark absent findings possibly fixed
 		ranOrigins: [...(ocr?.status === "done" ? ["ai:ocr"] : []), ...(h?.status === "done" ? ["ai:hunt"] : [])],
@@ -446,7 +462,7 @@ export function funnelOutcome(ocr: OcrReviewOutcome | null, fw: FunnelWork): AiO
 /** A refutation in words, pointing at the code that refutes the claim (the quote itself is not published). */
 function refutationWords(f: Finding): string {
 	const at = typeof f.meta?.refutedAt === "string" ? ` \`${f.meta.refutedAt}\`` : "";
-	switch (f.meta?.refutation) {
+	switch (f.meta?.refutation ?? "") {
 		case "handled_at":
 			return `already handled${at ? ` at${at}` : ""}`;
 		case "not_a_defect":
@@ -479,7 +495,7 @@ export function funnelSummary(
 		...(typeof f.meta?.rank === "number" ? { rank: f.meta.rank } : {}),
 		...(note ? { note } : {}),
 	});
-	const placed = (f: Finding) => f.meta?.placement as string | undefined;
+	const placed = (f: Finding) => f.meta?.placement;
 	const listed = findings.filter(
 		(f) =>
 			!f.blocking &&

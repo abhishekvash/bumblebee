@@ -3,6 +3,7 @@
  * write reconcilable after a crash (see github/outbox.ts).
  */
 import { type Finding, isDeterministic, SEVERITY_RANK, type Severity } from "../core/finding.ts";
+import { must } from "../core/must.ts";
 import { redactSecrets } from "../core/redact.ts";
 import type { LedgerEntry } from "../durable/docs.ts";
 import { POLICY_VERSION } from "../scanners/policy.ts";
@@ -19,7 +20,7 @@ const MAX_SUMMARY = 60_000;
 
 function aiLabel(f: Finding, reviewer: string): string {
 	const meta = f.meta;
-	if ((meta?.agreedBy as string[] | undefined)?.length === 2) return "AI review (Opus + Sol agree)";
+	if (meta?.agreedBy?.length === 2) return "AI review (Opus + Sol agree)";
 	switch (reviewer) {
 		case "hunt":
 			return "AI review (Opus)";
@@ -61,7 +62,7 @@ function suggestionApplies(group: CommentGroup, f: Finding): boolean {
  */
 export function renderComment(group: CommentGroup, runId: string, original?: readonly string[]): string {
 	const [first, ...rest] = group.members;
-	const f = first!.finding;
+	const f = must(first, "comment group must have at least one member").finding;
 	const lines: string[] = [];
 	const blocking = group.members.some((m) => m.finding.blocking);
 	lines.push(`${ICON[f.severity] ?? ""} **${clean(f.title)}**${blocking ? " · ⛔ blocking" : ""}`);
@@ -98,7 +99,7 @@ export type FunnelRow = {
 	title: string;
 	path: string;
 	line: number;
-	severity: string;
+	severity: Severity;
 	source: string;
 	/** Confirmed with checked quotes (verifier or hunter). */
 	verified?: boolean;
@@ -177,7 +178,7 @@ const GATE_SCOPE =
 	"It checks only blocking scanners (secrets, new vulnerable dependencies, curated security rules) and blocking focused checks. AI findings are advisory and never block.";
 const MORE = (n: number) => `- …+${n} more in the check run`;
 
-const rank = (s: string) => SEVERITY_RANK[s as Severity] ?? 0;
+const rank = (s: Severity) => SEVERITY_RANK[s] ?? 0;
 const code = (t: string) => `\`${clean(t).replace(/`/g, "'")}\``;
 
 /** The ledger's origin key in words, short. */
@@ -194,7 +195,7 @@ function byFile(rows: readonly FunnelRow[]): FunnelRow[] {
 	for (const r of rows) worst.set(r.path, Math.max(worst.get(r.path) ?? 0, rank(r.severity)));
 	return [...rows].sort(
 		(a, b) =>
-			worst.get(b.path)! - worst.get(a.path)! ||
+			(worst.get(b.path) ?? 0) - (worst.get(a.path) ?? 0) ||
 			a.path.localeCompare(b.path) ||
 			rank(b.severity) - rank(a.severity) ||
 			a.line - b.line,
@@ -263,17 +264,18 @@ function fitSections(sections: readonly CheckSection[], budget: number): string 
 	let left = budget - xs.reduce((n, x) => n + head(x).length + 2 + TAIL + 2, 0);
 	const need = xs.map((x) => x.units.reduce((n, u) => n + u.length + 1, 0));
 	const alloc = xs.map(() => 0);
-	let active = xs.map((_, i) => i).filter((i) => need[i]! > 0);
+	let active = xs.map((_, i) => i).filter((i) => (need[i] ?? 0) > 0);
 	while (active.length && left > 0) {
-		const total = active.reduce((n, i) => n + xs[i]!.weight, 0);
-		const fits = active.filter((i) => need[i]! <= (left * xs[i]!.weight) / total);
+		const total = active.reduce((n, i) => n + must(xs[i], `missing section ${i}`).weight, 0);
+		const fits = active.filter((i) => (need[i] ?? 0) <= (left * must(xs[i], `missing section ${i}`).weight) / total);
 		if (fits.length === 0) {
-			for (const i of active) alloc[i] = Math.floor((left * xs[i]!.weight) / total);
+			for (const i of active) alloc[i] = Math.floor((left * must(xs[i], `missing section ${i}`).weight) / total);
 			break;
 		}
 		for (const i of fits) {
-			alloc[i] = need[i]!;
-			left -= need[i]!;
+			const needed = need[i] ?? 0;
+			alloc[i] = needed;
+			left -= needed;
 		}
 		active = active.filter((i) => !fits.includes(i));
 	}
@@ -281,8 +283,13 @@ function fitSections(sections: readonly CheckSection[], budget: number): string 
 	xs.forEach((x, i) => {
 		let used = 0;
 		let shown = 0;
-		while (shown < x.units.length && used + x.units[shown]!.length + 1 <= alloc[i]!)
-			used += x.units[shown++]!.length + 1;
+		const limit = alloc[i] ?? 0;
+		while (shown < x.units.length) {
+			const unit = x.units[shown];
+			if (unit === undefined || used + unit.length + 1 > limit) break;
+			used += unit.length + 1;
+			shown++;
+		}
 		out.push(head(x), "", ...x.units.slice(0, shown));
 		if (shown < x.units.length) out.push(`…${x.units.length - shown} more not shown (check run size limit).`);
 		out.push("");

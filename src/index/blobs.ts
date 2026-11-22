@@ -4,6 +4,7 @@
  * `git cat-file --batch` reads instead of one `git show` process per file.
  */
 import { spawn } from "node:child_process";
+import { hostProcessEnv } from "../config/env.ts";
 import { git } from "../git/workspace.ts";
 
 export type TreeBlob = { path: string; oid: string; size: number };
@@ -30,12 +31,14 @@ export async function readBlobs(
 	blobs: readonly TreeBlob[],
 	onBlob: (b: TreeBlob, text: string) => void | Promise<void>,
 ): Promise<void> {
-	for (let i = 0; i < blobs.length; ) {
+	for (let i = 0; i < blobs.length;) {
 		const group: TreeBlob[] = [];
 		let bytes = 0;
-		while (i < blobs.length && (group.length === 0 || bytes + blobs[i]!.size <= GROUP_BYTES)) {
-			bytes += blobs[i]!.size;
-			group.push(blobs[i++]!);
+		for (; i < blobs.length; i++) {
+			const b = blobs[i];
+			if (!b || (group.length > 0 && bytes + b.size > GROUP_BYTES)) break;
+			bytes += b.size;
+			group.push(b);
 		}
 		const buf = await catFileBatch(
 			mirror,
@@ -56,12 +59,13 @@ export async function readBlobs(
 }
 
 function catFileBatch(mirror: string, oids: readonly string[]): Promise<Buffer> {
+	const host = hostProcessEnv();
 	return new Promise((resolve, reject) => {
 		const p = spawn("git", ["-c", "core.quotepath=off", "--no-pager", "cat-file", "--batch"], {
 			cwd: mirror,
 			env: {
-				PATH: process.env.PATH ?? "/usr/bin:/bin",
-				HOME: process.env.HOME ?? "/tmp",
+				PATH: host.path,
+				HOME: host.home,
 				GIT_TERMINAL_PROMPT: "0",
 				GIT_CONFIG_NOSYSTEM: "1",
 				LC_ALL: "C",

@@ -2,11 +2,13 @@
  * Dependency vulnerabilities, NEW versus merge-base: scan the base tree and the head tree under the same DB
  * snapshot, keep (package, version, vuln group) present at head but not at base.
  *
- * DB: `--offline-vulnerabilities` against a local cache refreshed by `refreshOsvDb`. When the cache is
- * missing or too old the scan reports `infra_unavailable` (fail closed), never "clean".
+ * DB: `--offline-vulnerabilities` against a local snapshot under `<dbDir>/current` refreshed by `refreshOsvDb`.
+ * When the snapshot is missing or too old the scan reports `infra_unavailable` (fail closed), never "clean".
  */
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
+import { z } from "zod";
+import { errorMessage } from "../core/errors.ts";
 import type { Finding } from "../core/finding.ts";
 import { git } from "../git/workspace.ts";
 import { removeTree, toolDir } from "../tooluser.ts";
@@ -18,14 +20,44 @@ const MANIFEST =
 /** `node_modules` as a whole path component (not `my_node_modules/`). */
 const node_modules = (p: string) => p.split("/").includes("node_modules");
 
-type OsvVuln = { id: string; aliases?: string[]; summary?: string; database_specific?: { severity?: string } };
-type OsvGroup = { ids: string[]; aliases?: string[]; max_severity?: string };
-type OsvPackage = {
-	package: { name: string; version: string; ecosystem: string };
-	vulnerabilities?: OsvVuln[];
-	groups?: OsvGroup[];
+const OsvVulnSchema = z.object({
+	id: z.string(),
+	aliases: z.array(z.string()).nullish(),
+	summary: z.string().nullish(),
+});
+const OsvGroupSchema = z.object({
+	ids: z.array(z.string()).min(1),
+	aliases: z.array(z.string()).nullish(),
+	max_severity: z.string().nullish(),
+});
+const OsvPackageSchema = z.object({
+	package: z.object({ name: z.string(), version: z.string(), ecosystem: z.string() }),
+	vulnerabilities: z.array(OsvVulnSchema).nullish(),
+	groups: z.array(OsvGroupSchema).nullish(),
+});
+const OsvOutputSchema = z.object({
+	results: z
+		.array(
+			z.object({
+				source: z.object({ path: z.string() }),
+				packages: z.array(OsvPackageSchema).nullish(),
+			}),
+		)
+		.nullish(),
+});
+
+export function parseOsvOutput(raw: unknown): OsvOutput | undefined {
+	const parsed = OsvOutputSchema.safeParse(raw);
+	return parsed.success ? parsed.data : undefined;
+}
+
+type OsvGroup = {
+	readonly ids: readonly string[];
+	readonly aliases?: readonly string[] | null | undefined;
+	readonly max_severity?: string | null | undefined;
 };
-type OsvOutput = { results?: { source: { path: string }; packages: OsvPackage[] }[] };
+type OsvPackage = z.infer<typeof OsvPackageSchema>;
+type OsvOutput = z.infer<typeof OsvOutputSchema>;
 
 export type OsvOptions = { dbDir: string; maxDbAgeMs: number };
 
@@ -47,17 +79,14 @@ const PROBE_ECOSYSTEMS = [
 ] as const;
 
 /**
- * DB layout: each refresh downloads into a fresh `snapshots/<time>` dir and then atomically repoints the `current`
- * symlink, so a base/head scan pair that resolved `current` once reads one immutable snapshot even while a refresh
- * runs. A pre-snapshot cache (DB directly in `dbDir`) is still read until the first refresh.
+ * DB layout: each refresh downloads into `snapshots/<time>` and atomically repoints the `current` symlink, so a
+ * base/head scan pair that resolved `current` once reads one immutable snapshot even while a refresh runs.
  */
 async function currentSnapshot(dbDir: string): Promise<{ dir: string; ageMs: number } | undefined> {
-	for (const dir of [await fs.realpath(join(dbDir, "current")).catch(() => undefined), dbDir]) {
-		if (!dir) continue;
-		const st = await fs.stat(join(dir, ".bb-refreshed")).catch(() => undefined);
-		if (st) return { dir, ageMs: Date.now() - st.mtimeMs };
-	}
-	return undefined;
+	const dir = await fs.realpath(join(dbDir, "current")).catch(() => undefined);
+	if (!dir) return undefined;
+	const st = await fs.stat(join(dir, ".bb-refreshed")).catch(() => undefined);
+	return st ? { dir, ageMs: Date.now() - st.mtimeMs } : undefined;
 }
 
 /** Refresh the offline DB (needs network) into a new snapshot; publish it only after it is verified. */
@@ -111,6 +140,8 @@ export async function refreshOsvDb(
 	return { ok: true, detail: "refreshed" };
 }
 
+type TreeScanResult = { readonly out: OsvOutput } | { readonly error: string; readonly infra?: boolean };
+
 async function scanTree(
 	bin: string,
 	dir: string,
@@ -118,7 +149,7 @@ async function scanTree(
 	manifests: number,
 	config: string | undefined,
 	signal?: AbortSignal,
-): Promise<{ out?: OsvOutput; error?: string; infra?: boolean }> {
+): Promise<TreeScanResult> {
 	if (manifests === 0) return { out: { results: [] } };
 	const args = [
 		"scan",
@@ -138,10 +169,10 @@ async function scanTree(
 		cwd: dir,
 		timeoutMs: 600_000,
 		env: { OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY: dbDir },
-		signal,
+		...(signal ? { signal } : {}),
 	});
 	if (r.spawnError) return { error: r.spawnError };
-	// exit codes: 0 no vulns, 1 vulns found, 128 no packages; 127/129+ errors (see plan research). Manifests were
+	// exit codes: 0 no vulns, 1 vulns found, 128 no packages; 127/129+ errors. Manifests were
 	// exported, so "no packages" means extraction failed (e.g. a malformed lockfile): incomplete, not clean, unless
 	// every exported manifest really has zero packages.
 	if (r.code === 128) {
@@ -155,9 +186,10 @@ async function scanTree(
 			infra: /network|dial|timeout|offline|database/i.test(r.stderr),
 		};
 	try {
-		return { out: JSON.parse(r.stdout) as OsvOutput };
-	} catch (e) {
-		return { error: `bad JSON: ${(e as Error).message}` };
+		const raw: unknown = JSON.parse(r.stdout);
+		return { out: OsvOutputSchema.parse(raw) };
+	} catch (e: unknown) {
+		return { error: `bad JSON: ${errorMessage(e)}` };
 	}
 }
 
@@ -180,8 +212,17 @@ function index(out: OsvOutput, root: string): Map<Key, { pkg: OsvPackage; group:
 	const m = new Map<Key, { pkg: OsvPackage; group: OsvGroup; path: string }>();
 	for (const r of out.results ?? []) {
 		const path = r.source.path.startsWith(root) ? r.source.path.slice(root.length + 1) : r.source.path;
-		for (const pkg of r.packages) {
-			const groups = pkg.groups ?? (pkg.vulnerabilities ?? []).map((v) => ({ ids: [v.id], aliases: v.aliases }));
+		for (const pkg of r.packages ?? []) {
+			const groups: OsvGroup[] =
+				pkg.groups?.map((g) => ({
+					ids: g.ids,
+					...(g.aliases != null ? { aliases: g.aliases } : {}),
+					...(g.max_severity != null ? { max_severity: g.max_severity } : {}),
+				})) ??
+				(pkg.vulnerabilities ?? []).map((v) => ({
+					ids: [v.id],
+					...(v.aliases != null ? { aliases: v.aliases } : {}),
+				}));
 			for (const g of groups)
 				m.set(`${pkg.package.ecosystem}|${pkg.package.name}|${pkg.package.version}|${[...g.ids].sort().join(",")}`, {
 					pkg,
@@ -240,19 +281,26 @@ export function osvScanner(opts: OsvOptions): Scanner {
 				scanTree(bin, headDir, db.dir, headCount, config, ctx.signal),
 			]);
 			const durationMs = Date.now() - t0;
-			for (const s of [base, head]) {
-				if (s.error)
-					return {
-						scanner: "osv",
-						completion: s.infra ? "infra_unavailable" : "tool_failed",
-						security: true,
-						findings: [],
-						durationMs,
-						detail: s.error,
-					};
-			}
-			const before = index(base.out!, baseDir);
-			const after = index(head.out!, headDir);
+			if ("error" in base)
+				return {
+					scanner: "osv",
+					completion: base.infra ? "infra_unavailable" : "tool_failed",
+					security: true,
+					findings: [],
+					durationMs,
+					detail: base.error,
+				};
+			if ("error" in head)
+				return {
+					scanner: "osv",
+					completion: head.infra ? "infra_unavailable" : "tool_failed",
+					security: true,
+					findings: [],
+					durationMs,
+					detail: head.error,
+				};
+			const before = index(base.out, baseDir);
+			const after = index(head.out, headDir);
 			const findings: Finding[] = [];
 			for (const [key, { pkg, group, path }] of after) {
 				if (before.has(key)) continue;
@@ -260,6 +308,16 @@ export function osvScanner(opts: OsvOptions): Scanner {
 				const score = cvssToSeverity(parsed) !== undefined ? parsed : undefined;
 				const severity = cvssToSeverity(score) ?? "medium";
 				const ids = group.ids;
+				const primaryId = ids[0];
+				if (!primaryId)
+					return {
+						scanner: "osv",
+						completion: "tool_failed",
+						security: true,
+						findings: [],
+						durationMs: Date.now() - t0,
+						detail: "osv-scanner emitted a vulnerability group with no ids",
+					};
 				const malicious = ids.some((i) => i.startsWith("MAL-"));
 				const vulns = (pkg.vulnerabilities ?? []).filter((v) => ids.includes(v.id));
 				const summary = vulns.map((v) => v.summary).find(Boolean) ?? "Known vulnerability";
@@ -273,7 +331,7 @@ export function osvScanner(opts: OsvOptions): Scanner {
 				};
 				findings.push({
 					origin: { kind: "scanner", tool: "osv" },
-					rule: ids[0]!,
+					rule: primaryId,
 					path,
 					startLine: 1,
 					endLine: 1,
@@ -282,7 +340,7 @@ export function osvScanner(opts: OsvOptions): Scanner {
 					title: `${pkg.package.name}@${pkg.package.version}: ${summary}`,
 					body: `New vulnerable dependency introduced by this PR.\n\n- Package: \`${pkg.package.ecosystem}/${pkg.package.name}@${pkg.package.version}\`\n- Advisories: ${ids.map((i) => `[${i}](https://osv.dev/vulnerability/${i})`).join(", ")}\n- CVSS: ${score ?? "unknown"}`,
 					anchorText: `${pkg.package.ecosystem}|${pkg.package.name}|${pkg.package.version}|${[...ids].sort().join(",")}`,
-					blocking: POLICIES.osv!.blocks({ severity: malicious ? "critical" : severity, rule: ids[0]!, meta }),
+					blocking: POLICIES.osv.blocks({ severity: malicious ? "critical" : severity, rule: primaryId, meta }),
 					meta,
 				});
 			}

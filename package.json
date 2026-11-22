@@ -8,13 +8,15 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "lint": "biome check .",
+    "lint": "oxlint --type-aware --deny-warnings src spikes tests",
+    "format": "oxfmt --write src spikes tests",
+    "format:check": "oxfmt --check src spikes tests",
     "test": "node --test \"tests/**/*.test.ts\"",
     "spike:durable": "node spikes/durable-toy/run.ts",
     "start": "node src/main.ts",
     "cli": "node src/cli.ts",
     "build:vendor": "tsc -p vendor/pi-claude-code/tsconfig.json && cp vendor/pi-claude-code/src/inert-mcp.mjs vendor/pi-claude-code/dist/",
-    "check": "tsc --noEmit && biome check src spikes tests"
+    "check": "tsc --noEmit && oxlint --type-aware --deny-warnings src spikes tests && oxfmt --check src spikes tests"
   },
   "dependencies": {
     "@ast-grep/cli": "0.51.3",
@@ -36,8 +38,10 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.8",
     "@types/node": "26.6.6",
+    "oxfmt": "0.79.0",
+    "oxlint": "1.94.0",
+    "oxlint-tsgolint": "7.0.2007",
     "pino-pretty": "13.2.0",
     "typescript": "7.0.2"
   },

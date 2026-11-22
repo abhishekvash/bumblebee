@@ -12,15 +12,40 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { MutableModels } from "@earendil-works/pi-ai/models";
 import { typesafeProvider } from "@earendil-works/pi-ai/providers/typesafe";
+import { z } from "zod";
+import { MODEL_DEFAULTS } from "../../config/constants.ts";
+import { errorMessage } from "../../core/errors.ts";
+import { must } from "../../core/must.ts";
 
 export const JEV_PORT_VERSION = "1";
-const Q = JSON.parse(readFileSync(join(import.meta.dirname, "jev-questions.json"), "utf8")) as Record<
-	string,
-	Record<string, { type: string; instructions: string; criteria?: unknown }>
-> & {
-	_weights: { relation: number; extractable: number; shared_knowledge: number };
-	_tiers: { drop: number; strong: number; light_max: number; full_min: number };
-};
+
+const QuestionDefSchema = z.object({
+	type: z.string(),
+	instructions: z.string(),
+	criteria: z.unknown().optional(),
+});
+const QuestionSetSchema = z.record(z.string(), z.union([QuestionDefSchema, z.string()]));
+
+const JevQuestionsSchema = z.object({
+	_weights: z.object({
+		relation: z.number(),
+		extractable: z.number(),
+		shared_knowledge: z.number(),
+	}),
+	_tiers: z.object({
+		drop: z.number(),
+		strong: z.number(),
+		light_max: z.number(),
+		full_min: z.number(),
+	}),
+	"diff-triage": QuestionSetSchema,
+	"pick-best": QuestionSetSchema,
+	"pair-screen": QuestionSetSchema,
+});
+
+type QuestionSetName = "diff-triage" | "pick-best" | "pair-screen";
+
+const Q = JevQuestionsSchema.parse(JSON.parse(readFileSync(join(import.meta.dirname, "jev-questions.json"), "utf8")));
 const PICK_MAX = 15;
 const EXPORT_RE =
 	/^export\s+(?:default\s+)?(?:async\s+)?(function\*?|const|let|class|type|interface|enum)\s+([A-Za-z_$][\w$]*)/;
@@ -33,10 +58,10 @@ type Answers = Record<
 export type JevLog = (rec: { set: string; answers?: Answers; error?: string }) => void;
 
 /** jev-questions.json uses wire type `noul`; pi-ai's public type is `bool` with explicit true/false criteria. */
-function questions(set: string): Record<string, unknown> {
+function questions(set: QuestionSetName): Record<string, unknown> {
 	const out: Record<string, unknown> = {};
-	for (const [id, q] of Object.entries(Q[set] ?? {})) {
-		if (id.startsWith("_")) continue;
+	for (const [id, q] of Object.entries(Q[set])) {
+		if (id.startsWith("_") || typeof q === "string") continue;
 		if (q.type === "noul")
 			out[id] = {
 				type: "bool",
@@ -60,12 +85,19 @@ export class Jev {
 	readonly #log: JevLog;
 	readonly #enabled: boolean;
 	readonly #apiKey: string | undefined;
+	readonly #modelName: string;
 	/** `apiKey`: the resolved key (services().config.TYPESAFE_API_KEY covers TYPESAFE_API_KEY_FILE). */
-	constructor(models: MutableModels, log: JevLog = () => undefined, apiKey = process.env.TYPESAFE_API_KEY) {
+	constructor(
+		models: MutableModels,
+		log: JevLog = () => undefined,
+		apiKey?: string,
+		modelName: string = MODEL_DEFAULTS.typesafeModel,
+	) {
 		this.#models = models;
 		this.#log = log;
 		this.#enabled = !!apiKey;
 		this.#apiKey = apiKey || undefined;
+		this.#modelName = modelName;
 		if (this.#enabled && !models.getProvider("typesafe")) models.setProvider(typesafeProvider());
 	}
 
@@ -73,9 +105,13 @@ export class Jev {
 		return this.#enabled;
 	}
 
-	async ask(set: string, state: Record<string, unknown>, override?: Record<string, unknown>): Promise<Answers> {
-		const model = this.#models.getModelOfType("classifier", "typesafe", process.env.TYPESAFE_MODEL ?? "jev-latest");
-		if (!model) throw new Error("typesafe classifier model jev-latest not in catalog");
+	async ask(
+		set: QuestionSetName,
+		state: Record<string, unknown>,
+		override?: Record<string, unknown>,
+	): Promise<Answers> {
+		const model = this.#models.getModelOfType("classifier", "typesafe", this.#modelName);
+		if (!model) throw new Error(`typesafe classifier model ${this.#modelName} not in catalog`);
 		for (let attempt = 0; ; attempt++) {
 			const r = await this.#models.classify(
 				model,
@@ -86,8 +122,8 @@ export class Jev {
 				this.#apiKey ? { apiKey: this.#apiKey } : {},
 			);
 			if (r.stopReason === "stop") {
-				this.#log({ set, answers: r.answers as Answers });
-				return r.answers as Answers;
+				this.#log({ set, answers: r.answers });
+				return r.answers;
 			}
 			if (attempt >= 2) {
 				this.#log({ set, error: r.errorMessage ?? r.stopReason });
@@ -123,7 +159,7 @@ export class Jev {
 				added_exports: added.slice(0, 100),
 			});
 		} catch (e) {
-			return { tier: "full", reason: `jev unavailable: ${(e as Error).message}` };
+			return { tier: "full", reason: `jev unavailable: ${errorMessage(e)}` };
 		}
 		// a stop without a usable structure score must not skip review: take the conservative tier
 		const st = a.structure;
@@ -163,6 +199,9 @@ export class Jev {
 					`${h.file}:${h.start}-${h.end} ${h.text.slice(0, 80).replace(/\n/g, " ")}`,
 				]),
 			);
+			const bestQuestion = Q["pick-best"].best;
+			if (!bestQuestion || typeof bestQuestion === "string")
+				throw new Error("jev-questions.json missing pick-best.best");
 			const a = await this.ask(
 				"pick-best",
 				{
@@ -172,14 +211,14 @@ export class Jev {
 				{
 					best: {
 						type: "choice",
-						instructions: (Q["pick-best"] as Record<string, { instructions: string }>).best!.instructions,
+						instructions: bestQuestion.instructions,
 						criteria,
 					},
 				},
 			);
 			const probs = a.best?.probabilities ?? {};
 			const order = Object.keys(cands).sort((x, y) => (probs[y] ?? 0) - (probs[x] ?? 0));
-			picked = order.slice(0, 3).map((id) => cands[id]!);
+			picked = order.slice(0, 3).map((id) => must(cands[id], `unknown candidate ${id}`));
 			pick = {
 				any_match: +val(a, "any_match").toFixed(2),
 				...(a.best?.choice ? { best: a.best.choice } : {}),
@@ -204,7 +243,7 @@ export class Jev {
 					shared_knowledge: +val(a, "shared_knowledge").toFixed(2),
 					extractable: +val(a, "extractable").toFixed(2),
 					composite,
-					tier: tier as "drop" | "strong" | "review",
+					tier,
 					kind: val(a, "shared_knowledge") >= 0.5 ? "knowledge" : "logic",
 					capped: false,
 				};

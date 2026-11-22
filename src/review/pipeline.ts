@@ -4,6 +4,7 @@
  */
 import { join } from "node:path";
 import { type BaseConfig, loadBaseConfig, matchesAny } from "../config/repo-config.ts";
+import { errorMessage } from "../core/errors.ts";
 import type { Finding } from "../core/finding.ts";
 import { redactSecrets } from "../core/redact.ts";
 import { git, isAncestor, prDiff, type Workspace } from "../git/workspace.ts";
@@ -13,7 +14,7 @@ import type { ScanResult } from "../scanners/types.ts";
 import { toolDir } from "../tooluser.ts";
 import { fileWeights, hugeNonCode } from "./areas.ts";
 import { runChecks } from "./checks.ts";
-import { buildPlan, type ReviewPlan } from "./plan.ts";
+import { buildPlan, type PlanSettings, type ReviewPlan } from "./plan.ts";
 
 /**
  * Changed paths from Git's NUL-delimited inventory (new path for renames, old path for deletions). Unlike the patch
@@ -26,14 +27,13 @@ async function changedPathsOf(mirror: string, from: string, to: string): Promise
 export function namesFromNameStatusZ(out: string): string[] {
 	const parts = out.split("\0");
 	const paths: string[] = [];
-	for (let i = 0; i < parts.length - 1; ) {
-		const status = parts[i++]!;
+	for (let i = 0; i < parts.length - 1;) {
+		const status = parts[i++];
 		if (!status) continue;
 		// renames and copies carry two paths: old, new
-		if (status.startsWith("R") || status.startsWith("C")) {
-			i++;
-			paths.push(parts[i++]!);
-		} else paths.push(parts[i++]!);
+		if (status.startsWith("R") || status.startsWith("C")) i++;
+		const path = parts[i++];
+		if (path) paths.push(path);
 	}
 	return [...new Set(paths)];
 }
@@ -60,8 +60,8 @@ export type Prepared = {
 	carriedPaths?: string[];
 	/** Set when the PR targets a non-default branch (config was read from the default branch). */
 	stackedOn?: string;
-	/** Tip of the default branch, freshly fetched (the trusted config commit). Absent in checkpoints from older versions. */
-	defaultSha?: string;
+	/** Tip of the default branch, freshly fetched (the trusted config commit). */
+	defaultSha: string;
 };
 
 export type PrepareInput = {
@@ -81,6 +81,7 @@ export type PrepareInput = {
 	token?: string;
 	workspace: Workspace;
 	atlasDir: string;
+	planSettings?: PlanSettings;
 };
 
 export async function prepare(i: PrepareInput): Promise<Prepared> {
@@ -97,7 +98,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		])
 		.catch((e: unknown) => {
 			// git's error repeats its argv, which carries the auth header: never let it reach logs or task errors
-			throw new Error(redactSecrets(e instanceof Error ? e.message : String(e)));
+			throw new Error(redactSecrets(errorMessage(e)));
 		});
 	const co = await workspace.checkout(i.fullName, `pr${i.prNumber}-g${i.generation}`, i.headSha, i.baseSha);
 	const changedPaths = await changedPathsOf(co.mirror, co.mergeBase, i.headSha);
@@ -160,6 +161,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		bigNonCode,
 		// the import graph is built at head (new files link too); a full-repo parse costs ~30s on a monorepo
 		graph: () => graphFor(co.mirror, i.headSha, i.fullName, i.atlasDir),
+		...(i.planSettings ? { settings: i.planSettings } : {}),
 	});
 	return {
 		repo: i.fullName,

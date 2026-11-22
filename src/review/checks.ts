@@ -9,11 +9,13 @@ import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
+import { z } from "zod";
 import { untrusted } from "../agents/prompts.ts";
 import { pool, runSubagent } from "../agents/subagent.ts";
+import { PIPELINE_DEFAULTS } from "../config/constants.ts";
 import { type CheckDef, matchesAny } from "../config/repo-config.ts";
-import { envInt } from "../config/tunables.ts";
-import type { Finding, Severity } from "../core/finding.ts";
+import type { Finding } from "../core/finding.ts";
+import { must } from "../core/must.ts";
 import type { AnyRuntime } from "../durable/util.ts";
 import { exportBase, regularFiles } from "../scanners/export.ts";
 import { POLICIES } from "../scanners/policy.ts";
@@ -61,6 +63,18 @@ export type CheckState = {
 	unplacedHits: number;
 };
 
+const SgMatchSchema = z.object({
+	file: z.string(),
+	range: z.object({
+		start: z.object({ line: z.number(), column: z.number().optional() }),
+		end: z.object({ line: z.number() }),
+	}),
+	text: z.string().optional(),
+	lines: z.string(),
+	ruleId: z.string().optional(),
+	message: z.string().optional(),
+});
+
 export type SgMatch = {
 	file: string;
 	range: { start: { line: number; column?: number }; end: { line: number } };
@@ -91,20 +105,33 @@ async function astGrep(
 	if (r.spawnError) return { error: r.spawnError };
 	// ast-grep 0.51: 0 = scanned, 1 = scanned and found error-severity matches; anything else (8 = bad rule) failed
 	if (r.code !== 0 && r.code !== 1) return { error: `ast-grep exit ${r.code}: ${r.stderr.slice(-300)}` };
-	let parsed: unknown;
+	let raw: unknown;
 	try {
-		parsed = JSON.parse(r.stdout);
+		raw = JSON.parse(r.stdout);
 	} catch {
 		return { error: `ast-grep: no JSON output: ${r.stderr.slice(-300)}` };
 	}
-	if (!Array.isArray(parsed)) return { error: "ast-grep: output is not an array" };
-	for (const m of parsed as SgMatch[])
-		if (typeof m?.file !== "string" || typeof m.range?.start?.line !== "number" || typeof m.lines !== "string")
-			return { error: "ast-grep: unexpected match shape" };
+	if (!Array.isArray(raw)) return { error: "ast-grep: output is not an array" };
+	const parsed = z.array(SgMatchSchema).safeParse(raw);
+	if (!parsed.success) return { error: "ast-grep: unexpected match shape" };
 	// ast-grep scans files in parallel, so its output order changes from run to run: sort, so batches and prompts are
 	// the same on a rerun
+	const matches: SgMatch[] = parsed.data.map((m) => ({
+		file: m.file,
+		range: {
+			start: {
+				line: m.range.start.line,
+				...(m.range.start.column !== undefined ? { column: m.range.start.column } : {}),
+			},
+			end: { line: m.range.end.line },
+		},
+		lines: m.lines,
+		...(m.text !== undefined ? { text: m.text } : {}),
+		...(m.ruleId !== undefined ? { ruleId: m.ruleId } : {}),
+		...(m.message !== undefined ? { message: m.message } : {}),
+	}));
 	const at = (m: SgMatch) => [m.file, m.range.start.line, m.range.start.column ?? 0, m.ruleId ?? ""] as const;
-	return (parsed as SgMatch[]).sort((x, y) => {
+	return matches.sort((x, y) => {
 		const [a, b] = [at(x), at(y)];
 		return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1] || a[2] - b[2] || a[3].localeCompare(b[3]);
 	});
@@ -141,9 +168,16 @@ export async function runChecks(
 		aiSkip?: string;
 		/** The review plan: LLM checks read its units (packed), never their own diff. */
 		plan: ReviewPlan;
+		/** Concurrent LLM check conversations (default PIPELINE_DEFAULTS.checkParallel). */
+		parallel?: number;
 	},
 	context: Context,
 ): Promise<ChecksOutcome> {
+	const coverage: Record<string, string[]> = {};
+	const incomplete: string[] = [];
+	const readsByCheck: Record<string, Record<number, { done: true } | { failed: string }>> = {};
+	const scanned: Record<string, string[]> = {};
+	const matched: Record<string, string[]> = {};
 	const out: ChecksOutcome = {
 		findings: [],
 		ran: [],
@@ -152,12 +186,12 @@ export async function runChecks(
 		tokens: 0,
 		usd: 0,
 		ranOrigins: [],
-		coverage: {},
+		coverage,
 		status: "done",
-		incomplete: [],
-		reads: {},
-		scanned: {},
-		matched: {},
+		incomplete,
+		reads: readsByCheck,
+		scanned,
+		matched,
 	};
 	toolDir(a.scratch);
 	const checkStates: CheckState[] = [];
@@ -216,8 +250,9 @@ export async function runChecks(
 				const occurrences = new Map<string, number>();
 				for (const h of hits) {
 					const k = hitKey(h);
-					const preexisting = (baseKeys.get(k) ?? 0) > 0;
-					if (preexisting) baseKeys.set(k, baseKeys.get(k)! - 1);
+					const baseCount = baseKeys.get(k) ?? 0;
+					const preexisting = baseCount > 0;
+					if (preexisting) baseKeys.set(k, baseCount - 1);
 					// identical hits in one file are distinct occurrences (a waiver of one must not cover a new copy);
 					// numbered by the whole line (the anchor), so hits on different lines keep stable fingerprints
 					const lineKey = `${h.ruleId ?? ""}|${h.file}|${h.lines.replace(/\s+/g, " ").trim()}`;
@@ -229,15 +264,15 @@ export async function runChecks(
 						path: h.file,
 						startLine: h.range.start.line + 1,
 						endLine: h.range.end.line + 1,
-						severity: check.severity as Severity,
+						severity: check.severity,
 						category: "check",
 						title: h.message ?? `${check.name}`,
 						body: `${check.instructions.split("\n\n")[0]}\n\nMatched by focused check \`${check.name}\` (${check.file}).`,
 						anchorText: n > 1 ? `${h.lines} #${n}` : h.lines,
 						blocking:
 							!preexisting &&
-							POLICIES["ast-grep"]!.blocks({
-								severity: check.severity as Severity,
+							POLICIES["ast-grep"].blocks({
+								severity: check.severity,
 								rule: check.name,
 								meta: { blocking: check.blocking },
 							}),
@@ -246,14 +281,14 @@ export async function runChecks(
 				}
 				out.ran.push(`${check.name} (ast-grep, ${hits.length} hit(s))`);
 				out.ranOrigins.push(`check:${check.name}`);
-				out.coverage![`check:${check.name}`] = headFiles;
+				coverage[`check:${check.name}`] = headFiles;
 				continue;
 			}
 			if (hits.length === 0) {
 				out.ran.push(`${check.name} (ast-grep, 0 hits)`);
 				out.ranOrigins.push(`check:${check.name}`);
 				// ast-grep re-read every scanned file: a finding on one that no longer matches can be possibly fixed
-				out.scanned![`check:${check.name}`] = headFiles;
+				scanned[`check:${check.name}`] = headFiles;
 				continue;
 			}
 		}
@@ -262,8 +297,8 @@ export async function runChecks(
 			continue;
 		}
 		const st = await checkJobs(planCtx, check, files, hits, auxFor(check));
-		if (check.ruleYaml) out.scanned![`check:${check.name}`] = st.scanned;
-		out.matched![`check:${check.name}`] = st.scanned;
+		if (check.ruleYaml) scanned[`check:${check.name}`] = st.scanned;
+		matched[`check:${check.name}`] = st.scanned;
 		checkStates.push(st);
 	}
 	// every LLM check job in one pool (admission slots still cap provider concurrency); a failed job gets one more
@@ -303,27 +338,26 @@ export async function runChecks(
 				? {
 						tokens: r.usage.tokens,
 						usd: r.usage.usd,
-						findings: r.findings.map(
-							(f): Finding => ({
-								origin: { kind: "check", check: check.name, deterministic: false },
-								rule: check.name,
-								path: f.path,
-								startLine: f.startLine,
-								endLine: f.endLine,
-								severity: check.severity as Severity,
-								category: "check",
-								title: f.title,
-								body: f.body,
-								...(f.suggestion ? { suggestion: f.suggestion } : {}),
-								blocking: false,
-							}),
-						),
+						findings: r.findings.map((f): Finding => ({
+							origin: { kind: "check", check: check.name, deterministic: false },
+							rule: check.name,
+							path: f.path,
+							startLine: f.startLine,
+							endLine: f.endLine,
+							severity: check.severity,
+							category: "check",
+							title: f.title,
+							body: f.body,
+							...(f.suggestion ? { suggestion: f.suggestion } : {}),
+							blocking: false,
+						})),
 					}
 				: { failed: st.jobs.length > 1 ? `part ${j + 1}/${st.jobs.length}: ${r.detail}` : r.detail };
 	};
-	await pool(jobs, envInt("BB_CHECK_PARALLEL", 2), runJob);
+	const parallel = a.parallel ?? PIPELINE_DEFAULTS.checkParallel;
+	await pool(jobs, parallel, runJob);
 	const retry = jobs.filter((x) => !x.job.result || "failed" in x.job.result);
-	if (retry.length) await pool(retry, envInt("BB_CHECK_PARALLEL", 2), runJob);
+	if (retry.length) await pool(retry, parallel, runJob);
 	for (const st of checkStates) {
 		const check = st.check;
 		const reads: Record<number, { done: true } | { failed: string }> = {};
@@ -341,9 +375,12 @@ export async function runChecks(
 			out.usd += r.usd;
 			out.findings.push(...r.findings);
 			found += r.findings.length;
-			for (const k of job.units) if (!reads[k] || "done" in reads[k]!) reads[k] = { done: true };
+			for (const k of job.units) {
+				const existing = reads[k];
+				if (!existing || "done" in existing) reads[k] = { done: true };
+			}
 		}
-		out.reads![`check:${check.name}`] = reads;
+		readsByCheck[`check:${check.name}`] = reads;
 		const notes = [
 			st.jobs.length > 1 ? `${st.jobs.length} parts` : "",
 			st.skippedFiles ? `${st.skippedFiles} generated/lock file(s) skipped on purpose` : "",
@@ -352,7 +389,7 @@ export async function runChecks(
 		if (failures.length) {
 			// what the finished jobs found still counts; the unread units are named in the coverage line
 			out.status = "partial";
-			out.incomplete!.push(`${check.name}: ${failures.join("; ").slice(0, 300)}`);
+			incomplete.push(`${check.name}: ${failures.join("; ").slice(0, 300)}`);
 			continue;
 		}
 		out.ran.push(`${check.name} (${found} finding(s)${notes.length ? `, ${notes.join(", ")}` : ""})`);
@@ -378,7 +415,7 @@ export async function checkJobs(
 	const plan = planCtx.plan;
 	const keep = (f: string) => matchesAny(f, check.paths);
 	const holding = plan.units.flatMap((u, k) => (u.paths.some(keep) && (!u.aux || aux) ? [k] : []));
-	const inUnits = new Set(holding.flatMap((k) => plan.units[k]!.paths));
+	const inUnits = new Set(holding.flatMap((k) => must(plan.units[k], `unknown unit ${k}`).paths));
 	let expected = holding;
 	const hitsByUnit = new Map<number, SgMatch[]>();
 	let unplaced = 0;

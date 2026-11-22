@@ -6,15 +6,17 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
-import { defineDocFamily, defineTask, type Tx } from "@earendil-works/pi-durable";
+import { defineDocFamily, defineTask, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { RetryLater, settleAll } from "../../agents/subagent.ts";
+import { FORCE_LABEL } from "../../config/constants.ts";
 import { matchesAny } from "../../config/repo-config.ts";
+import { errorMessage, isRecord } from "../../core/errors.ts";
 import { fingerprint } from "../../core/finding.ts";
+import { must } from "../../core/must.ts";
 import { type PrKey, parsePrKey } from "../../core/pr-key.ts";
 import { redactSecrets } from "../../core/redact.ts";
 import { showFile } from "../../git/workspace.ts";
 import { AnchorMap, toReviewComment } from "../../github/diff.ts";
-import { FORCE_LABEL } from "../../github/events.ts";
 import { checkExternalId, outboxKey, Publisher } from "../../github/outbox.ts";
 import { limitTask, unlimitTask } from "../../models/task-limit.ts";
 import { type Aggregated, aggregate, type CommentGroup } from "../../review/aggregate.ts";
@@ -35,7 +37,7 @@ import {
 import { computeGate, type GateResult } from "../../review/gate.ts";
 import { mergeConcurrentLedger, reconcileLedger } from "../../review/ledger.ts";
 import { type AiOutcome, type Prepared, prepare, runChecks, scan, scratchFor } from "../../review/pipeline.ts";
-import { estimate } from "../../review/plan.ts";
+import { estimate, planSettings } from "../../review/plan.ts";
 import { renderCheck, renderComment, renderSummary, type SizeNote } from "../../review/render.ts";
 import { ROOT, services } from "../../runtime.ts";
 import type { ScanResult } from "../../scanners/types.ts";
@@ -105,8 +107,13 @@ const WorkDoc = defineDocFamily<{ json: string }, null>({
 });
 
 async function work(runtime: AnyRuntime, context: Context): Promise<Work | undefined> {
-	const d = (await runtime.snapshot(WorkDoc, runtime.taskId, "w", context)) as { json: string } | undefined;
+	const d = await runtime.snapshot(WorkDoc, runtime.taskId, "w", context);
 	return d ? (JSON.parse(d.json) as Work) : undefined;
+}
+async function requireWork(runtime: AnyRuntime, context: Context): Promise<{ w: Work; prepared: Prepared }> {
+	const w = must(await work(runtime, context), `missing WorkDoc for task ${runtime.taskId}`);
+	const prepared = must(w.prepared, `missing Prepared state for task ${runtime.taskId}`);
+	return { w, prepared };
 }
 async function saveWork(runtime: AnyRuntime, context: Context, next: Phase, patch: (w: Work) => void): Promise<void> {
 	await runtime.commit(async (tx: Tx) => {
@@ -124,11 +131,11 @@ async function saveWork(runtime: AnyRuntime, context: Context, next: Phase, patc
  * them; storing the stage's output keeps it. Failed outcomes are not stored, so they are retried.
  */
 async function stage<T>(runtime: AnyRuntime, name: string, context: Context, run: () => Promise<T>): Promise<T> {
-	const d = (await runtime.snapshot(WorkDoc, runtime.taskId, `stage:${name}`, context)) as { json: string } | undefined;
+	const d = await runtime.snapshot(WorkDoc, runtime.taskId, `stage:${name}`, context);
 	const prev = d ? (JSON.parse(d.json) as { done?: T }) : undefined;
-	if (prev && "done" in prev) return prev.done as T;
+	if (prev && "done" in prev && prev.done !== undefined) return prev.done;
 	const out = await run();
-	const status = (out as { status?: string } | null)?.status;
+	const status = isRecord(out) && typeof out.status === "string" ? out.status : undefined;
 	if (out !== undefined && status !== "failed")
 		await runtime.commit(async (tx: Tx) => {
 			(await tx.doc(WorkDoc, runtime.taskId, `stage:${name}`, null)).json = JSON.stringify({ done: out ?? null });
@@ -211,7 +218,7 @@ function guarded<P extends Phase>(
 			}
 			// raw service/subprocess errors can carry credentials (e.g. git argv): redact before logging or storing,
 			// and never publish them; the Check Run gets a fixed message with the phase and task id to correlate
-			const message = redactSecrets(e instanceof Error ? e.message : String(e));
+			const message = redactSecrets(errorMessage(e));
 			try {
 				services().log.error({ pr: task.input.pr, phase, task: runtime.taskId, err: message }, "review phase failed");
 			} catch {
@@ -223,7 +230,7 @@ function guarded<P extends Phase>(
 				const { owner, repo, number } = parsePrKey(task.input.pr);
 				const failed = {
 					status: "completed" as const,
-					conclusion: "failure",
+					conclusion: "failure" as const,
 					title: "Bumblebee hit an internal error",
 					summary: `Phase \`${phase}\` failed (task ${runtime.taskId}; details are in the server log).\n\nRe-run the check or comment \`@bumblebee review\`.`,
 				};
@@ -260,7 +267,7 @@ function guarded<P extends Phase>(
 				/* best effort */
 			}
 			await runtime.commit(async (tx: Tx) => {
-				await release(tx, task.input.pr, runtime.taskId as number);
+				await release(tx, task.input.pr, runtime.taskId);
 				return {
 					status: "terminal",
 					outcome: { status: "failed", error: { message: `${phase}: ${message.slice(0, 1000)}` } },
@@ -276,8 +283,8 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 	initial: () => ({ phase: "debounce" }),
 	phases: {
 		debounce: async (task, runtime, context) => {
-			const ms =
-				task.input.reason === "push" || process.env.BB_DEBOUNCE_ALL === "1" ? services().settings.debounceMs : 0;
+			const s = services();
+			const ms = task.input.reason === "push" || s.config.pipeline.debounceAll ? s.settings.debounceMs : 0;
 			if (ms > 0) return runtime.sleepUntil(Date.now() + ms, { phase: "prepare" }, context);
 			await runtime.commit(() => ({ status: "running", checkpoint: { phase: "prepare" } }), context);
 		},
@@ -320,6 +327,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				...(token ? { token } : {}),
 				workspace: s.workspace,
 				atlasDir: s.config.paths.atlas,
+				planSettings: planSettings(s.config.pipeline),
 			});
 			const pub = publisherFor(runtime, input, context);
 			const checkRunId = prepared.base.config.enabled
@@ -347,13 +355,8 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 
 		scan: guarded("scan", async (task, runtime, context) => {
 			if (await superseded(runtime, task.input, context)) return finishSuperseded(runtime, task.input, context);
-			const w = (await work(runtime, context))!;
-			const scans = await scan(
-				w.prepared as Prepared,
-				services().scanners,
-				scratchFor(w.prepared!.worktree, "scan"),
-				runtime.signal,
-			);
+			const { prepared } = await requireWork(runtime, context);
+			const scans = await scan(prepared, services().scanners, scratchFor(prepared.worktree, "scan"), runtime.signal);
 			await saveWork(runtime, context, "ai", (x) => {
 				x.scans = scans;
 			});
@@ -361,8 +364,8 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 
 		ai: guarded("ai", async (task, runtime, context) => {
 			if (await superseded(runtime, task.input, context)) return finishSuperseded(runtime, task.input, context);
-			const w = (await work(runtime, context))!;
-			const p = w.prepared as Prepared;
+			const { w, prepared: p } = await requireWork(runtime, context);
+			const s = services();
 			const st = await runtime.snapshot(PrStateDoc, task.input.pr, context);
 			// the size policy (plan §3.8): above the ceiling, no per-unit AI stage runs unless a writer forced the review
 			// (`--force` for this head, or the force-review label while it stays); a forced review takes at most one Opus
@@ -386,7 +389,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 						: p.plan.size === "large"
 							? "large"
 							: "normal";
-			if (aiOn && tooLarge && forcedBy) limitTask(runtime.taskId as number);
+			if (aiOn && tooLarge && forcedBy) limitTask(runtime.taskId);
 			try {
 				const checksInput = {
 					checks: p.base.checks,
@@ -400,6 +403,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					body: st?.body ?? "",
 					scratch: scratchFor(p.worktree, "checks"),
 					plan: p.plan,
+					parallel: s.config.pipeline.checkParallel,
 					astGrepBin: astGrepBin(),
 					aiEnabled: task.input.aiEnabled && p.base.config.ai,
 					...(refused ? { aiSkip: "the PR is too large for an automatic review" } : {}),
@@ -425,16 +429,16 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					readers ? stage(runtime, "hunt", context, () => huntStage(runtime, p, pr, context)) : Promise.resolve(null),
 				]);
 				// stage 2: the Opus verifier checks OCR, check and linter claims against the code
-				const claims = claimsFor((w.scans ?? []) as ScanResult[], ocr, checks);
+				const claims = claimsFor(w.scans ?? [], ocr, checks);
 				const verified = aiOn
 					? await stage(runtime, "verify", context, () => verifyStage(runtime, p, pr, claims, context))
 					: null;
 				const fw: FunnelWork = { verify: verified, hunt: hunted };
 				// stage 3: the zoom-out pass over everything that survived, from every source
 				if (aiOn) {
-					const nonSecurity = ((w.scans ?? []) as ScanResult[])
-						.filter((s) => !s.security)
-						.flatMap((s) => s.findings)
+					const nonSecurity = (w.scans ?? [])
+						.filter((sc) => !sc.security)
+						.flatMap((sc) => sc.findings)
 						.filter((f) => f.meta?.preexisting !== true);
 					const pool = finalizeFunnel(
 						[...(ocr?.findings ?? []), ...(checks?.findings ?? []), ...(design?.findings ?? []), ...nonSecurity],
@@ -444,14 +448,15 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 						consolidateStage(runtime, p, pr, pool, context),
 					);
 				}
+				const ocrModelId = s.roles.ocr.chain[0]?.modelId;
 				await saveWork(runtime, context, "publish", (x) => {
 					x.ai = refused
 						? {
-								...funnelOutcome(null, fw),
+								...funnelOutcome(null, fw, ocrModelId),
 								status: "skipped",
 								detail: "the PR is too large for an automatic review",
 							}
-						: { ...funnelOutcome(ocr, fw), findings: [...(ocr?.findings ?? [])] };
+						: { ...funnelOutcome(ocr, fw, ocrModelId), findings: [...(ocr?.findings ?? [])] };
 					x.checks = checks;
 					x.design = design;
 					x.funnel = fw;
@@ -494,7 +499,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					});
 				});
 			} finally {
-				unlimitTask(runtime.taskId as number);
+				unlimitTask(runtime.taskId);
 			}
 		}),
 
@@ -502,11 +507,10 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			const input = task.input;
 			if (await superseded(runtime, input, context)) return finishSuperseded(runtime, input, context);
 			const s = services();
-			const w = (await work(runtime, context))!;
-			const p = w.prepared as Prepared;
-			const scans = (w.scans ?? []) as ScanResult[];
+			const { w, prepared: p } = await requireWork(runtime, context);
+			const scans = w.scans ?? [];
 			const ledgerDoc = await runtime.snapshot(LedgerDoc, input.pr, context);
-			const ledger: Record<string, LedgerEntry> = { ...(ledgerDoc?.entries ?? {}) };
+			const ledger: Record<string, LedgerEntry> = { ...ledgerDoc?.entries };
 
 			// 1. gate: complete scanner results, before any presentation filtering
 			const gate: GateResult = computeGate(scans, ledger, {
@@ -680,7 +684,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					st.lastReviewedSha = input.headSha;
 					st.unreadPaths = w?.unread ?? [];
 				}
-				await release(tx, input.pr, runtime.taskId as number);
+				await release(tx, input.pr, runtime.taskId);
 				return {
 					status: "terminal",
 					outcome: { status: "completed", result: { conclusion: w?.conclusion ?? "unknown", posted: w?.posted ?? 0 } },
@@ -692,14 +696,14 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 	abort: async (task, runtime, context) => {
 		await cancelCheckBestEffort(runtime, task.input, context);
 		await runtime.commit(async (tx: Tx) => {
-			await release(tx, task.input.pr, runtime.taskId as number);
+			await release(tx, task.input.pr, runtime.taskId);
 			return { status: "terminal", outcome: { status: "aborted", reason: "superseded" } };
 		}, context);
 	},
 });
 
 /** Hoisted helper with explicit return type so `ReviewTask`'s own initializer never hits TS7022. */
-function release(tx: Tx, pr: PrKey, taskId: number): Promise<void> {
+function release(tx: Tx, pr: PrKey, taskId: TaskId): Promise<void> {
 	return releaseSlot(tx, pr, taskId, services().settings, ReviewTask);
 }
 
@@ -725,7 +729,7 @@ async function cancelCheckBestEffort(runtime: AnyRuntime, input: ReviewInput, co
 		if (w?.prepared) await s.workspace.remove({ mirror: w.prepared.mirror, worktree: w.prepared.worktree });
 	} catch (e) {
 		try {
-			services().log.warn({ pr: input.pr, err: (e as Error).message }, "cleanup after supersede failed");
+			services().log.warn({ pr: input.pr, err: errorMessage(e) }, "cleanup after supersede failed");
 		} catch {
 			/* no logger */
 		}
@@ -749,7 +753,8 @@ async function checkRunIdFor(
 	const runId = runIdFor(runtime, input);
 	const intent = (await runtime.snapshot(OutboxDoc, outboxKey(runKey, runId), context))?.intents["check.create"];
 	if (!intent) return null;
-	if (intent.state === "done") return ((intent.result as { id?: number } | null)?.id as number | undefined) ?? null;
+	if (intent.state === "done")
+		return isRecord(intent.result) && typeof intent.result.id === "number" ? intent.result.id : null;
 	const { owner, repo } = parsePrKey(input.pr);
 	const found = await s
 		.github(input.installationId)
@@ -760,7 +765,7 @@ async function checkRunIdFor(
 async function finishSuperseded(runtime: AnyRuntime, input: ReviewInput, context: Context): Promise<void> {
 	await cancelCheckBestEffort(runtime, input, context);
 	await runtime.commit(async (tx: Tx) => {
-		await release(tx, input.pr, runtime.taskId as number);
+		await release(tx, input.pr, runtime.taskId);
 		return { status: "terminal", outcome: { status: "aborted", reason: "superseded" } };
 	}, context);
 }
@@ -779,19 +784,19 @@ async function runDesign(
 /** Build GitHub review comments with head-file line slices so one-click suggestions are offered only when they fit. */
 async function prepareInlineComments(p: Prepared, groups: readonly CommentGroup[], runId: string) {
 	const blobs = new Map<string, Promise<string[] | undefined>>();
-	const headLines = (path: string) => {
-		if (!blobs.has(path))
-			blobs.set(
-				path,
-				showFile(p.mirror, p.headSha, path)
-					.then((t) => t?.split("\n"))
-					.catch(() => undefined),
-			);
-		return blobs.get(path)!;
+	const headLines = (path: string): Promise<string[] | undefined> => {
+		let cached = blobs.get(path);
+		if (!cached) {
+			cached = showFile(p.mirror, p.headSha, path)
+				.then((t) => t?.split("\n"))
+				.catch(() => undefined);
+			blobs.set(path, cached);
+		}
+		return cached;
 	};
 	return Promise.all(
 		groups.map(async (g) => {
-			const f = g.members[0]!.finding;
+			const f = must(g.members[0], "comment group must have at least one member").finding;
 			const text = f.suggestion?.trim() && (f.side ?? "RIGHT") === "RIGHT" ? await headLines(f.path) : undefined;
 			const original = text?.slice(f.startLine - 1, f.endLine);
 			return {

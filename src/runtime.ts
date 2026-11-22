@@ -1,6 +1,6 @@
 /**
  * Process-wide services that task code needs but can't carry in JSON task input: GitHub access, workspace,
- * scanner settings, model tiers. Set once at boot before the Harness resumes.
+ * scanner settings, model roles & admission. Set once at boot before the Harness resumes.
  */
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,12 +10,14 @@ import type { Workspace } from "./git/workspace.ts";
 import type { GitHubPort } from "./github/client.ts";
 import type { Log } from "./log.ts";
 import type { Admission } from "./models/admission.ts";
+import type { Role, RoleSpec } from "./models/index.ts";
 import type { ScannerSettings } from "./scanners/registry.ts";
 
 export type Services = {
 	readonly config: Config;
 	readonly log: Log;
 	readonly models: MutableModels;
+	readonly roles: Record<Role, RoleSpec>;
 	readonly admission: Admission;
 	readonly workspace: Workspace;
 	readonly scanners: ScannerSettings;

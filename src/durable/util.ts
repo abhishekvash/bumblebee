@@ -1,9 +1,8 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { TaskRuntime, Tx } from "@earendil-works/pi-durable";
 
-/** Erased task runtime for helpers shared across task types (preserves method signatures without per-file `any`). */
-// biome-ignore lint/suspicious/noExplicitAny: task runtime generics vary per task
-export type AnyRuntime = TaskRuntime<any, any, any, any>;
+/** Erased task runtime for helpers shared across task types (preserves method signatures without `any`). */
+export type AnyRuntime = TaskRuntime<unknown, { phase: string }, unknown, object>;
 
 /**
  * A task's `runtime.commit` callback must return the next task state (or undefined). To get a value out of a

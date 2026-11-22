@@ -8,11 +8,12 @@
  *   - API-key providers only within a daily spend ceiling.
  */
 import type { MutableModels } from "@earendil-works/pi-ai/models";
-import { type ModelRef, ROLES, type Role } from "./index.ts";
+import { MODEL_DEFAULTS, type ProviderId } from "../config/constants.ts";
+import { DEFAULT_ROLES, type ModelRef, type Role, type RoleSpec } from "./index.ts";
 
 export type FailureKind = "rate_limit" | "billing" | "auth" | "transient" | "other";
 
-const API_KEY_PROVIDERS = new Set(["openai", "anthropic"]);
+const API_KEY_PROVIDERS: ReadonlySet<ProviderId> = new Set(["openai", "anthropic"]);
 
 export function classifyFailure(message: string): FailureKind {
 	const m = message.toLowerCase();
@@ -61,29 +62,40 @@ export class RetryLater extends Error {
  * other callers let it end the phase in a durable sleep like any RetryLater.
  */
 export class ProviderCooling extends RetryLater {
-	constructor(provider: string, retryAt: number, reason: string) {
+	constructor(provider: ProviderId, retryAt: number, reason: string) {
 		super(retryAt, `${provider} cooling down (${reason})`);
 	}
 }
 
-type ProviderState = { inFlight: number; coolUntil: number; reason?: string; waiters: (() => void)[] };
+type ProviderState = { inFlight: number; coolUntil: number; reason?: FailureKind; waiters: (() => void)[] };
+
+export type AdmissionOptions = {
+	readonly caps?: Partial<Record<ProviderId, number>>;
+	readonly dailyApiBudgetUsd?: number;
+	readonly roles?: Record<Role, RoleSpec>;
+	readonly disabledProviders?: readonly ProviderId[];
+};
 
 export class Admission {
 	readonly #models: MutableModels;
-	readonly #caps: Record<string, number>;
-	readonly #state = new Map<string, ProviderState>();
+	readonly #caps: Record<ProviderId, number>;
+	readonly #roles: Record<Role, RoleSpec>;
+	readonly #disabled: ReadonlySet<ProviderId>;
+	readonly #state = new Map<ProviderId, ProviderState>();
 	readonly #dailyApiBudgetUsd: number;
 	#spentToday = 0;
 	#spentDay = new Date().toISOString().slice(0, 10);
-	readonly #configured = new Map<string, { at: number; ok: boolean }>();
+	readonly #configured = new Map<ProviderId, { at: number; ok: boolean }>();
 
-	constructor(models: MutableModels, opts: { caps?: Record<string, number>; dailyApiBudgetUsd?: number } = {}) {
+	constructor(models: MutableModels, opts: AdmissionOptions = {}) {
 		this.#models = models;
-		this.#caps = { "openai-codex": 4, "claude-code": 2, openai: 4, anthropic: 4, typesafe: 8, ...opts.caps };
-		this.#dailyApiBudgetUsd = opts.dailyApiBudgetUsd ?? 20;
+		this.#caps = { ...MODEL_DEFAULTS.providerCaps, ...opts.caps };
+		this.#roles = opts.roles ?? DEFAULT_ROLES;
+		this.#disabled = new Set(opts.disabledProviders ?? []);
+		this.#dailyApiBudgetUsd = opts.dailyApiBudgetUsd ?? MODEL_DEFAULTS.dailyApiBudgetUsd;
 	}
 
-	#st(p: string): ProviderState {
+	#st(p: ProviderId): ProviderState {
 		let s = this.#state.get(p);
 		if (!s) {
 			s = { inFlight: 0, coolUntil: 0, waiters: [] };
@@ -92,7 +104,7 @@ export class Admission {
 		return s;
 	}
 
-	async #isConfigured(provider: string): Promise<boolean> {
+	async #isConfigured(provider: ProviderId): Promise<boolean> {
 		const c = this.#configured.get(provider);
 		if (c && Date.now() - c.at < 60_000) return c.ok;
 		const ok = (await this.#models.checkAuth(provider).catch(() => undefined)) !== undefined;
@@ -110,13 +122,13 @@ export class Admission {
 		return this.#spentToday;
 	}
 
-	#budgetOk(provider: string): boolean {
+	#budgetOk(provider: ProviderId): boolean {
 		if (!API_KEY_PROVIDERS.has(provider)) return true;
 		return this.#today() < this.#dailyApiBudgetUsd;
 	}
 
 	/** When `provider`'s circuit closes again, or undefined when it isn't cooling down. */
-	coolingUntil(provider: string): number | undefined {
+	coolingUntil(provider: ProviderId): number | undefined {
 		const s = this.#st(provider);
 		return s.coolUntil > Date.now() ? s.coolUntil : undefined;
 	}
@@ -124,14 +136,13 @@ export class Admission {
 	/** Resolve a tier to the first usable model, skipping providers that are cooling down / unconfigured / over budget. */
 	async pick(
 		role: Role,
-		exclude: ReadonlySet<string> = new Set(),
+		exclude: ReadonlySet<ProviderId> = new Set(),
 	): Promise<
-		| { model: ModelRef; fallback: boolean; thinking: (typeof ROLES)[Role]["thinking"]; retryAt?: number }
+		| { model: ModelRef; fallback: boolean; thinking: RoleSpec["thinking"]; retryAt?: number }
 		| { unavailable: string; retryAt?: number }
 	> {
 		const reasons: string[] = [];
-		const disabled = new Set((process.env.BB_DISABLE_PROVIDERS ?? "").split(",").filter(Boolean));
-		const chain = ROLES[role].chain.filter((r) => !disabled.has(r.provider));
+		const chain = this.#roles[role].chain.filter((r) => !this.#disabled.has(r.provider));
 		let retryAt: number | undefined;
 		for (const [i, ref] of chain.entries()) {
 			const s = this.#st(ref.provider);
@@ -141,7 +152,9 @@ export class Admission {
 				continue;
 			}
 			if (s.coolUntil > Date.now()) {
-				reasons.push(`${ref.provider}: cooling down (${s.reason}) until ${new Date(s.coolUntil).toISOString()}`);
+				reasons.push(
+					`${ref.provider}: cooling down (${s.reason ?? "unknown"}) until ${new Date(s.coolUntil).toISOString()}`,
+				);
 				retryAt = retryAt === undefined ? s.coolUntil : Math.min(retryAt, s.coolUntil);
 				continue;
 			}
@@ -157,7 +170,11 @@ export class Admission {
 				reasons.push(`${ref.provider}: daily API budget reached`);
 				continue;
 			}
-			return { model: ref, fallback: i > 0 && API_KEY_PROVIDERS.has(ref.provider), thinking: ROLES[role].thinking };
+			return {
+				model: ref,
+				fallback: i > 0 && API_KEY_PROVIDERS.has(ref.provider),
+				thinking: this.#roles[role].thinking,
+			};
 		}
 		return {
 			unavailable: reasons.join("; ") || "no providers configured",
@@ -169,19 +186,19 @@ export class Admission {
 	 * A provider was (re)authorized (admin login): forget the cached auth check and lift an auth/billing stop, so the
 	 * next call uses the new credentials instead of waiting out the old cooldown. A rate-limit cooldown stays.
 	 */
-	authorized(provider: string): void {
+	authorized(provider: ProviderId): void {
 		this.#configured.delete(provider);
 		const s = this.#st(provider);
 		if (s.reason === "auth" || s.reason === "billing") {
 			s.coolUntil = 0;
-			s.reason = undefined;
+			delete s.reason;
 		}
 	}
 
 	/** Run `fn` holding a concurrency slot for `provider`. */
-	async with<T>(provider: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+	async with<T>(provider: ProviderId, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
 		const s = this.#st(provider);
-		const cap = this.#caps[provider] ?? 2;
+		const cap = this.#caps[provider];
 		signal?.throwIfAborted();
 		while (s.inFlight >= cap) {
 			await new Promise<void>((resolve, reject) => {
@@ -193,7 +210,7 @@ export class Admission {
 				const onAbort = () => {
 					const i = s.waiters.indexOf(wake);
 					if (i >= 0) s.waiters.splice(i, 1);
-					reject(signal?.reason);
+					reject(signal?.reason instanceof Error ? signal.reason : new Error(String(signal?.reason ?? "aborted")));
 				};
 				s.waiters.push(wake);
 				signal?.addEventListener("abort", onAbort, { once: true });
@@ -217,7 +234,7 @@ export class Admission {
 
 	/** Record an outcome; failures may open the provider's circuit. */
 	report(
-		provider: string,
+		provider: ProviderId,
 		outcome: { ok: true; usd?: number } | { ok: false; message: string; resetAt?: number; usd?: number },
 	): FailureKind | undefined {
 		// failed calls can have spent tokens too

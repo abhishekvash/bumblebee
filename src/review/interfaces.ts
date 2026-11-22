@@ -11,6 +11,7 @@
  * dispatch are invisible). Names come from the importer's import clause for the target. Each slice is capped at
  * SLICE_CHARS; edges past the cap are listed by file pair so the model can grep them.
  */
+import { must } from "../core/must.ts";
 import { showFile } from "../git/workspace.ts";
 import type { ImportGraph } from "../index/imports.ts";
 import { sections } from "./diff-budget.ts";
@@ -20,10 +21,7 @@ export const SLICE_CHARS = 8_000;
 const USES_PER_NAME = 6;
 
 const stem = (p: string) => {
-	const base = p
-		.split("/")
-		.pop()!
-		.replace(/\.(d\.ts|tsx?|jsx?|mjs|py|go)$/, "");
+	const base = (p.split("/").pop() ?? p).replace(/\.(d\.ts|tsx?|jsx?|mjs|py|go)$/, "");
 	// an index or package __init__ file is imported by its directory's name
 	return base === "index" || base === "__init__" ? (p.split("/").slice(-2, -1)[0] ?? base) : base;
 };
@@ -51,35 +49,44 @@ export function importedNames(importer: string, text: string, target: string): I
 	if (/\.(ts|tsx|js|jsx|mjs)$/.test(importer)) {
 		const re = /\b(import|export)\s+(type\s+)?([^'";]*?)\s*from\s*['"]([^'"\n]+)['"]/g;
 		for (const m of text.matchAll(re)) {
-			if (specStem(m[4]!) !== want) continue;
-			const clause = m[3]!.trim();
+			const spec = m[4];
+			const rawClause = m[3];
+			if (!spec || rawClause === undefined || specStem(spec) !== want) continue;
+			const clause = rawClause.trim();
 			const ns = /\*\s+as\s+(\w+)/.exec(clause);
-			if (ns) add("*", ns[1]!);
+			if (ns?.[1]) add("*", ns[1]);
 			const named = /\{([^}]*)\}/.exec(clause);
-			if (named)
-				for (const part of named[1]!.split(",")) {
+			if (named?.[1]) {
+				for (const part of named[1].split(",")) {
 					const [orig, alias] = part.replace(/^\s*type\s+/, "").split(/\s+as\s+/);
 					if (orig?.trim()) add(orig, alias ?? orig);
 				}
+			}
 			const def = /^(\w+)\s*(,|$)/.exec(clause);
-			if (def && m[1] === "import") add("default", def[1]!);
+			if (def?.[1] && m[1] === "import") add("default", def[1]);
 		}
 	} else if (importer.endsWith(".py")) {
 		for (const m of text.matchAll(/^[ \t]*from[ \t]+([.\w]+)[ \t]+import[ \t]+\(?([^)\n#]+)\)?/gm)) {
-			if (specStem(m[1]!) !== want) continue;
-			for (const part of m[2]!.split(",")) {
+			const mod = m[1];
+			const list = m[2];
+			if (!mod || !list || specStem(mod) !== want) continue;
+			for (const part of list.split(",")) {
 				const [orig, alias] = part.trim().split(/\s+as\s+/);
 				if (orig && orig !== "*") add(orig, alias ?? orig);
 			}
 		}
-		for (const m of text.matchAll(/^[ \t]*import[ \t]+([.\w]+)(?:[ \t]+as[ \t]+(\w+))?/gm))
-			if (specStem(m[1]!) === want) add("*", m[2] ?? m[1]!);
+		for (const m of text.matchAll(/^[ \t]*import[ \t]+([.\w]+)(?:[ \t]+as[ \t]+(\w+))?/gm)) {
+			const mod = m[1];
+			if (mod && specStem(mod) === want) add("*", m[2] ?? mod);
+		}
 	} else if (importer.endsWith(".go")) {
 		const dir = target.split("/").slice(-2, -1)[0] ?? "";
 		for (const m of text.matchAll(/^\s*(?:import\s+)?(\w+\s+)?"([^"]+)"/gm)) {
-			if (m[2]!.split("/").pop() !== dir) continue;
+			const spec = m[2];
+			if (!spec || spec.split("/").pop() !== dir) continue;
 			const pkg = m[1]?.trim() || dir;
-			const used = new Set([...text.matchAll(new RegExp(`\\b${pkg}\\.(\\w+)`, "g"))].map((u) => u[1]!));
+			const used = new Set<string>();
+			for (const u of text.matchAll(new RegExp(`\\b${pkg}\\.(\\w+)`, "g"))) if (u[1]) used.add(u[1]);
 			for (const n of used) add(n, `${pkg}.${n}`);
 		}
 	}
@@ -94,7 +101,8 @@ function useLines(text: string, local: string): number[] {
 	const out: number[] = [];
 	const lines = text.split("\n");
 	for (let i = 0; i < lines.length && out.length < USES_PER_NAME; i++) {
-		const l = lines[i]!;
+		const l = lines[i];
+		if (l === undefined) continue;
 		if (/^\s*(import|from)\s/.test(l) || /^\s*}\s*from\s/.test(l)) continue;
 		if (re.test(l)) out.push(i + 1);
 	}
@@ -126,7 +134,9 @@ export async function interfaceSlices(i: SliceInput): Promise<{ slices: Map<numb
 	const across = (from: string, to: string) => pr.has(to) && areaOf.get(to) !== areaOf.get(from);
 	const where = (p: string) => {
 		const a = areaOf.get(p);
-		return a === undefined ? "outside this review's delta" : `area "${i.plan.areas[a]!.name}"`;
+		return a === undefined
+			? "outside this review's delta"
+			: `area "${must(i.plan.areas[a], `unknown area ${a}`).name}"`;
 	};
 	const texts = new Map<string, Promise<string>>();
 	const text = (p: string) => {
@@ -198,7 +208,7 @@ export async function interfaceSlices(i: SliceInput): Promise<{ slices: Map<numb
 				if (size + r.length + 1 > cap * 0.78) {
 					full = false;
 					const m = /^- (\S+?)(?::[\d,]+)? .*?(?:from|→) (\S+)/.exec(r);
-					if (m) pairs.push(`${m[1]} ↔ ${m[2]!.replace(/:[\d,]+$/, "")}`);
+					if (m?.[1] && m[2]) pairs.push(`${m[1]} ↔ ${m[2].replace(/:[\d,]+$/, "")}`);
 					continue;
 				}
 				kept.push(r);

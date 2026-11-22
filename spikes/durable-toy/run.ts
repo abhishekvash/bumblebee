@@ -106,7 +106,7 @@ async function child(step: string, db: string): Promise<void> {
 		await route(h, { delivery: "k1", pr: "x", kind: "push", headSha: "x1" }, ctx);
 		await new Promise((r) => setTimeout(r, 450)); // let it get past debounce into work
 		const r = await route(h, { delivery: "k2", pr: "x", kind: "push", headSha: "x2" }, ctx);
-		console.log(`[crash] after route commit, before abortTask(${r.abort})`);
+		console.log(`[crash] after route commit, before abortTask(${r.abort.join(",")})`);
 		process.kill(process.pid, "SIGKILL");
 	}
 	await h.close(ctx);

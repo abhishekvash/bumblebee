@@ -10,24 +10,45 @@
  * Design findings stay in the Design section unless promoted. An optional `maxInline` (off by default) caps inline count.
  */
 import type { Context } from "@earendil-works/chord/context";
-import { defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { type ConversationId, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, opt, str } from "@earendil-works/pi-schema";
+import { z } from "zod";
 import { untrusted } from "../agents/prompts.ts";
 import { pool, runSubagent } from "../agents/subagent.ts";
 import { bindingOf, grepTool, listFilesTool, persistBinding, readFileTool } from "../agents/tools.ts";
 import {
 	type Finding,
+	type FindingPlacement,
 	fingerprint,
 	isDeterministic,
 	originKey,
 	SEVERITY_RANK,
 	type Severity,
 } from "../core/finding.ts";
+import { must } from "../core/must.ts";
 import type { AnyRuntime } from "../durable/util.ts";
+import { services } from "../runtime.ts";
 import { CONSOLIDATE_CHARS } from "./plan.ts";
 import { digest } from "./verify.ts";
 
-type RawGroup = { ids: number[]; keep: number; inline: boolean; rank?: number; title?: string; body?: string };
+const RawGroupSchema = z.object({
+	ids: z.array(z.number()),
+	keep: z.number(),
+	inline: z.boolean(),
+	rank: z.number().optional(),
+	title: z.string().optional(),
+	body: z.string().optional(),
+});
+const RawConsolidateNoteSchema = z.object({ groups: z.array(RawGroupSchema) });
+
+export function parseConsolidateNote(
+	raw: unknown,
+): { ok: true; data: z.infer<typeof RawConsolidateNoteSchema> } | { ok: false; missing: boolean; error: string } {
+	if (raw === undefined) return { ok: false, missing: true, error: "consolidator ended without submit_consolidation" };
+	const parsed = RawConsolidateNoteSchema.safeParse(raw);
+	if (!parsed.success) return { ok: false, missing: false, error: parsed.error.message };
+	return { ok: true, data: parsed.data };
+}
 
 const submitTool = defineTool({
 	name: "submit_consolidation",
@@ -46,7 +67,7 @@ const submitTool = defineTool({
 		),
 	}),
 	execute: async (args, api, context) => {
-		const b = bindingOf(api.conversationId as number);
+		const b = bindingOf(api.conversationId);
 		b.notes.push({ groups: args.groups });
 		b.reported = true;
 		await persistBinding(api, context);
@@ -96,10 +117,10 @@ export function describe(f: Finding, id: number): string {
 		m.verify === "confirmed"
 			? "verify confirmed (quoted evidence checked against the code)"
 			: m.verify
-				? `verify ${String(m.verify)}`
+				? `verify ${m.verify}`
 				: "",
-		m.reach ? `reach ${String(m.reach)}` : "",
-		m.impact ? `impact ${String(m.impact)}` : "",
+		m.reach ? `reach ${m.reach}` : "",
+		m.impact ? `impact ${m.impact}` : "",
 		m.alsoFoundBy ? "found by both reviewers" : "",
 	]
 		.filter(Boolean)
@@ -109,8 +130,8 @@ export function describe(f: Finding, id: number): string {
 		`#${id} ${f.path}:${f.startLine}${f.endLine !== f.startLine ? `-${f.endLine}` : ""} [${facts}]`,
 		`title: ${f.title}`,
 		body.length > 700 ? `${body.slice(0, 700)}…` : body,
-		m.trigger ? `trigger: ${String(m.trigger).slice(0, 200)}` : "",
-		m.quote ? `evidence: ${String(m.quote).slice(0, 240)}` : "",
+		m.trigger ? `trigger: ${m.trigger.slice(0, 200)}` : "",
+		m.quote ? `evidence: ${m.quote.slice(0, 240)}` : "",
 	]
 		.filter(Boolean)
 		.join("\n");
@@ -145,7 +166,7 @@ export type ConsolidateOutcome = {
 	usd: number;
 	reads: number;
 	model?: string;
-	conversationId?: number;
+	conversationId?: ConversationId;
 };
 
 /** Findings the consolidator places. Blocking findings and refuted claims are never touched; callers leave out
@@ -268,13 +289,14 @@ export function consolidationGroups(rows: readonly { area: string; size: number 
 		size = 0;
 	};
 	for (const area of [...byArea.keys()].sort()) {
-		const idx = byArea.get(area)!;
-		const areaSize = idx.reduce((s, i) => s + rows[i]!.size, 0);
+		const idx = must(byArea.get(area), `missing area ${area}`);
+		const areaSize = idx.reduce((s, i) => s + must(rows[i], `missing row ${i}`).size, 0);
 		if (size + areaSize > budget) flush();
 		for (const i of idx) {
-			if (cur.length && size + rows[i]!.size > budget) flush();
+			const rowSize = must(rows[i], `missing row ${i}`).size;
+			if (cur.length && size + rowSize > budget) flush();
 			cur.push(i);
-			size += rows[i]!.size;
+			size += rowSize;
 		}
 	}
 	flush();
@@ -296,29 +318,26 @@ async function consolidateGrouped(
 ): Promise<ConsolidateOutcome> {
 	const out = emptyOutcome(items.length);
 	const results: ConsolidateOutcome[] = [];
+	const itemAt = (i: number) => must(items[i], `missing finding at ${i}`);
+	const fpAt = (i: number) => must(fps[i], `missing fingerprint at ${i}`);
 	await pool(groups, 2, async (g, gi) => {
-		const gFps = g.map((i) => fps[i]!);
-		results[gi] = await consolidatePass(
-			ctx,
-			g.map((i) => items[i]!),
-			gFps,
-			`${key}-g-${digest(gFps)}`,
-		);
+		const gFps = g.map(fpAt);
+		results[gi] = await consolidatePass(ctx, g.map(itemAt), gFps, `${key}-g-${digest(gFps)}`);
 	});
 	const failedGroups: string[] = [];
 	for (const [gi, r] of results.entries()) {
 		out.tokens += r.tokens;
 		out.usd += r.usd;
 		out.reads += r.reads;
-		out.model ??= r.model;
+		if (!out.model && r.model) out.model = r.model;
 		if (r.status !== "done") {
 			failedGroups.push(r.detail ?? "failed");
-			for (const i of groups[gi]!) {
-				const f = items[i]!;
+			for (const i of must(groups[gi], `missing group ${gi}`)) {
+				const f = itemAt(i);
 				const floor = mustInline(f, ctx.minSeverity);
 				out.missing++;
 				out.groups++;
-				out.placements[fps[i]!] = {
+				out.placements[fpAt(i)] = {
 					inline: floor || (mayInline(f) && SEVERITY_RANK[f.severity] >= SEVERITY_RANK[ctx.minSeverity]),
 					...(floor ? { floor: true } : {}),
 				};
@@ -332,24 +351,24 @@ async function consolidateGrouped(
 		out.missing += r.missing;
 	}
 	// the final pass: every group's inline keepers, with their merged wording
-	const byFp = new Map(fps.map((fp, i) => [fp, items[i]!]));
+	const byFp = new Map(fps.map((fp, i) => [fp, itemAt(i)]));
 	const cands = Object.entries(out.placements)
 		.filter(([, p]) => p.inline && !p.mergedInto)
 		.map(([fp]) => fp);
 	if (cands.length >= 2) {
 		const candItems = cands.map((fp) => {
-			const f = byFp.get(fp)!;
-			const p = out.placements[fp]!;
+			const f = must(byFp.get(fp), `missing finding ${fp}`);
+			const p = must(out.placements[fp], `missing placement ${fp}`);
 			return { ...f, title: p.title ?? f.title, body: p.body ?? f.body };
 		});
 		const sizes = candItems.map((f, i) => ({ area: "", size: describe(f, i + 1).length + 2 }));
 		const chunks = consolidationGroups(sizes, budget);
 		if (chunks.length > 1) out.detail = "consolidated by area (no global ranking)";
 		for (const chunk of chunks) {
-			const cFps = chunk.map((i) => cands[i]!);
+			const cFps = chunk.map((i) => must(cands[i], `missing candidate ${i}`));
 			const fin = await consolidatePass(
 				ctx,
-				chunk.map((i) => candItems[i]!),
+				chunk.map((i) => must(candItems[i], `missing candidate item ${i}`)),
 				cFps,
 				`${key}-final-${digest(cFps)}`,
 			);
@@ -361,7 +380,7 @@ async function consolidateGrouped(
 				continue;
 			}
 			for (const fp of cFps) {
-				const prev = out.placements[fp]!;
+				const prev = must(out.placements[fp], `missing placement ${fp}`);
 				const next = fin.placements[fp];
 				if (!next) continue;
 				if (next.mergedInto) {
@@ -427,8 +446,20 @@ async function consolidatePass(
 		model: `${r.model.provider}/${r.model.modelId}`,
 		conversationId: r.conversationId,
 	};
-	const note = r.notes.at(-1) as { groups: RawGroup[] } | undefined;
-	if (!note) return { ...out, status: "failed", detail: "consolidator ended without submit_consolidation" };
+	const parsedNote = parseConsolidateNote(r.notes.at(-1));
+	if (!parsedNote.ok) {
+		if (!parsedNote.missing) services().log.warn({ key, err: parsedNote.error }, "submit_consolidation schema drift");
+		return {
+			...out,
+			status: "failed",
+			detail: parsedNote.missing
+				? "consolidator ended without submit_consolidation"
+				: `invalid submit_consolidation payload: ${parsedNote.error.slice(0, 120)}`,
+		};
+	}
+	const note = parsedNote.data;
+	const itemById = (id: number) => must(items[id - 1], `missing finding id ${id}`);
+	const fpById = (id: number) => must(fps[id - 1], `missing fingerprint id ${id}`);
 
 	/**
 	 * The group's keeper: the model's choice, unless a deterministic member exists (presentation prefers it at a
@@ -436,29 +467,31 @@ async function consolidatePass(
 	 * while another member can.
 	 */
 	const keeperOf = (ids: number[], chosen: number): number => {
-		const det = ids.filter((i) => isDeterministic(items[i - 1]!) && anchorable(items[i - 1]!));
-		if (det.length && !det.includes(chosen)) return det[0]!;
-		if (anchorable(items[chosen - 1]!)) return chosen;
-		return ids.find((i) => anchorable(items[i - 1]!)) ?? chosen;
+		const det = ids.filter((i) => isDeterministic(itemById(i)) && anchorable(itemById(i)));
+		if (det[0] !== undefined && !det.includes(chosen)) return det[0];
+		if (anchorable(itemById(chosen))) return chosen;
+		return ids.find((i) => anchorable(itemById(i))) ?? chosen;
 	};
 	const seen = new Set<number>();
 	for (const g of note.groups) {
 		const ids = [...new Set(g.ids.filter((i) => i >= 1 && i <= items.length && !seen.has(i)))];
-		if (ids.length === 0) continue;
-		let keep = keeperOf(ids, ids.includes(g.keep) ? g.keep : ids[0]!);
+		const firstId = ids[0];
+		if (firstId === undefined) continue;
+		let keep = keeperOf(ids, ids.includes(g.keep) ? g.keep : firstId);
 		for (const i of ids) seen.add(i);
 		out.groups++;
-		const floor = ids.some((i) => mustInline(items[i - 1]!, minSeverity));
-		const wanted = g.inline && ids.some((i) => mayInline(items[i - 1]!));
+		const floor = ids.some((i) => mustInline(itemById(i), minSeverity));
+		const wanted = g.inline && ids.some((i) => mayInline(itemById(i)));
 		const inline = wanted || floor;
 		// the comment that gets posted is the keeper's: when the group is inline because of a verified (or floor)
 		// member, an unverified keeper would go inline on someone else's evidence; keep the member that qualifies
 		if (inline) {
-			const qualifies = (i: number) => (floor ? mustInline(items[i - 1]!, minSeverity) : mayInline(items[i - 1]!));
+			const qualifies = (i: number) => (floor ? mustInline(itemById(i), minSeverity) : mayInline(itemById(i)));
 			if (!qualifies(keep)) keep = keeperOf(ids.filter(qualifies), ids.find(qualifies) ?? keep);
 		}
 		if (inline && !g.inline) out.forced++;
-		out.placements[fps[keep - 1]!] = {
+		const keepFp = fpById(keep);
+		out.placements[keepFp] = {
 			inline,
 			...(g.rank !== undefined ? { rank: g.rank } : {}),
 			...(g.title ? { title: g.title } : {}),
@@ -469,7 +502,7 @@ async function consolidatePass(
 		for (const i of ids) {
 			if (i === keep) continue;
 			out.merged++;
-			out.placements[fps[i - 1]!] = { inline: false, mergedInto: fps[keep - 1]! };
+			out.placements[fpById(i)] = { inline: false, mergedInto: keepFp };
 		}
 	}
 	// anything the model left out is placed by its own severity, so nothing silently disappears
@@ -478,7 +511,7 @@ async function consolidatePass(
 		out.missing++;
 		out.groups++;
 		const floor = mustInline(f, minSeverity);
-		out.placements[fps[i]!] = {
+		out.placements[must(fps[i], `missing fingerprint ${i}`)] = {
 			inline: floor || (mayInline(f) && SEVERITY_RANK[f.severity] >= SEVERITY_RANK[minSeverity]),
 			...(floor ? { floor: true } : {}),
 		};
@@ -500,7 +533,7 @@ export function applyConsolidation(findings: readonly Finding[], c: ConsolidateO
 		const fp = fingerprint(f);
 		const p = c.placements[fp];
 		if (!p) return f;
-		let placement = "summary";
+		let placement: FindingPlacement = "summary";
 		if (p.mergedInto) placement = "merged";
 		else if (p.inline) placement = "inline";
 		const meta = {

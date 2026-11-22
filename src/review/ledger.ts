@@ -75,8 +75,9 @@ export function reconcileLedger(a: {
 		);
 		if (e.commentId && e.threadId && !humanReplied && !t?.isResolved && !threadStillOpen)
 			resolveTargets.push({ fp, commentId: e.commentId, threadId: e.threadId });
-		nextLedger[fp] = { ...e, status: "fixed", lastSeenSha: a.headSha };
-		fixedNow.push(nextLedger[fp]!);
+		const fixedEntry: LedgerEntry = { ...e, status: "fixed", lastSeenSha: a.headSha };
+		nextLedger[fp] = fixedEntry;
+		fixedNow.push(fixedEntry);
 	}
 
 	const possiblyFixed = a.agg.possiblyFixed.map((fp) => nextLedger[fp]).filter((e): e is LedgerEntry => !!e);

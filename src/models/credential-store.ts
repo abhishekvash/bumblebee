@@ -14,7 +14,11 @@ import { randomUUID } from "node:crypto";
 import { constants, promises as fs } from "node:fs";
 import { dirname } from "node:path";
 import type { AuthOperationOptions, Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
+import { z } from "zod";
+import { errorCode } from "../core/errors.ts";
 
+const CredentialEntrySchema = z.looseObject({ type: z.string() });
+const DataSchema = z.record(z.string(), CredentialEntrySchema);
 type Data = Record<string, Credential>;
 
 const LOCK_STALE_MS = 30_000;
@@ -68,8 +72,8 @@ export class FileCredentialStore implements CredentialStore {
 		let handle: fs.FileHandle;
 		try {
 			handle = await fs.open(this.#path, "r");
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+		} catch (error: unknown) {
+			if (errorCode(error) === "ENOENT") return {};
 			throw error;
 		}
 		try {
@@ -80,7 +84,8 @@ export class FileCredentialStore implements CredentialStore {
 				throw new Error(
 					`refusing credential file ${this.#path}: it must be owned by this user with mode 0600 (chmod 600 it)`,
 				);
-			return JSON.parse(await handle.readFile("utf8")) as Data;
+			const raw: unknown = JSON.parse(await handle.readFile("utf8"));
+			return DataSchema.parse(raw) as Data;
 		} finally {
 			await handle.close();
 		}
@@ -98,7 +103,7 @@ export class FileCredentialStore implements CredentialStore {
 				await handle.close();
 			}
 			await fs.rename(tmp, this.#path);
-		} catch (error) {
+		} catch (error: unknown) {
 			// never leave a plaintext copy of the store behind
 			await fs.rm(tmp, { force: true }).catch(() => undefined);
 			throw error;
@@ -127,8 +132,8 @@ export class FileCredentialStore implements CredentialStore {
 			let handle: fs.FileHandle | undefined;
 			try {
 				handle = await fs.open(this.#lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			} catch (error: unknown) {
+				if (errorCode(error) !== "EEXIST") throw error;
 				const stat = await fs.stat(this.#lockPath).catch(() => undefined);
 				if (stat && Date.now() - stat.mtimeMs > LOCK_STALE_MS) await this.#breakStale(stat.ino);
 				else await new Promise((r) => setTimeout(r, LOCK_RETRY_MS));
@@ -136,7 +141,7 @@ export class FileCredentialStore implements CredentialStore {
 			}
 			try {
 				await handle.writeFile(token);
-			} catch (error) {
+			} catch (error: unknown) {
 				// a lock we created but couldn't claim would stall every writer until it went stale
 				await handle.close().catch(() => undefined);
 				await fs.rm(this.#lockPath, { force: true }).catch(() => undefined);

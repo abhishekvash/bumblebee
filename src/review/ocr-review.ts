@@ -4,7 +4,10 @@
  */
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
+import { z } from "zod";
+import { PIPELINE_DEFAULTS } from "../config/constants.ts";
 import { ocrExcludeArg } from "../config/repo-config.ts";
+import { isRecord } from "../core/errors.ts";
 import type { Finding, Severity } from "../core/finding.ts";
 import { exec, tail } from "../scanners/types.ts";
 import { toolDir } from "../tooluser.ts";
@@ -43,16 +46,83 @@ export type OcrReviewOutcome = {
 	seconds: number;
 };
 
-type OcrComment = {
-	path: string;
-	start_line: number;
-	end_line?: number;
-	content: string;
-	severity?: string;
-	category?: string;
-	existing_code?: string;
-	suggestion?: string;
-};
+const OcrCommentSchema = z
+	.object({
+		path: z
+			.string()
+			.min(1)
+			.refine((p) => !p.startsWith("/") && !p.split("/").includes("..")),
+		start_line: z.number().int().min(1),
+		end_line: z.number().int().optional(),
+		content: z.string(),
+		severity: z.string().nullish(),
+		category: z.string().nullish(),
+		existing_code: z.string().nullish(),
+		suggestion: z.string().nullish(),
+	})
+	.refine((c) => c.end_line === undefined || c.end_line >= c.start_line);
+
+type OcrComment = z.infer<typeof OcrCommentSchema>;
+
+const OcrSessionSchema = z.object({
+	session_id: z.string(),
+	diff_from: z.string().nullish(),
+	diff_to: z.string().nullish(),
+	model: z.string().nullish(),
+	completed_files: z.number().nullish(),
+	end_time: z.string().nullish(),
+	aborted: z.boolean().nullish(),
+});
+export type OcrSession = z.infer<typeof OcrSessionSchema>;
+
+export function parseOcrSessions(raw: unknown): OcrSession[] {
+	if (!Array.isArray(raw)) return [];
+	const out: OcrSession[] = [];
+	for (const entry of raw) {
+		const parsed = OcrSessionSchema.safeParse(entry);
+		if (parsed.success) out.push(parsed.data);
+	}
+	return out;
+}
+
+const OcrEnvelopeSchema = z.object({
+	status: z.string().nullish(),
+	comments: z.array(z.unknown()).nullish(),
+	summary: z.object({ total_tokens: z.number().nullish() }).nullish(),
+	manifest: z.unknown().optional(),
+});
+
+export function parseOcrEnvelope(raw: unknown):
+	| {
+			readonly envelope: z.infer<typeof OcrEnvelopeSchema>;
+			readonly rawRecord: Record<string, unknown>;
+			readonly comments: OcrComment[];
+	  }
+	| undefined {
+	if (!isRecord(raw)) return undefined;
+	const parsed = OcrEnvelopeSchema.safeParse(raw);
+	if (!parsed.success) return undefined;
+	const comments: OcrComment[] = [];
+	for (const entry of parsed.data.comments ?? []) {
+		const c = OcrCommentSchema.safeParse(entry);
+		if (c.success) comments.push(c.data);
+	}
+	return { envelope: parsed.data, rawRecord: raw, comments };
+}
+
+export function parseOcrPreview(raw: unknown): OcrPreview | undefined {
+	if (!isRecord(raw) || !Array.isArray(raw.files)) return undefined;
+	const out: OcrPreview = {};
+	for (const f of raw.files) {
+		if (isRecord(f) && typeof f.path === "string") {
+			out[f.path] = {
+				willReview: f.will_review === true,
+				...(typeof f.exclude_reason === "string" ? { reason: f.exclude_reason } : {}),
+			};
+		}
+	}
+	return out;
+}
 
 const SEVERITY: Record<string, Severity> = {
 	critical: "critical",
@@ -64,16 +134,21 @@ const SEVERITY: Record<string, Severity> = {
 	info: "low",
 };
 
+export type OcrEnvOptions = {
+	home?: string;
+	apiKey?: string;
+	extraHeaders?: string;
+};
+
 /**
- * OCR's environment. BB_OCR_HOME selects which OCR config and auth it uses (its `~/.opencodereview`): a ChatGPT login,
- * or an `openai-responses` provider on the API key, which is passed through as OPENAI_RESPONSES_API_KEY. Sessions live
- * under that HOME too, so resume lookups use the same one.
+ * OCR's environment. `home` (BB_OCR_HOME) selects which OCR config and auth it uses (its `~/.opencodereview`): a
+ * ChatGPT login, or an `openai-responses` provider on the API key, passed through as OPENAI_RESPONSES_API_KEY.
+ * Sessions live under that HOME too, so resume lookups use the same one.
  */
-function ocrEnv(): Record<string, string> {
+function ocrEnv(opts?: OcrEnvOptions): Record<string, string> {
 	const env: Record<string, string> = {};
-	if (process.env.BB_OCR_HOME) env.HOME = process.env.BB_OCR_HOME;
-	const key = process.env.OPENAI_RESPONSES_API_KEY;
-	if (key) env.OPENAI_RESPONSES_API_KEY = key;
+	if (opts?.home) env.HOME = opts.home;
+	if (opts?.apiKey) env.OPENAI_RESPONSES_API_KEY = opts.apiKey;
 	return env;
 }
 
@@ -90,6 +165,7 @@ export async function ocrReview(a: {
 	background?: string;
 	concurrency?: number;
 	timeoutMin?: number;
+	ocrEnv?: OcrEnvOptions;
 	/** Reuse an earlier OCR session for the same range and model (crash/restart recovery). Default true. */
 	resume?: boolean;
 	/** The review task's signal: superseding or closing the PR stops OCR. */
@@ -97,7 +173,9 @@ export async function ocrReview(a: {
 }): Promise<OcrReviewOutcome> {
 	const t0 = Date.now();
 	const prior =
-		a.resume === false ? undefined : await resumableSession(a.bin, a.worktree, a.from, a.to, a.model, a.signal);
+		a.resume === false
+			? undefined
+			: await resumableSession(a.bin, a.worktree, a.from, a.to, a.model, a.signal, a.ocrEnv);
 	if (prior) {
 		const r = await runOcr(a, prior);
 		// OCR refuses a resume whose inputs changed (rules, provider, model, diff); then run fresh. A resume that hit
@@ -122,28 +200,21 @@ export async function resumableSession(
 	to: string,
 	model: string | undefined,
 	signal?: AbortSignal,
+	envOpts?: OcrEnvOptions,
 ): Promise<string | undefined> {
 	const repo = await fs.realpath(worktree).catch(() => worktree);
 	const r = await exec(bin, ["session", "list", "--repo", repo, "--json", "--limit", "20"], {
 		cwd: worktree,
 		timeoutMs: 30_000,
-		env: ocrEnv(),
+		env: ocrEnv(envOpts),
 		...(signal ? { signal } : {}),
 	});
 	if (r.code !== 0) return undefined;
 	try {
-		const sessions = JSON.parse(r.stdout) as {
-			session_id: string;
-			diff_from?: string;
-			diff_to?: string;
-			model?: string;
-			completed_files?: number;
-			end_time?: string;
-			aborted?: boolean;
-		}[];
-		const recent = (s: { end_time?: string; aborted?: boolean }) => {
+		const sessions = parseOcrSessions(JSON.parse(r.stdout));
+		const recent = (s: { end_time?: string | null | undefined; aborted?: boolean | null | undefined }) => {
 			const end = Date.parse(s.end_time ?? "");
-			const unfinished = s.aborted || !Number.isFinite(end) || end <= 0;
+			const unfinished = s.aborted === true || !Number.isFinite(end) || end <= 0;
 			return unfinished || Date.now() - end < 2 * 3600_000;
 		};
 		return sessions.find(
@@ -180,7 +251,7 @@ async function runOcr(
 		"--audience",
 		"agent",
 		"--concurrency",
-		String(a.concurrency ?? 4),
+		String(a.concurrency ?? PIPELINE_DEFAULTS.ocrConcurrencySubscription),
 		"--timeout",
 		String(timeoutMin),
 		"--rule",
@@ -197,7 +268,10 @@ async function runOcr(
 	const r = await exec(a.bin, argv, {
 		cwd: a.worktree,
 		timeoutMs: timeoutMin > 0 ? (timeoutMin + 5) * 60_000 : 6 * 3600_000,
-		env: { ...ocrEnv(), OCR_LLM_EXTRA_HEADERS: process.env.OCR_LLM_EXTRA_HEADERS ?? "session-id={ocr_session_key}" },
+		env: {
+			...ocrEnv(a.ocrEnv),
+			OCR_LLM_EXTRA_HEADERS: a.ocrEnv?.extraHeaders ?? PIPELINE_DEFAULTS.ocrExtraHeaders,
+		},
 		...(a.signal ? { signal: a.signal } : {}),
 	});
 	a.signal?.throwIfAborted();
@@ -211,25 +285,19 @@ async function runOcr(
 		findings: [],
 		tokens: 0,
 	});
-	let d: {
-		status?: string;
-		comments?: OcrComment[];
-		summary?: { total_tokens?: number };
-		manifest?: { terminal_state?: string; coverage?: Record<string, unknown> };
-	};
+	let rawJson: unknown;
 	try {
-		d = JSON.parse(r.stdout);
+		rawJson = JSON.parse(r.stdout);
 	} catch {
 		return fail(r.spawnError ?? tail(r.stderr || r.stdout));
 	}
-	// valid JSON of the wrong shape is a controlled OCR failure, not a crash of the review phase
-	if (!d || typeof d !== "object" || (d.comments !== undefined && !Array.isArray(d.comments)))
-		return fail("unexpected output shape");
-	const { comments: raw, ...envelope } = d;
+	const parsed = parseOcrEnvelope(rawJson);
+	if (!parsed) return fail("unexpected output shape");
+	const d = parsed.envelope;
+	const { comments: _ignored, ...envelope } = parsed.rawRecord;
 	const manifest = parseManifest(d.manifest);
 	limited ||= LIMIT.test(JSON.stringify(envelope));
-	const comments = (raw ?? []).filter(validComment);
-	const findings = ocrFindings(comments);
+	const findings = ocrFindings(parsed.comments);
 	const quota = limited && d.status !== "complete";
 	const status = d.status === "complete" ? "done" : findings.length ? "partial" : "failed";
 	return {
@@ -239,7 +307,7 @@ async function runOcr(
 			: {}),
 		...(quota ? { quota: true } : {}),
 		...(manifest ? { manifest } : {}),
-		envelopeKeys: Object.keys(d).sort(),
+		envelopeKeys: Object.keys(parsed.rawRecord).sort(),
 		findings,
 		tokens: d.summary?.total_tokens ?? 0,
 	};
@@ -250,20 +318,24 @@ async function runOcr(
  * missing parts (1.13.6 has no `excluded` list); anything unreadable gives undefined (the run status then decides).
  */
 export function parseManifest(m: unknown): OcrManifest | undefined {
-	const x = m as { terminal_state?: unknown; coverage?: Record<string, unknown> } | null | undefined;
-	const c = x?.coverage;
-	if (!c || typeof c !== "object") return undefined;
-	const items = (k: string) =>
-		(Array.isArray(c[k]) ? (c[k] as unknown[]) : []).filter(
-			(i): i is Record<string, unknown> => !!i && typeof (i as { path?: unknown }).path === "string",
-		);
-	const paths = (k: string) => items(k).map((i) => i.path as string);
+	if (!isRecord(m) || !isRecord(m.coverage)) return undefined;
+	const c = m.coverage;
+	const items = (k: string): (Record<string, unknown> & { path: string })[] => {
+		const list = c[k];
+		if (!Array.isArray(list)) return [];
+		const out: (Record<string, unknown> & { path: string })[] = [];
+		for (const item of list) {
+			if (isRecord(item) && typeof item.path === "string") out.push({ ...item, path: item.path });
+		}
+		return out;
+	};
+	const paths = (k: string) => items(k).map((i) => i.path);
 	return {
-		...(typeof x?.terminal_state === "string" ? { terminal: x.terminal_state } : {}),
+		...(typeof m.terminal_state === "string" ? { terminal: m.terminal_state } : {}),
 		completed: paths("completed"),
 		reused: paths("reused"),
 		failed: items("failed").map((i) => ({
-			path: i.path as string,
+			path: i.path,
 			...(typeof i.classification === "string" ? { classification: i.classification } : {}),
 			...(typeof i.reason === "string" ? { reason: i.reason } : {}),
 		})),
@@ -272,7 +344,7 @@ export function parseManifest(m: unknown): OcrManifest | undefined {
 		...(Array.isArray(c.excluded)
 			? {
 					excluded: items("excluded").map((i) => ({
-						path: i.path as string,
+						path: i.path,
 						reason: typeof i.exclude_reason === "string" ? i.exclude_reason : "unknown",
 					})),
 				}
@@ -289,6 +361,7 @@ export async function ocrPreview(a: {
 	baseRuleJson?: string;
 	exclude: readonly string[];
 	scratch: string;
+	ocrEnv?: OcrEnvOptions;
 	signal?: AbortSignal;
 	timeoutMs?: number;
 }): Promise<OcrPreview> {
@@ -312,38 +385,19 @@ export async function ocrPreview(a: {
 			rule,
 			...ocrExcludeArg(a.exclude),
 		],
-		{ cwd: a.worktree, timeoutMs: a.timeoutMs ?? 180_000, env: ocrEnv(), ...(a.signal ? { signal: a.signal } : {}) },
+		{
+			cwd: a.worktree,
+			timeoutMs: a.timeoutMs ?? 180_000,
+			env: ocrEnv(a.ocrEnv),
+			...(a.signal ? { signal: a.signal } : {}),
+		},
 	);
 	a.signal?.throwIfAborted();
 	if (r.code !== 0)
 		throw new Error(`ocr preview failed (exit ${r.code}): ${r.spawnError ?? tail(r.stderr || r.stdout)}`);
-	const d = JSON.parse(r.stdout) as { files?: { path?: unknown; will_review?: unknown; exclude_reason?: unknown }[] };
-	if (!Array.isArray(d?.files)) throw new Error("ocr preview: no file list");
-	const out: OcrPreview = {};
-	for (const f of d.files)
-		if (typeof f?.path === "string")
-			out[f.path] = {
-				willReview: f.will_review === true,
-				...(typeof f.exclude_reason === "string" ? { reason: f.exclude_reason } : {}),
-			};
+	const out = parseOcrPreview(JSON.parse(r.stdout));
+	if (!out) throw new Error("ocr preview: no file list");
 	return out;
-}
-
-/** A usable OCR comment: a repo-relative path, a positive line, and text. */
-function validComment(c: unknown): c is OcrComment {
-	const x = c as Partial<OcrComment> | null;
-	return (
-		!!x &&
-		typeof x.path === "string" &&
-		x.path.length > 0 &&
-		!x.path.startsWith("/") &&
-		!x.path.split("/").includes("..") &&
-		Number.isInteger(x.start_line) &&
-		(x.start_line as number) >= 1 &&
-		(x.end_line === undefined ||
-			(Number.isInteger(x.end_line) && (x.end_line as number) >= (x.start_line as number))) &&
-		typeof x.content === "string"
-	);
 }
 
 /** OCR comments (CLI JSON output or session log `review_item_done` entries) as findings. */

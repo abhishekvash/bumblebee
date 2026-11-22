@@ -8,6 +8,7 @@
  * Generated, lock and build files are classified by the caller (`isSkippable`, `generatedByHeader`) and never reach
  * the planner. The split is approximate: links through URLs, event names, task names and DI are invisible to it.
  */
+import { must } from "../core/must.ts";
 import { git } from "../git/workspace.ts";
 
 export type FileWeight = { path: string; added: number; deleted: number; weight: number; renamedFrom?: string };
@@ -69,7 +70,7 @@ export async function fileWeights(mirror: string, from: string, to: string): Pro
 	const parts = out.split("\0");
 	const weights: FileWeight[] = [];
 	for (let i = 0; i < parts.length; i++) {
-		const rec = parts[i]!;
+		const rec = parts[i];
 		if (!rec) continue;
 		const [a, d, inline] = rec.split("\t");
 		let path = inline ?? "";
@@ -95,9 +96,9 @@ export async function fileWeights(mirror: string, from: string, to: string): Pro
 const dirOf = (p: string) => p.split("/").slice(0, -1).join("/");
 
 function commonDir(paths: readonly string[]): string {
-	if (paths.length === 0) return "";
 	const split = paths.map((p) => p.split("/").slice(0, -1));
-	const first = split[0]!;
+	const first = split[0];
+	if (!first) return "";
 	let n = 0;
 	while (n < first.length && split.every((s) => s[n] === first[n])) n++;
 	return first.slice(0, n).join("/");
@@ -123,7 +124,7 @@ function nameUniquely(areas: Area[]): void {
 		const prefix = a.paths.every((p) => p.startsWith(`${a.name}/`)) ? `${a.name}/` : "";
 		const segs = new Map<string, number>();
 		for (const p of a.paths) {
-			const seg = p.slice(prefix.length).split("/")[0]!;
+			const seg = p.slice(prefix.length).split("/")[0] ?? "";
 			segs.set(seg, (segs.get(seg) ?? 0) + 1);
 		}
 		const top = [...segs.entries()].sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0])).map(([k]) => k);
@@ -153,7 +154,11 @@ export function planAreas(
 	const parent = new Map<string, string>(files.map((f) => [f.path, f.path]));
 	const find = (x: string): string => {
 		let r = x;
-		while (parent.get(r) !== r) r = parent.get(r)!;
+		let next = parent.get(r);
+		while (next !== undefined && next !== r) {
+			r = next;
+			next = parent.get(r);
+		}
 		parent.set(x, r);
 		return r;
 	};
@@ -210,7 +215,7 @@ export function planAreas(
 			curSize = 0;
 		};
 		for (const p of c.paths) {
-			const w = byPath.get(p)!;
+			const w = must(byPath.get(p), `missing planned file ${p}`);
 			if (cur.length && curSize + w.size > budget) flush();
 			cur.push(w);
 			curSize += w.size;

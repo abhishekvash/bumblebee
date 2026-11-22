@@ -7,8 +7,11 @@
  */
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Context } from "@earendil-works/chord/context";
-import type { Extension } from "@earendil-works/pi-durable";
+import type { Extension, JsonObject } from "@earendil-works/pi-durable";
 import { type ConversationId, configure, UsageDoc } from "@earendil-works/pi-durable";
+import { z } from "zod";
+import { PROVIDER_IDS, type ProviderId } from "../config/constants.ts";
+import { errorMessage, isRecord } from "../core/errors.ts";
 import { type AnyRuntime, commitValue } from "../durable/util.ts";
 import { ProviderCooling, RetryLater } from "../models/admission.ts";
 import type { ModelRef, Role } from "../models/index.ts";
@@ -18,7 +21,9 @@ import { CODEMODE_HINT, CODEMODE_MODEL_TOOLS, codemodeEnabled, REVIEWER_CODEMODE
 import {
 	bindReviewer,
 	type ReadSpan,
+	ReadSpanSchema,
 	type ReportedFinding,
+	ReportedFindingSchema,
 	ReviewerTools,
 	restoreBinding,
 	unbindReviewer,
@@ -39,35 +44,77 @@ export type SubagentSpec = {
 	readonly extension?: Extension;
 };
 
-export type SubagentResult =
-	| {
-			status: "done";
-			findings: ReportedFinding[];
-			model: ModelRef;
-			fallback: boolean;
-			usage: { tokens: number; usd: number };
-			reported: boolean;
-			notes: unknown[];
-			/** Nested read_file/grep/list_files calls. */
-			calls: number;
-			reads: ReadSpan[];
-			conversationId: number;
-	  }
-	| { status: "unavailable" | "failed"; detail: string };
+export type SubagentDone = {
+	status: "done";
+	findings: ReportedFinding[];
+	model: ModelRef;
+	fallback: boolean;
+	usage: { tokens: number; usd: number };
+	reported: boolean;
+	notes: unknown[];
+	/** Nested read_file/grep/list_files calls. */
+	calls: number;
+	reads: ReadSpan[];
+	conversationId: ConversationId;
+};
+
+export type SubagentResult = SubagentDone | { status: "unavailable" | "failed"; detail: string };
+
+const SubagentDoneSchema = z.object({
+	status: z.literal("done"),
+	findings: z.array(ReportedFindingSchema),
+	model: z.object({ provider: z.enum(PROVIDER_IDS), modelId: z.string() }),
+	fallback: z.boolean(),
+	usage: z.object({ tokens: z.number(), usd: z.number() }),
+	reported: z.boolean(),
+	notes: z.array(z.unknown()),
+	calls: z.number(),
+	reads: z.array(ReadSpanSchema),
+	conversationId: z.number(),
+});
+
+export function parseSubagentDone(raw: unknown): SubagentDone | undefined {
+	if (raw === undefined) return undefined;
+	const parsed = SubagentDoneSchema.safeParse(raw);
+	if (!parsed.success) throw new Error(`corrupt subagent result memo: ${parsed.error.message}`);
+	const d = parsed.data;
+	return {
+		status: "done",
+		findings: d.findings.map((f) => ({
+			path: f.path,
+			startLine: f.startLine,
+			endLine: f.endLine,
+			severity: f.severity,
+			category: f.category,
+			title: f.title,
+			body: f.body,
+			...(f.suggestion !== undefined ? { suggestion: f.suggestion } : {}),
+			...(f.confidence !== undefined ? { confidence: f.confidence } : {}),
+		})),
+		model: d.model,
+		fallback: d.fallback,
+		usage: d.usage,
+		reported: d.reported,
+		notes: d.notes,
+		calls: d.calls,
+		reads: d.reads,
+		conversationId: d.conversationId as ConversationId,
+	};
+}
 
 /** Attempts per subagent run (model picks, including retries after a failure). */
 const MAX_ATTEMPTS = 4;
 
 export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, context: Context): Promise<SubagentResult> {
 	const { admission, log } = services();
-	const tried = new Set<string>();
-	const used = new Set<string>();
+	const tried = new Set<ProviderId>();
+	const used = new Set<ProviderId>();
 	let lastError = "";
 	// A transient failure (5xx, reset, timeout) retries the SAME provider once after a short backoff, so one blip doesn't
 	// jump to the paid fallback (or end as "not configured" when there is none). A second transient failure on it
 	// leaves it excluded: a provider that stays down then moves on to the next one in the chain, as before.
-	const retriedTransient = new Set<string>();
-	const retrySame = async (provider: string, attempt: number) => {
+	const retriedTransient = new Set<ProviderId>();
+	const retrySame = async (provider: ProviderId, attempt: number) => {
 		if (retriedTransient.has(provider)) return;
 		retriedTransient.add(provider);
 		tried.delete(provider);
@@ -89,19 +136,17 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 	// a rerun (phase rerun after a sleep or crash) of a subagent that already finished gets its result back as is:
 	// no admission pick (it could be cooling down now), no slot, no second charge to the daily budget
 	const doneKey = `sub:${spec.key}:result`;
-	type Done = Extract<SubagentResult, { status: "done" }>;
-	// biome-ignore lint/suspicious/noExplicitAny: a plain JSON object (findings, notes and reads are JSON already)
-	const finished = (await runtime.memo<any>(doneKey, context)) as Done | undefined;
+	const finished = parseSubagentDone(await runtime.memo(doneKey, context));
 	if (finished) return finished;
-	const done = async (r: Done) => {
-		// biome-ignore lint/suspicious/noExplicitAny: see above
-		await runtime.memo(doneKey, JSON.parse(JSON.stringify(r)) as any, context);
+	const done = async (r: SubagentDone): Promise<SubagentDone> => {
+		const json = JSON.parse(JSON.stringify(r)) as JsonObject;
+		await runtime.memo(doneKey, json, context);
 		return r;
 	};
 	for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
 		const pick = await admission.pick(spec.tier, tried);
 		if ("unavailable" in pick) {
-			// No cross-model fallback (user decision): wait for the role's model. Short cooldowns wait in-process;
+			// No cross-model fallback: wait for the role's model. Short cooldowns wait in-process;
 			// long ones end the phase with a durable sleep (RetryLater → the task sleeps until retryAt and reruns).
 			if (pick.retryAt !== undefined) {
 				const wait = pick.retryAt - Date.now();
@@ -150,32 +195,27 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 		try {
 			// the outcome is reported while the slot is still held, so a queued call sees a circuit this one opened
 			// a forced review's task limit is taken first (one Opus conversation at a time), then the provider slot
-			const { result, tokens, usd, kind, reason, detail } = await withTaskLimit(
-				runtime.taskId as number,
-				spec.tier,
-				() =>
-					admission.with(
-						model.provider,
-						async () => {
-							const conv = await runtime.conversation(conversationId as ConversationId, context);
-							if (!conv) throw new Error(`subagent conversation ${conversationId} missing`);
-							const sub = await conv.submit({ type: "input", content: spec.input, requestId }, context);
-							const result = await sub.wait(context);
-							const usage = await runtime.snapshot(UsageDoc, conversationId as ConversationId, context);
-							const models = Object.values(usage?.models ?? {});
-							const tokens = models.reduce((s, u) => s + u.totalTokens, 0);
-							const usd = models.reduce((s, u) => s + u.cost.total, 0);
-							if (result.status === "done") {
-								admission.report(model.provider, { ok: true, usd });
-								return { result, tokens, usd, kind: undefined, reason: "", detail: "" };
-							}
-							const reason = (result as { reason?: string; detail?: unknown }).reason ?? "unanswered";
-							const detail = JSON.stringify((result as { detail?: unknown }).detail ?? "").slice(0, 400);
-							const kind = admission.report(model.provider, { ok: false, message: `${reason} ${detail}`, usd });
-							return { result, tokens, usd, kind, reason, detail };
-						},
-						runtime.signal,
-					),
+			const { result, tokens, usd, kind, reason, detail } = await withTaskLimit(runtime.taskId, spec.tier, () =>
+				admission.with(
+					model.provider,
+					async () => {
+						const conv = await runtime.conversation(conversationId, context);
+						if (!conv) throw new Error(`subagent conversation ${conversationId} missing`);
+						const sub = await conv.submit({ type: "input", content: spec.input, requestId }, context);
+						const result = await sub.wait(context);
+						const { tokens, usd } = await conversationUsage(runtime, conversationId, context);
+						if (result.status === "done") {
+							admission.report(model.provider, { ok: true, usd });
+							return { result, tokens, usd, kind: undefined, reason: "", detail: "" };
+						}
+						const reason = isRecord(result) && typeof result.reason === "string" ? result.reason : "unanswered";
+						const rawDetail = isRecord(result) && "detail" in result ? result.detail : "";
+						const detail = JSON.stringify(rawDetail ?? "").slice(0, 400);
+						const kind = admission.report(model.provider, { ok: false, message: `${reason} ${detail}`, usd });
+						return { result, tokens, usd, kind, reason, detail };
+					},
+					runtime.signal,
+				),
 			);
 			// a clean exit without the structured report is not a review: it counts as a failed attempt
 			if (result.status === "done" && binding.reported) {
@@ -218,8 +258,8 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 			}
 			if (kind === "rate_limit" || kind === "billing" || kind === "auth" || reason === "model_error") continue;
 			return { status: "failed", detail: `${model.provider}/${model.modelId}: ${reason} ${detail}` };
-		} catch (e) {
-			const msg = e instanceof Error ? e.message : String(e);
+		} catch (e: unknown) {
+			const msg = errorMessage(e);
 			if (runtime.signal.aborted) throw e;
 			// the circuit opened while this call queued, so the provider never ran: pick again without excluding it (pick
 			// reports the cooldown when nothing else is usable)
@@ -255,35 +295,30 @@ export async function ensureTaskConversation(
 	memoKey: string,
 	config: Parameters<typeof configure>[2],
 	context: Context,
-): Promise<number> {
-	return (
-		(await runtime.memo<number>(memoKey, context)) ??
-		(await runtime.memo<number>(
-			memoKey,
-			await commitValue(
-				runtime,
-				async (tx) => {
-					const conv = await tx.createConversation({ ownership: { kind: "task", taskId: runtime.taskId } });
-					await configure(tx, conv.id, config);
-					return conv.id as number;
-				},
-				context,
-			),
-			context,
-		))
+): Promise<ConversationId> {
+	const existing = await runtime.memo<number>(memoKey, context);
+	if (existing !== undefined) return existing as ConversationId;
+	const created = await commitValue(
+		runtime,
+		async (tx) => {
+			const conv = await tx.createConversation({ ownership: { kind: "task", taskId: runtime.taskId } });
+			await configure(tx, conv.id, config);
+			return conv.id;
+		},
+		context,
 	);
+	const winner = await runtime.memo<number>(memoKey, created, context);
+	return (winner ?? created) as ConversationId;
 }
 
 /** Tokens and list-price USD a conversation has used so far (cumulative). */
 export async function conversationUsage(
 	runtime: AnyRuntime,
-	conversationId: number,
+	conversationId: ConversationId,
 	context: Context,
 ): Promise<{ tokens: number; usd: number }> {
-	const usage = await runtime.snapshot(UsageDoc, conversationId as ConversationId, context);
-	const models = Object.values(
-		(usage?.models ?? {}) as Record<string, { totalTokens: number; cost: { total: number } }>,
-	);
+	const usage = await runtime.snapshot(UsageDoc, conversationId, context);
+	const models = Object.values(usage?.models ?? {});
 	return { tokens: models.reduce((s, m) => s + m.totalTokens, 0), usd: models.reduce((s, m) => s + m.cost.total, 0) };
 }
 
@@ -299,21 +334,21 @@ export async function conversationUsage(
  */
 export async function reportedTurn<T extends { status: string }>(
 	runtime: AnyRuntime,
-	provider: string,
-	conversationId: number,
+	provider: ProviderId,
+	conversationId: ConversationId,
 	requestId: string,
 	context: Context,
 	turn: () => Promise<T>,
 ): Promise<T> {
 	const { admission } = services();
 	const marker = `reported:${requestId}`;
-	const replayed = !!(await runtime.memo(marker, context));
+	const replayed = Boolean(await runtime.memo(marker, context));
 	let result: T;
 	try {
 		result = await turn();
-	} catch (e) {
+	} catch (e: unknown) {
 		if (!runtime.signal?.aborted && !replayed) {
-			admission.report(provider, { ok: false, message: e instanceof Error ? e.message : String(e) });
+			admission.report(provider, { ok: false, message: errorMessage(e) });
 			await runtime.memo(marker, true, context);
 		}
 		throw e;
@@ -322,10 +357,12 @@ export async function reportedTurn<T extends { status: string }>(
 	const { usd } = await conversationUsage(runtime, conversationId, context);
 	if (result.status === "done") admission.report(provider, { ok: true, usd });
 	else {
-		const r = result as { reason?: string; detail?: unknown };
+		const raw: unknown = result;
+		const reason = isRecord(raw) && typeof raw.reason === "string" ? raw.reason : "unanswered";
+		const detail = isRecord(raw) && "detail" in raw ? JSON.stringify(raw.detail ?? "").slice(0, 400) : "";
 		admission.report(provider, {
 			ok: false,
-			message: `${r.reason ?? "unanswered"} ${JSON.stringify(r.detail ?? "").slice(0, 400)}`,
+			message: `${reason} ${detail}`,
 			usd,
 		});
 	}
@@ -337,10 +374,9 @@ export async function reportedTurn<T extends { status: string }>(
  * Like `Promise.all`, but waits for every branch to settle before rethrowing the first error, so no sibling is still
  * using the worktree (or a model slot) when the phase ends, fails or goes to a durable sleep.
  */
-export async function settleAll<T extends readonly unknown[]>(
-	ps: readonly [...{ [K in keyof T]: Promise<T[K]> }],
-): Promise<T> {
-	const rs = await Promise.allSettled(ps);
+export async function settleAll<T extends readonly unknown[]>(ps: { [K in keyof T]: Promise<T[K]> }): Promise<T> {
+	const list: Promise<unknown>[] = [...ps];
+	const rs = await Promise.allSettled(list);
 	const bad = rs.find((r): r is PromiseRejectedResult => r.status === "rejected");
 	if (bad) throw bad.reason;
 	return rs.map((r) => (r as PromiseFulfilledResult<unknown>).value) as unknown as T;
@@ -361,7 +397,7 @@ export async function pool<T>(
 		for (let job = queue.shift(); job && !failed; job = queue.shift()) {
 			try {
 				await fn(job.item, job.i);
-			} catch (error) {
+			} catch (error: unknown) {
 				failed ??= { error };
 			}
 		}

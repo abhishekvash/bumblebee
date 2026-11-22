@@ -1,8 +1,12 @@
 /**
  * Webhook payload → normalized event. Pure: payload only, no API calls.
- * Permission checks for comment commands happen later, in the router's async pre-step (they need the API).
+ * Permission checks for comment commands happen later, in the webhook pre-step (they need the API).
  */
+import { z } from "zod";
+import { FORCE_LABEL } from "../config/constants.ts";
 import { type PrKey, prKey } from "../core/pr-key.ts";
+
+export { FORCE_LABEL };
 
 export type PrSnapshot = {
 	readonly installationId: number;
@@ -20,9 +24,6 @@ export type PrSnapshot = {
 	readonly body: string;
 };
 
-/** A writer adds this label to force a full AI review of a PR above the size ceiling; it lasts while the label stays. */
-export const FORCE_LABEL = "bumblebee:force-review";
-
 export type Command =
 	| { readonly kind: "review"; readonly full: boolean; readonly force?: boolean }
 	| { readonly kind: "waive"; readonly fp: string; readonly reason: string }
@@ -36,7 +37,7 @@ export type BbEvent =
 			readonly action: "opened" | "push" | "ready" | "reopened" | "base_changed" | "draft" | "edited_meta";
 			readonly snap: PrSnapshot;
 	  }
-	| { readonly type: "closed"; readonly snap: PrSnapshot; readonly merged: boolean; readonly mergeSha: string | null }
+	| { readonly type: "closed"; readonly snap: PrSnapshot; readonly merged: boolean }
 	| {
 			readonly type: "comment";
 			readonly installationId: number;
@@ -67,20 +68,96 @@ export type BbEvent =
 			readonly on: boolean;
 			readonly by: string;
 	  }
-	| { readonly type: "push_default"; readonly installationId: number; readonly repo: string; readonly sha: string }
 	| { readonly type: "ignore"; readonly reason: string };
 
-// App bots end in [bot]; the rest are exact legacy machine-user logins (a prefix would catch e.g. "renovate-fan")
+// App bots end in [bot]; the rest are exact machine-user logins (a prefix would catch e.g. "renovate-fan")
 const BOT_LOGINS = /\[bot\]$|^(dependabot|dependabot-preview|renovate|github-actions)$/i;
-export const isBotUser = (u: { login?: string; type?: string } | null | undefined): boolean =>
-	!!u && (u.type === "Bot" || BOT_LOGINS.test(u.login ?? ""));
+export const isBotUser = (
+	u: { login?: string | null | undefined; type?: string | null | undefined } | null | undefined,
+): boolean => Boolean(u) && (u?.type === "Bot" || BOT_LOGINS.test(u?.login ?? ""));
 
-// biome-ignore lint/suspicious/noExplicitAny: untyped GitHub webhook payloads
-type Json = Record<string, any>;
+// Non-strict webhook schemas (GitHub payloads include many extra fields and nullable user/body/external_id fields)
+const UserSchema = z
+	.object({
+		login: z.string().optional(),
+		type: z.string().optional(),
+	})
+	.nullable()
+	.optional();
 
-function snapshot(installationId: number, payload: Json): PrSnapshot {
-	const pr = payload.pull_request as Json;
-	const [owner, repo] = (payload.repository.full_name as string).split("/") as [string, string];
+const RepoFullNameSchema = z.string().refine((s) => {
+	const parts = s.split("/");
+	return parts.length === 2 && Boolean(parts[0]) && Boolean(parts[1]);
+}, "expected owner/repo");
+
+const RepoSchema = z.object({ full_name: RepoFullNameSchema });
+const InstallationEnvelope = z.object({
+	installation: z.object({ id: z.number() }).nullable().optional(),
+});
+
+const PullRequestPayload = z.object({
+	action: z.string(),
+	repository: RepoSchema,
+	sender: UserSchema,
+	label: z.object({ name: z.string().optional() }).nullable().optional(),
+	changes: z.object({ base: z.unknown().optional() }).optional(),
+	pull_request: z.object({
+		number: z.number(),
+		head: z.object({ sha: z.string() }),
+		base: z.object({ sha: z.string(), ref: z.string() }),
+		user: UserSchema,
+		draft: z.boolean().nullable().optional(),
+		merged: z.boolean().nullable().optional(),
+		title: z.string().nullable().optional(),
+		body: z.string().nullable().optional(),
+	}),
+});
+
+const IssueCommentPayload = z.object({
+	action: z.string(),
+	repository: RepoSchema,
+	issue: z.object({
+		number: z.number(),
+		pull_request: z.unknown().optional(),
+	}),
+	comment: z.object({
+		id: z.number(),
+		body: z.string().nullable().optional(),
+		user: UserSchema,
+	}),
+});
+
+const ReviewCommentPayload = z.object({
+	action: z.string(),
+	repository: RepoSchema,
+	pull_request: z.object({ number: z.number() }),
+	comment: z.object({
+		id: z.number(),
+		body: z.string().nullable().optional(),
+		user: UserSchema,
+		in_reply_to_id: z.number().nullable().optional(),
+	}),
+});
+
+const CheckRunPayload = z.object({
+	action: z.string(),
+	repository: RepoSchema,
+	check_run: z.object({
+		head_sha: z.string(),
+		external_id: z.string().nullable().optional(),
+		app: z.object({ id: z.number().optional() }).nullable().optional(),
+		pull_requests: z.array(z.object({ number: z.number() })).optional(),
+	}),
+});
+
+function splitRepo(fullName: string): [owner: string, repo: string] {
+	const [owner = "", repo = ""] = fullName.split("/");
+	return [owner, repo];
+}
+
+function snapshot(installationId: number, payload: z.infer<typeof PullRequestPayload>): PrSnapshot {
+	const pr = payload.pull_request;
+	const [owner, repo] = splitRepo(payload.repository.full_name);
 	return {
 		installationId,
 		pr: prKey(owner, repo, pr.number),
@@ -92,7 +169,7 @@ function snapshot(installationId: number, payload: Json): PrSnapshot {
 		baseRef: pr.base.ref,
 		author: pr.user?.login ?? "",
 		authorIsBot: isBotUser(pr.user),
-		draft: !!pr.draft,
+		draft: Boolean(pr.draft),
 		title: pr.title ?? "",
 		body: pr.body ?? "",
 	};
@@ -132,7 +209,7 @@ export function parseCommand(body: string, mention: string): Command | undefined
 	const [verb = "", ...args] = rest.split(/\s+/);
 	switch (verb.toLowerCase()) {
 		case "review":
-			// explicit command = full review (plan §7); `--force` also lifts the size ceiling, for this head only
+			// explicit command = full review; `--force` also lifts the size ceiling, for this head only
 			return args.some((a) => a.toLowerCase() === "--force")
 				? { kind: "review", full: true, force: true }
 				: { kind: "review", full: true };
@@ -151,15 +228,17 @@ export function parseCommand(body: string, mention: string): Command | undefined
 
 export function normalize(
 	name: string,
-	payload: Json,
+	payload: unknown,
 	opts: { mention: string; botLogin: string; appId?: number },
 ): BbEvent {
-	const installationId = payload.installation?.id as number | undefined;
+	const env = InstallationEnvelope.parse(payload);
+	const installationId = env.installation?.id;
 	if (installationId === undefined) return { type: "ignore", reason: "no installation" };
 	switch (name) {
 		case "pull_request": {
-			const snap = snapshot(installationId, payload);
-			switch (payload.action) {
+			const p = PullRequestPayload.parse(payload);
+			const snap = snapshot(installationId, p);
+			switch (p.action) {
 				case "opened":
 					return { type: "pr", action: snap.draft ? "draft" : "opened", snap };
 				case "synchronize":
@@ -171,57 +250,57 @@ export function normalize(
 				case "reopened":
 					return { type: "pr", action: snap.draft ? "draft" : "reopened", snap };
 				case "edited":
-					return payload.changes?.base
+					return p.changes?.base
 						? { type: "pr", action: "base_changed", snap }
 						: { type: "pr", action: "edited_meta", snap };
 				case "labeled":
 				case "unlabeled":
-					if (payload.label?.name !== FORCE_LABEL) return { type: "ignore", reason: `pull_request.${payload.action}` };
+					if (p.label?.name !== FORCE_LABEL) return { type: "ignore", reason: `pull_request.${p.action}` };
 					return {
 						type: "force_label",
 						installationId,
 						pr: snap.pr,
-						on: payload.action === "labeled",
-						by: payload.sender?.login ?? "",
+						on: p.action === "labeled",
+						by: p.sender?.login ?? "",
 					};
 				case "closed":
 					return {
 						type: "closed",
 						snap,
-						merged: !!payload.pull_request.merged,
-						mergeSha: payload.pull_request.merge_commit_sha ?? null,
+						merged: Boolean(p.pull_request.merged),
 					};
 				default:
-					return { type: "ignore", reason: `pull_request.${payload.action}` };
+					return { type: "ignore", reason: `pull_request.${p.action}` };
 			}
 		}
 		case "issue_comment": {
-			if (payload.action !== "created" || !payload.issue?.pull_request)
-				return { type: "ignore", reason: "not a PR comment" };
-			const author = payload.comment.user?.login ?? "";
+			const p = IssueCommentPayload.parse(payload);
+			if (p.action !== "created" || !p.issue.pull_request) return { type: "ignore", reason: "not a PR comment" };
+			const author = p.comment.user?.login ?? "";
 			if (author === opts.botLogin) return { type: "ignore", reason: "own comment" };
-			const command = parseCommand(payload.comment.body ?? "", opts.mention);
+			const command = parseCommand(p.comment.body ?? "", opts.mention);
 			if (!command) return { type: "ignore", reason: "not addressed" };
-			const [owner, repo] = (payload.repository.full_name as string).split("/") as [string, string];
+			const [owner, repo] = splitRepo(p.repository.full_name);
 			return {
 				type: "comment",
 				installationId,
-				pr: prKey(owner, repo, payload.issue.number),
-				commentId: payload.comment.id,
+				pr: prKey(owner, repo, p.issue.number),
+				commentId: p.comment.id,
 				author,
-				authorIsBot: isBotUser(payload.comment.user),
+				authorIsBot: isBotUser(p.comment.user),
 				command,
 				source: "issue",
 			};
 		}
 		case "pull_request_review_comment": {
-			if (payload.action !== "created") return { type: "ignore", reason: "not created" };
-			const author = payload.comment.user?.login ?? "";
+			const p = ReviewCommentPayload.parse(payload);
+			if (p.action !== "created") return { type: "ignore", reason: "not created" };
+			const author = p.comment.user?.login ?? "";
 			if (author === opts.botLogin) return { type: "ignore", reason: "own comment" };
-			const [owner, repo] = (payload.repository.full_name as string).split("/") as [string, string];
-			const pr = prKey(owner, repo, payload.pull_request.number);
-			const inReplyTo = payload.comment.in_reply_to_id as number | undefined;
-			const command = parseCommand(payload.comment.body ?? "", opts.mention);
+			const [owner, repo] = splitRepo(p.repository.full_name);
+			const pr = prKey(owner, repo, p.pull_request.number);
+			const inReplyTo = p.comment.in_reply_to_id ?? undefined;
+			const command = parseCommand(p.comment.body ?? "", opts.mention);
 			// explicit verbs (e.g. the `waive` our inline comments suggest) are commands even inside a thread;
 			// a free-form mention in a thread stays a conversational reply
 			if (command && (inReplyTo === undefined || command.kind !== "ask"))
@@ -229,9 +308,9 @@ export function normalize(
 					type: "comment",
 					installationId,
 					pr,
-					commentId: payload.comment.id,
+					commentId: p.comment.id,
 					author,
-					authorIsBot: isBotUser(payload.comment.user),
+					authorIsBot: isBotUser(p.comment.user),
 					command,
 					source: "review",
 				};
@@ -240,37 +319,32 @@ export function normalize(
 				type: "thread_reply",
 				installationId,
 				pr,
-				commentId: payload.comment.id,
+				commentId: p.comment.id,
 				inReplyTo,
 				author,
-				authorIsBot: isBotUser(payload.comment.user),
-				body: payload.comment.body ?? "",
+				authorIsBot: isBotUser(p.comment.user),
+				body: p.comment.body ?? "",
 			};
 		}
 		case "check_run": {
-			if (payload.action !== "rerequested") return { type: "ignore", reason: `check_run.${payload.action}` };
-			if (opts.appId !== undefined && payload.check_run.app?.id !== opts.appId)
+			const p = CheckRunPayload.parse(payload);
+			if (p.action !== "rerequested") return { type: "ignore", reason: `check_run.${p.action}` };
+			if (opts.appId !== undefined && p.check_run.app?.id !== opts.appId)
 				return { type: "ignore", reason: "other app" };
-			const [owner, repo] = (payload.repository.full_name as string).split("/") as [string, string];
+			const [owner, repo] = splitRepo(p.repository.full_name);
 			// our external_id starts with the PR key (`owner/repo#n:...`): it identifies the PR even for fork heads
 			// (no `pull_requests`) and when several PRs share the head
-			const ext = /^([^/:#]+)\/([^/:#]+)#(\d+):/.exec((payload.check_run.external_id as string | null) ?? "");
+			const ext = /^([^/:#]+)\/([^/:#]+)#(\d+):/.exec(p.check_run.external_id ?? "");
 			const fromExt =
 				ext && `${ext[1]}/${ext[2]}`.toLowerCase() === `${owner}/${repo}`.toLowerCase() ? Number(ext[3]) : undefined;
-			const number = fromExt ?? (payload.check_run.pull_requests?.[0]?.number as number | undefined);
+			const number = fromExt ?? p.check_run.pull_requests?.[0]?.number;
 			if (number === undefined) return { type: "ignore", reason: "check run without PR" };
 			return {
 				type: "rerequested",
 				installationId,
 				pr: prKey(owner, repo, number),
-				headSha: payload.check_run.head_sha,
+				headSha: p.check_run.head_sha,
 			};
-		}
-		case "push": {
-			const ref = payload.ref as string;
-			const def = `refs/heads/${payload.repository.default_branch}`;
-			if (ref !== def || payload.deleted) return { type: "ignore", reason: "not default branch" };
-			return { type: "push_default", installationId, repo: payload.repository.full_name, sha: payload.after };
 		}
 		default:
 			return { type: "ignore", reason: `event ${name}` };

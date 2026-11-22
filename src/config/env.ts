@@ -1,51 +1,227 @@
+/**
+ * Single Zod-validated source of truth for all environment variables.
+ * Every other module in `src/` reads from `Config` (or the narrow non-server helpers below) instead of `process.env`.
+ */
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { z } from "zod";
+import {
+	EMBED_DEFAULTS,
+	LOG_LEVELS,
+	type LogLevel,
+	MODEL_DEFAULTS,
+	PIPELINE_DEFAULTS,
+	PROVIDER_IDS,
+	type ProviderId,
+	SERVER_DEFAULTS,
+	THINKING_LEVELS,
+	TOOL_USER_DEFAULTS,
+} from "./constants.ts";
 
 /** Reads `NAME`, or the contents of the file at `NAME_FILE` (Docker secrets). */
-function secret(env: NodeJS.ProcessEnv, name: string): string | undefined {
-	const file = env[`${name}_FILE`];
+function readSecret(env: NodeJS.ProcessEnv, name: string): string | undefined {
+	const file = env[`${name}_FILE`]?.trim();
 	if (file) return readFileSync(file, "utf8").trim();
-	return env[name];
+	const raw = env[name]?.trim();
+	return raw ? raw : undefined;
 }
 
-const PAUSE_ON = new Set(["1", "true", "yes", "on"]);
-const PAUSE_OFF = new Set(["0", "false", "no", "off"]);
+/** Map empty/whitespace strings to undefined so `z.coerce.number()` never silently coerces `""` into `0`. */
+const nonEmpty = <T extends z.ZodTypeAny>(schema: T) =>
+	z.preprocess((v) => (typeof v === "string" && v.trim() === "" ? undefined : v), schema);
 
-const Env = z.object({
-	BB_DATA_DIR: z.string().default("/data"),
-	BB_PORT: z.coerce.number().int().default(3000),
-	BB_HOST: z.string().default("0.0.0.0"),
-	BB_LOG_LEVEL: z.enum(["trace", "debug", "info", "warn", "error", "silent"]).default("info"),
-	BB_MAX_REVIEWS: z.coerce.number().int().min(1).default(4),
-	BB_DEBOUNCE_MS: z.coerce.number().int().min(0).default(60_000),
-	BB_RECONCILE_MS: z.coerce
-		.number()
-		.int()
-		.min(60_000)
-		.default(15 * 60_000),
-	// the kill switch: a typo must fail startup, not silently leave reviews running
-	BB_PAUSED: z
+const optionalString = () =>
+	z.preprocess((v) => (typeof v === "string" && v.trim() === "" ? undefined : v), z.string().optional());
+
+const strictInt = (opts: { min: number; def: number; zeroOff?: boolean }) =>
+	nonEmpty(
+		z.coerce
+			.number()
+			.int()
+			.refine((n) => (opts.zeroOff && n === 0) || n >= opts.min, {
+				message: opts.zeroOff ? `must be 0 or >= ${opts.min}` : `must be >= ${opts.min}`,
+			})
+			.default(opts.def),
+	);
+
+const optionalStrictInt = (min: number) => nonEmpty(z.coerce.number().int().min(min).optional());
+
+const BOOL_ON = new Set(["1", "true", "yes", "on"]);
+const BOOL_OFF = new Set(["0", "false", "no", "off"]);
+
+const strictBool = (name: string, def: boolean) =>
+	z
 		.string()
 		.optional()
 		.transform((v, ctx) => {
 			const s = v?.trim().toLowerCase();
-			if (!s || PAUSE_OFF.has(s)) return false;
-			if (PAUSE_ON.has(s)) return true;
-			ctx.addIssue({ code: "custom", message: "BB_PAUSED must be 1/true/yes/on or 0/false/no/off" });
+			if (!s) return def;
+			if (BOOL_OFF.has(s)) return false;
+			if (BOOL_ON.has(s)) return true;
+			ctx.addIssue({ code: "custom", message: `${name} must be 1/true/yes/on or 0/false/no/off` });
 			return z.NEVER;
-		}),
-	BB_BOT_LOGIN: z
-		.string()
-		.default("bumblebee[bot]")
-		.refine((v) => v !== "*", 'BB_BOT_LOGIN cannot be "*"'),
-	BB_COMMAND: z.string().default("@bumblebee"),
-	GITHUB_APP_ID: z.string().optional(),
-	GITHUB_PRIVATE_KEY: z.string().optional(),
-	GITHUB_WEBHOOK_SECRET: z.string().optional(),
-	TYPESAFE_API_KEY: z.string().optional(),
+		});
+
+const ToolUserEnvSchema = z.object({
+	BB_TOOL_RUNAS: optionalString(),
+	BB_TOOL_UID: strictInt({ min: 0, def: TOOL_USER_DEFAULTS.uid }),
+	BB_TOOL_GID: strictInt({ min: 0, def: TOOL_USER_DEFAULTS.gid }),
+	BB_TOOL_HOME: nonEmpty(z.string().default(TOOL_USER_DEFAULTS.home)),
 });
 
-export type Config = z.infer<typeof Env> & {
+const ProviderEnum = z.enum(PROVIDER_IDS);
+const ThinkingEnum = z.enum(THINKING_LEVELS);
+
+const DisabledProvidersSchema = z
+	.string()
+	.optional()
+	.transform((v, ctx): readonly ProviderId[] => {
+		const raw = (v ?? "")
+			.split(",")
+			.map((s) => s.trim())
+			.filter(Boolean);
+		const out: ProviderId[] = [];
+		for (const p of raw) {
+			const parsed = ProviderEnum.safeParse(p);
+			if (!parsed.success) {
+				ctx.addIssue({ code: "custom", message: `BB_DISABLE_PROVIDERS contains unknown provider "${p}"` });
+				return z.NEVER;
+			}
+			out.push(parsed.data);
+		}
+		return out;
+	});
+
+const EnvSchema = z.object({
+	BB_DATA_DIR: nonEmpty(z.string().default(SERVER_DEFAULTS.dataDir)),
+	BB_PORT: strictInt({ min: 1, def: SERVER_DEFAULTS.port }),
+	BB_HOST: nonEmpty(z.string().default(SERVER_DEFAULTS.host)),
+	BB_LOG_LEVEL: nonEmpty(z.enum(LOG_LEVELS).default(SERVER_DEFAULTS.logLevel)),
+	BB_MAX_REVIEWS: strictInt({ min: 1, def: SERVER_DEFAULTS.maxReviews }),
+	BB_DEBOUNCE_MS: strictInt({ min: 0, def: SERVER_DEFAULTS.debounceMs }),
+	BB_RECONCILE_MS: strictInt({ min: SERVER_DEFAULTS.minReconcileMs, def: SERVER_DEFAULTS.reconcileMs }),
+	// the kill switch: a typo must fail startup, not silently leave reviews running
+	BB_PAUSED: strictBool("BB_PAUSED", false),
+	BB_DEBOUNCE_ALL: strictBool("BB_DEBOUNCE_ALL", false),
+	BB_CODEMODE: strictBool("BB_CODEMODE", true),
+	BB_DEBUG_REPORT: strictBool("BB_DEBUG_REPORT", false),
+	BB_BOT_LOGIN: nonEmpty(
+		z
+			.string()
+			.default(SERVER_DEFAULTS.botLogin)
+			.refine((v) => v !== "*", 'BB_BOT_LOGIN cannot be "*"'),
+	),
+	BB_COMMAND: nonEmpty(z.string().default(SERVER_DEFAULTS.command)),
+	BB_CREDENTIALS: optionalString(),
+	BB_TOOLS_DIR: optionalString(),
+	BB_OCR_HOME: optionalString(),
+
+	// GitHub App + classifier + external keys
+	GITHUB_APP_ID: optionalString(),
+	GITHUB_PRIVATE_KEY: optionalString(),
+	GITHUB_WEBHOOK_SECRET: optionalString(),
+	TYPESAFE_API_KEY: optionalString(),
+	TYPESAFE_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.typesafeModel)),
+	TYPESAFE_BASE_URL: optionalString(),
+	OPENAI_API_KEY: optionalString(),
+	OPENAI_RESPONSES_API_KEY: optionalString(),
+	// empty string explicitly disables the extra header; only undefined uses the default
+	OCR_LLM_EXTRA_HEADERS: z.string().default(PIPELINE_DEFAULTS.ocrExtraHeaders),
+
+	// Models & providers
+	BB_OPUS_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.opusModel)),
+	BB_SOL_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.solModel)),
+	BB_ASTRA_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.astraModel)),
+	BB_DESIGN_PROVIDER: nonEmpty(ProviderEnum.default(MODEL_DEFAULTS.designProvider)),
+	BB_DESIGN_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.designModel)),
+	BB_DESIGN_EFFORT: nonEmpty(ThinkingEnum.default(MODEL_DEFAULTS.designEffort)),
+	BB_OCR_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.ocrModel)),
+	BB_OCR_EFFORT: nonEmpty(ThinkingEnum.default(MODEL_DEFAULTS.ocrEffort)),
+	BB_DISABLE_PROVIDERS: DisabledProvidersSchema,
+
+	// Embeddings index
+	BB_EMBED_MODEL: nonEmpty(z.string().default(EMBED_DEFAULTS.model)),
+	BB_EMBED_DIMS: strictInt({ min: 1, def: EMBED_DEFAULTS.dims }),
+	BB_INDEX_MAX_CHUNKS: strictInt({ min: 1, def: EMBED_DEFAULTS.maxChunks }),
+	BB_EMBED_CACHE_MAX_BYTES: strictInt({ min: 1, def: EMBED_DEFAULTS.cacheMaxBytes }),
+
+	// Pipeline tunables
+	BB_PLAN_CHARS: strictInt({ min: PIPELINE_DEFAULTS.minPlanChars, def: PIPELINE_DEFAULTS.planChars }),
+	BB_NUDGE_UNITS: strictInt({ min: 1, def: PIPELINE_DEFAULTS.nudgeUnits, zeroOff: true }),
+	BB_MAX_UNITS: strictInt({ min: 1, def: PIPELINE_DEFAULTS.maxUnits, zeroOff: true }),
+	BB_HUNT_PARALLEL: strictInt({ min: 1, def: PIPELINE_DEFAULTS.huntParallel }),
+	BB_DESIGN_PARALLEL: strictInt({ min: 1, def: PIPELINE_DEFAULTS.designParallel }),
+	BB_CHECK_PARALLEL: strictInt({ min: 1, def: PIPELINE_DEFAULTS.checkParallel }),
+	BB_OCR_CONCURRENCY: optionalStrictInt(1),
+	BB_OCR_TIMEOUT_MIN: optionalStrictInt(0),
+});
+
+export type ToolUserConfig = {
+	readonly runas?: string;
+	readonly uid: number;
+	readonly gid: number;
+	readonly home: string;
+};
+
+export type ModelConfig = {
+	readonly opusModel: string;
+	readonly solModel: string;
+	readonly astraModel: string;
+	readonly designProvider: ProviderId;
+	readonly designModel: string;
+	readonly designEffort: (typeof THINKING_LEVELS)[number];
+	readonly ocrModel: string;
+	readonly ocrEffort: (typeof THINKING_LEVELS)[number];
+	readonly disabledProviders: readonly ProviderId[];
+	readonly typesafeModel: string;
+	readonly typesafeBaseUrl?: string;
+};
+
+export type EmbedConfig = {
+	readonly model: string;
+	readonly dims: number;
+	readonly maxChunks: number;
+	readonly cacheMaxBytes: number;
+	readonly apiKey?: string;
+};
+
+export type PipelineConfig = {
+	readonly planChars: number;
+	readonly nudgeUnits: number;
+	readonly maxUnits: number;
+	readonly huntParallel: number;
+	readonly designParallel: number;
+	readonly checkParallel: number;
+	readonly ocrConcurrency: number;
+	readonly ocrTimeoutMin?: number;
+	readonly ocrHome?: string;
+	readonly ocrApiKey?: string;
+	readonly ocrExtraHeaders: string;
+	readonly codemode: boolean;
+	readonly debugReport: boolean;
+	readonly debounceAll: boolean;
+};
+
+export type Config = {
+	readonly BB_DATA_DIR: string;
+	readonly BB_PORT: number;
+	readonly BB_HOST: string;
+	readonly BB_LOG_LEVEL: LogLevel;
+	readonly BB_MAX_REVIEWS: number;
+	readonly BB_DEBOUNCE_MS: number;
+	readonly BB_RECONCILE_MS: number;
+	readonly BB_PAUSED: boolean;
+	readonly BB_BOT_LOGIN: string;
+	readonly BB_COMMAND: string;
+	readonly GITHUB_APP_ID?: string;
+	readonly GITHUB_PRIVATE_KEY?: string;
+	readonly GITHUB_WEBHOOK_SECRET?: string;
+	readonly TYPESAFE_API_KEY?: string;
+	readonly toolsDir?: string;
+	readonly secretFiles: readonly string[];
+	readonly models: ModelConfig;
+	readonly embed: EmbedConfig;
+	readonly pipeline: PipelineConfig;
 	readonly paths: {
 		readonly db: string;
 		readonly mirrors: string;
@@ -54,30 +230,112 @@ export type Config = z.infer<typeof Env> & {
 		readonly credentials: string;
 		readonly index: string;
 		readonly atlas: string;
+		readonly run: string;
+		readonly lockDb: string;
 		readonly adminSocket: string;
+		readonly loginSocket: string;
+		readonly osvDb: string;
+		readonly jevCache: string;
 	};
 };
 
+export function toolUserEnv(env: NodeJS.ProcessEnv = process.env): ToolUserConfig {
+	const parsed = ToolUserEnvSchema.parse(env);
+	return {
+		...(parsed.BB_TOOL_RUNAS ? { runas: parsed.BB_TOOL_RUNAS } : {}),
+		uid: parsed.BB_TOOL_UID,
+		gid: parsed.BB_TOOL_GID,
+		home: parsed.BB_TOOL_HOME,
+	};
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-	const parsed = Env.parse({
+	const parsed = EnvSchema.parse({
 		...env,
-		GITHUB_PRIVATE_KEY: secret(env, "GITHUB_PRIVATE_KEY"),
-		GITHUB_WEBHOOK_SECRET: secret(env, "GITHUB_WEBHOOK_SECRET"),
-		TYPESAFE_API_KEY: secret(env, "TYPESAFE_API_KEY"),
+		GITHUB_PRIVATE_KEY: readSecret(env, "GITHUB_PRIVATE_KEY"),
+		GITHUB_WEBHOOK_SECRET: readSecret(env, "GITHUB_WEBHOOK_SECRET"),
+		TYPESAFE_API_KEY: readSecret(env, "TYPESAFE_API_KEY"),
 	});
 	const d = parsed.BB_DATA_DIR;
+	const run = join(d, "run");
+	const secretFiles = [
+		env.GITHUB_PRIVATE_KEY_FILE?.trim(),
+		env.GITHUB_WEBHOOK_SECRET_FILE?.trim(),
+		env.TYPESAFE_API_KEY_FILE?.trim(),
+	].filter((f): f is string => Boolean(f));
+
 	return {
-		...parsed,
+		BB_DATA_DIR: d,
+		BB_PORT: parsed.BB_PORT,
+		BB_HOST: parsed.BB_HOST,
+		BB_LOG_LEVEL: parsed.BB_LOG_LEVEL,
+		BB_MAX_REVIEWS: parsed.BB_MAX_REVIEWS,
+		BB_DEBOUNCE_MS: parsed.BB_DEBOUNCE_MS,
+		BB_RECONCILE_MS: parsed.BB_RECONCILE_MS,
+		BB_PAUSED: parsed.BB_PAUSED,
+		BB_BOT_LOGIN: parsed.BB_BOT_LOGIN,
+		BB_COMMAND: parsed.BB_COMMAND,
+		...(parsed.GITHUB_APP_ID ? { GITHUB_APP_ID: parsed.GITHUB_APP_ID } : {}),
+		...(parsed.GITHUB_PRIVATE_KEY ? { GITHUB_PRIVATE_KEY: parsed.GITHUB_PRIVATE_KEY } : {}),
+		...(parsed.GITHUB_WEBHOOK_SECRET ? { GITHUB_WEBHOOK_SECRET: parsed.GITHUB_WEBHOOK_SECRET } : {}),
+		...(parsed.TYPESAFE_API_KEY ? { TYPESAFE_API_KEY: parsed.TYPESAFE_API_KEY } : {}),
+		...(parsed.BB_TOOLS_DIR ? { toolsDir: parsed.BB_TOOLS_DIR } : {}),
+		secretFiles,
+		models: {
+			opusModel: parsed.BB_OPUS_MODEL,
+			solModel: parsed.BB_SOL_MODEL,
+			astraModel: parsed.BB_ASTRA_MODEL,
+			designProvider: parsed.BB_DESIGN_PROVIDER,
+			designModel: parsed.BB_DESIGN_MODEL,
+			designEffort: parsed.BB_DESIGN_EFFORT,
+			ocrModel: parsed.BB_OCR_MODEL,
+			ocrEffort: parsed.BB_OCR_EFFORT,
+			disabledProviders: parsed.BB_DISABLE_PROVIDERS,
+			typesafeModel: parsed.TYPESAFE_MODEL,
+			...(parsed.TYPESAFE_BASE_URL ? { typesafeBaseUrl: parsed.TYPESAFE_BASE_URL } : {}),
+		},
+		embed: {
+			model: parsed.BB_EMBED_MODEL,
+			dims: parsed.BB_EMBED_DIMS,
+			maxChunks: parsed.BB_INDEX_MAX_CHUNKS,
+			cacheMaxBytes: parsed.BB_EMBED_CACHE_MAX_BYTES,
+			...(parsed.OPENAI_API_KEY ? { apiKey: parsed.OPENAI_API_KEY } : {}),
+		},
+		pipeline: {
+			planChars: parsed.BB_PLAN_CHARS,
+			nudgeUnits: parsed.BB_NUDGE_UNITS,
+			maxUnits: parsed.BB_MAX_UNITS,
+			huntParallel: parsed.BB_HUNT_PARALLEL,
+			designParallel: parsed.BB_DESIGN_PARALLEL,
+			checkParallel: parsed.BB_CHECK_PARALLEL,
+			ocrConcurrency:
+				parsed.BB_OCR_CONCURRENCY ??
+				(parsed.OPENAI_RESPONSES_API_KEY
+					? PIPELINE_DEFAULTS.ocrConcurrencyApi
+					: PIPELINE_DEFAULTS.ocrConcurrencySubscription),
+			...(parsed.BB_OCR_TIMEOUT_MIN !== undefined ? { ocrTimeoutMin: parsed.BB_OCR_TIMEOUT_MIN } : {}),
+			...(parsed.BB_OCR_HOME ? { ocrHome: parsed.BB_OCR_HOME } : {}),
+			...(parsed.OPENAI_RESPONSES_API_KEY ? { ocrApiKey: parsed.OPENAI_RESPONSES_API_KEY } : {}),
+			ocrExtraHeaders: parsed.OCR_LLM_EXTRA_HEADERS,
+			codemode: parsed.BB_CODEMODE,
+			debugReport: parsed.BB_DEBUG_REPORT,
+			debounceAll: parsed.BB_DEBOUNCE_ALL,
+		},
 		paths: {
-			db: `${d}/bumblebee.sqlite`,
-			mirrors: `${d}/mirrors`,
-			worktrees: `${d}/worktrees`,
-			auth: `${d}/auth`,
+			db: join(d, "bumblebee.sqlite"),
+			mirrors: join(d, "mirrors"),
+			worktrees: join(d, "worktrees"),
+			auth: join(d, "auth"),
 			// BB_CREDENTIALS points dev tools at an existing pi auth file (used in place, never copied)
-			credentials: env.BB_CREDENTIALS ?? `${d}/auth/pi-auth.json`,
-			index: `${d}/index`,
-			atlas: `${d}/atlas`,
-			adminSocket: `${d}/run/admin.sock`,
+			credentials: parsed.BB_CREDENTIALS ?? join(d, "auth", "pi-auth.json"),
+			index: join(d, "index"),
+			atlas: join(d, "atlas"),
+			run,
+			lockDb: join(run, "server.lock.db"),
+			adminSocket: join(run, "admin.sock"),
+			loginSocket: join(run, "login.sock"),
+			osvDb: join(d, "osv-db"),
+			jevCache: join(d, "jev-cache"),
 		},
 	};
 }
@@ -89,4 +347,35 @@ export function requireGitHub(config: Config): { appId: string; privateKey: stri
 		throw new Error("GITHUB_APP_ID, GITHUB_PRIVATE_KEY(_FILE) and GITHUB_WEBHOOK_SECRET(_FILE) are required");
 	}
 	return { appId, privateKey, webhookSecret };
+}
+
+/** Lightweight socket paths for the CLI (must not read server secret files or validate unrelated server settings). */
+export function cliPaths(env: NodeJS.ProcessEnv = process.env): { adminSocket: string; loginSocket: string } {
+	const dataDir = env.BB_DATA_DIR?.trim() || SERVER_DEFAULTS.dataDir;
+	const run = join(dataDir, "run");
+	return { adminSocket: join(run, "admin.sock"), loginSocket: join(run, "login.sock") };
+}
+
+/** Import-time logger level; never throws so startup errors still flow through `main.ts`'s catch handler. */
+export function initialLogLevel(env: NodeJS.ProcessEnv = process.env): LogLevel {
+	const parsed = z.enum(LOG_LEVELS).safeParse(env.BB_LOG_LEVEL?.trim());
+	return parsed.success ? parsed.data : SERVER_DEFAULTS.logLevel;
+}
+
+/** Host PATH/HOME for scrubbed child processes (intentionally kept out of `Config` so test configs don't blank PATH). */
+export function hostProcessEnv(env: NodeJS.ProcessEnv = process.env): {
+	readonly path: string;
+	readonly sanitizedPath: string;
+	readonly home: string;
+} {
+	const rawPath = env.PATH ?? "";
+	const sanitizedPath = rawPath
+		.split(":")
+		.filter((d) => d.startsWith("/"))
+		.join(":");
+	return {
+		path: rawPath || "/usr/bin:/bin",
+		sanitizedPath: sanitizedPath || "/usr/local/bin:/usr/bin:/bin",
+		home: env.HOME ?? "/tmp",
+	};
 }

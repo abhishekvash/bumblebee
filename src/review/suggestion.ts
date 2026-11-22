@@ -21,7 +21,7 @@ const IMPERATIVE =
 	/^\s*(?:Replace|Use|Add|Remove|Change|Move|Wrap|Call|Consider|Instead|Ensure|Make|Keep|Set|Delete|Pass|Return|Check)\s+[a-z`"']/;
 const CODE_PUNCT = /[;{}()[\]=<>:]/;
 
-const indentOf = (l: string) => /^\s*/.exec(l)![0];
+const indentOf = (l: string) => /^\s*/.exec(l)?.[0] ?? "";
 const lastNonEmpty = (ls: readonly string[]) => [...ls].reverse().find((l) => l.trim() !== "");
 
 /**

@@ -71,7 +71,7 @@ COPY tsconfig.json ./
 COPY vendor ./vendor
 RUN npx tsc -p vendor/pi-claude-code/tsconfig.json && cp vendor/pi-claude-code/src/inert-mcp.mjs vendor/pi-claude-code/dist/
 
-# ─── prod deps: runtime ships only production dependencies (no TypeScript/Biome/types/pino-pretty) ───
+# ─── prod deps: runtime ships only production dependencies (no TypeScript/oxlint/oxfmt/types/pino-pretty) ───
 FROM node:${NODE_VERSION}-bookworm-slim AS prod-deps
 RUN corepack enable
 WORKDIR /app

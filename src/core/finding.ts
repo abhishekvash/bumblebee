@@ -3,6 +3,44 @@ import { createHash } from "node:crypto";
 export type Severity = "critical" | "high" | "medium" | "low" | "info";
 export const SEVERITY_RANK: Record<Severity, number> = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
 
+export type VerifyStatus = "confirmed" | "refuted" | "unverified";
+export type FindingPlacement = "inline" | "summary" | "merged";
+export type FindingReach = "normal" | "specific" | "unusual";
+export type FindingImpact = "security" | "data_loss" | "broken" | "degraded" | "cosmetic";
+
+/** Typed metadata carried alongside findings across scanners, funnel stages, and presentation. */
+export type FindingMeta = {
+	readonly fpTitle?: string;
+	readonly verify?: VerifyStatus;
+	readonly reach?: FindingReach;
+	readonly impact?: FindingImpact;
+	readonly refutation?: string;
+	readonly duplicateOf?: string;
+	readonly trigger?: string;
+	readonly unanswered?: boolean;
+	readonly refutedAt?: string;
+	readonly verifierTitle?: boolean;
+	readonly quote?: string;
+	readonly alsoFoundBy?: string;
+	readonly agreedBy?: readonly string[];
+	readonly area?: string;
+	readonly areaId?: number;
+	readonly placement?: FindingPlacement;
+	readonly mergedInto?: string;
+	readonly rank?: number;
+	readonly preexisting?: boolean;
+	readonly blocking?: boolean;
+	readonly confidence?: string | null;
+	readonly commit?: string;
+	readonly ids?: readonly string[];
+	readonly aliases?: readonly string[];
+	readonly cvss?: number | null;
+	readonly severityKnown?: boolean;
+	readonly malicious?: boolean;
+	readonly ecosystem?: string;
+	readonly ocrSeverity?: string | null;
+};
+
 /** Where a finding came from. Deterministic origins can block; AI origins never do. */
 export type Origin =
 	| { readonly kind: "scanner"; readonly tool: string }
@@ -28,8 +66,8 @@ export type Finding = {
 	readonly anchorText?: string;
 	/** Whether a policy says this finding blocks (deterministic only; computed by the scanner policy). */
 	readonly blocking?: boolean;
-	/** Extra JSON for summaries (CVE ids, CVSS, links). Never contains raw secret values. */
-	readonly meta?: Record<string, unknown>;
+	/** Structured metadata for funnel stages, policies, and summaries. Never contains raw secret values. */
+	readonly meta?: FindingMeta;
 };
 
 export function isDeterministic(f: Finding): boolean {
@@ -70,7 +108,7 @@ export function fingerprint(f: Finding): string {
 	const canon = deterministic ? collapse : normalize;
 	const anchor = f.anchorText !== undefined ? canon(f.anchorText) : `L${f.startLine}`;
 	// fpTitle: the title before the Opus pass rewrote it, so a rewrite doesn't change identity
-	const title = typeof f.meta?.fpTitle === "string" ? f.meta.fpTitle : f.title;
+	const title = f.meta?.fpTitle ?? f.title;
 	const extra = deterministic ? "" : normalize(title);
 	return createHash("sha256")
 		.update([originKey(f.origin), f.rule, f.path, anchor, extra].join("\u0000"))

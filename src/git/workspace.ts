@@ -7,6 +7,9 @@ import { execFile } from "node:child_process";
 import { existsSync, promises as fs, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { hostProcessEnv } from "../config/env.ts";
+import { errorCode, errorMessage, isRecord } from "../core/errors.ts";
+import { KeyedQueue } from "../core/keyed-queue.ts";
 import { redactSecrets } from "../core/redact.ts";
 import { removeTree } from "../tooluser.ts";
 
@@ -24,6 +27,7 @@ export async function git(
 	args: readonly string[],
 	opts: { token?: string; url?: string; signal?: AbortSignal } = {},
 ): Promise<string> {
+	const host = hostProcessEnv();
 	const auth: Record<string, string> = opts.token
 		? {
 				GIT_CONFIG_COUNT: "1",
@@ -42,12 +46,8 @@ export async function git(
 				...(opts.signal ? { signal: opts.signal } : {}),
 				env: {
 					// absolute entries only (git runs with a checkout or mirror as cwd)
-					PATH:
-						(process.env.PATH ?? "")
-							.split(":")
-							.filter((d) => d.startsWith("/"))
-							.join(":") || "/usr/bin:/bin",
-					HOME: process.env.HOME ?? "/tmp",
+					PATH: host.sanitizedPath,
+					HOME: host.home,
 					GIT_TERMINAL_PROMPT: "0",
 					GIT_CONFIG_NOSYSTEM: "1",
 					GIT_CONFIG_GLOBAL: "/dev/null",
@@ -57,10 +57,10 @@ export async function git(
 			},
 		);
 		return stdout;
-	} catch (e) {
-		const err = e as Error & { code?: unknown; stderr?: string };
-		const safe = new Error(redactSecrets(err.message ?? String(e)));
-		Object.assign(safe, { code: err.code, stderr: redactSecrets(String(err.stderr ?? "")) });
+	} catch (e: unknown) {
+		const safe = new Error(redactSecrets(errorMessage(e)));
+		const stderr = isRecord(e) && typeof e.stderr === "string" ? e.stderr : "";
+		Object.assign(safe, { code: errorCode(e), stderr: redactSecrets(stderr) });
 		throw safe;
 	}
 }
@@ -78,7 +78,7 @@ const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]/g, "_");
 export class Workspace {
 	readonly #mirrors: string;
 	readonly #worktrees: string;
-	readonly #locks = new Map<string, Promise<unknown>>();
+	readonly #locks = new KeyedQueue();
 	constructor(mirrors: string, worktrees: string) {
 		// absolute: `worktree add` resolves relative paths against the mirror (git's cwd), fs calls against ours
 		this.#mirrors = resolve(mirrors);
@@ -97,16 +97,9 @@ export class Workspace {
 	}
 
 	/** Create or refresh the bare mirror; fetch the PR head and base refs. Idempotent; serialized per mirror. */
-	async fetch(fullName: string, cloneUrl: string, token: string | undefined, refs: readonly string[]): Promise<string> {
+	fetch(fullName: string, cloneUrl: string, token: string | undefined, refs: readonly string[]): Promise<string> {
 		const mirror = this.mirrorPath(fullName);
-		const prev = this.#locks.get(mirror) ?? Promise.resolve();
-		const next = prev.catch(() => undefined).then(() => this.#fetch(mirror, cloneUrl, token, refs));
-		const tail = next.catch(() => undefined);
-		this.#locks.set(mirror, tail);
-		void tail.then(() => {
-			if (this.#locks.get(mirror) === tail) this.#locks.delete(mirror);
-		});
-		return next;
+		return this.#locks.run(mirror, () => this.#fetch(mirror, cloneUrl, token, refs));
 	}
 
 	async #fetch(mirror: string, cloneUrl: string, token: string | undefined, refs: readonly string[]): Promise<string> {
@@ -117,7 +110,10 @@ export class Workspace {
 		await git(mirror, ["config", "gc.auto", "0"]);
 		await retireConflictingRefs(mirror, refs);
 		// fetch the current URL directly (not the stored remote) with the header scoped to it
-		await git(mirror, ["fetch", "-q", "--no-tags", "--prune", cloneUrl, ...refs], { token, url: cloneUrl });
+		await git(mirror, ["fetch", "-q", "--no-tags", "--prune", cloneUrl, ...refs], {
+			...(token !== undefined ? { token } : {}),
+			url: cloneUrl,
+		});
 		return mirror;
 	}
 
@@ -171,7 +167,7 @@ export class Workspace {
  * conflict with a destination before fetching.
  */
 async function retireConflictingRefs(mirror: string, refs: readonly string[]): Promise<void> {
-	const dsts = refs.map((r) => r.split(":")[1]).filter((d): d is string => !!d);
+	const dsts = refs.map((r) => r.split(":")[1]).filter((d): d is string => Boolean(d));
 	if (dsts.length === 0) return;
 	const have = (await git(mirror, ["for-each-ref", "--format=%(refname)", "refs/bb/"])).split("\n").filter(Boolean);
 	for (const ref of have)

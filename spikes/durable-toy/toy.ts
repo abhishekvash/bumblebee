@@ -17,6 +17,7 @@ import {
 	type Tx,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import type { AnyRuntime } from "../../src/durable/util.ts";
 
 // ─── Docs ────────────────────────────────────────────────────────────────
 
@@ -83,7 +84,7 @@ export function ghList(): { marker: string; pr: string; sha: string }[] {
 	return readFileSync(GH_FILE, "utf8")
 		.split("\n")
 		.filter(Boolean)
-		.map((l) => JSON.parse(l));
+		.map((l) => JSON.parse(l) as { marker: string; pr: string; sha: string });
 }
 function ghPost(item: { marker: string; pr: string; sha: string }): string {
 	appendFileSync(GH_FILE, `${JSON.stringify(item)}\n`);
@@ -139,18 +140,18 @@ export async function kick(tx: Tx, slots?: Slots): Promise<void> {
 			{ ownership: { kind: "conversation" }, conversationId: state.conversationId as ConversationId },
 		);
 		state.pending = null;
-		state.active = { taskId: taskId as number, generation };
+		state.active = { taskId, generation };
 		slots.held[String(taskId)] = next.pr;
 	}
 	slots.waiting.unshift(...keep);
 }
 
 async function superseded(
-	runtime: Pick<import("../../src/durable/util.ts").AnyRuntime, "snapshot">,
+	runtime: Pick<AnyRuntime, "snapshot">,
 	input: ReviewInput,
 	context: Context,
 ): Promise<boolean> {
-	const state = (await runtime.snapshot(PrStateDoc, input.pr, context)) as PrState | undefined;
+	const state = await runtime.snapshot(PrStateDoc, input.pr, context);
 	return state === undefined || state.generation !== input.generation || state.closed;
 }
 
@@ -163,7 +164,7 @@ export const ReviewTask = defineTask<ReviewInput, ReviewCheckpoint, { ref: strin
 		work: async (task, runtime, context) => {
 			if (await superseded(runtime, task.input, context)) {
 				return runtime.commit(async (tx) => {
-					await releaseAndKick(tx, task.input.pr, runtime.taskId as number);
+					await releaseAndKick(tx, task.input.pr, runtime.taskId);
 					return { status: "terminal", outcome: { status: "aborted", reason: "superseded" } };
 				}, context);
 			}
@@ -182,12 +183,11 @@ export const ReviewTask = defineTask<ReviewInput, ReviewCheckpoint, { ref: strin
 			const key = `${task.input.pr}:${task.input.generation}`;
 			const marker = `bb:run=${runtime.taskId}`;
 			// 1. record intent (idempotent: re-running this phase finds it)
-			const intent = await runtime.commit(async (tx) => {
+			await runtime.commit(async (tx) => {
 				const outbox = await tx.doc(OutboxDoc, key, null);
 				outbox.intents.review ??= { state: "pending" };
 				return undefined;
 			}, context);
-			void intent;
 			const outbox = (await runtime.snapshot(OutboxDoc, key, context)) as Outbox;
 			let ref = outbox.intents.review?.ref;
 			if (outbox.intents.review?.state !== "done") {
@@ -202,10 +202,11 @@ export const ReviewTask = defineTask<ReviewInput, ReviewCheckpoint, { ref: strin
 				}
 				crashAt("after_post");
 				// 3. mark done
+				const doneRef = ref;
 				await runtime.commit(async (tx) => {
 					const o = await tx.doc(OutboxDoc, key, null);
-					o.intents.review = { state: "done", ref };
-					return { status: "running", checkpoint: { phase: "finish", ref: ref! } };
+					o.intents.review = { state: "done", ref: doneRef };
+					return { status: "running", checkpoint: { phase: "finish", ref: doneRef } };
 				}, context);
 				return;
 			}
@@ -216,14 +217,14 @@ export const ReviewTask = defineTask<ReviewInput, ReviewCheckpoint, { ref: strin
 				const state = await tx.doc(PrStateDoc, task.input.pr, null);
 				// compare-and-set: only advance if our generation is still current
 				if (state.generation === task.input.generation) state.lastReviewedSha = task.input.headSha;
-				await releaseAndKick(tx, task.input.pr, runtime.taskId as number);
+				await releaseAndKick(tx, task.input.pr, runtime.taskId);
 				return { status: "terminal", outcome: { status: "completed", result: { ref: task.state.checkpoint.ref } } };
 			}, context),
 	},
 	abort: (task, runtime, context) =>
 		runtime.commit(async (tx) => {
 			// a real impl would also complete the Check Run as `cancelled` via the outbox
-			await releaseAndKick(tx, task.input.pr, runtime.taskId as number);
+			await releaseAndKick(tx, task.input.pr, runtime.taskId);
 			return { status: "terminal", outcome: { status: "aborted", reason: "superseded" } };
 		}, context),
 });
@@ -266,7 +267,7 @@ export async function route(
 		const state = await tx.doc(PrStateDoc, event.pr, null);
 		if (state.conversationId === null) {
 			const conv = await tx.createConversation({ ownership: { kind: "ownerless" } });
-			state.conversationId = conv.id as number;
+			state.conversationId = conv.id;
 		}
 		const abort: number[] = [];
 		const slots = await tx.doc(SlotsDoc);

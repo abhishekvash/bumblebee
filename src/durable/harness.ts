@@ -6,6 +6,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createRegistry, defineExtension, Harness, type Storage } from "@earendil-works/pi-durable";
 import { REVIEWER_CODEMODE } from "../agents/codemode.ts";
 import { ReviewerTools } from "../agents/tools.ts";
+import { errorMessage, isRecord } from "../core/errors.ts";
 import { log } from "../log.ts";
 import type { createBumblebeeModels } from "../models/index.ts";
 import { ConsolidateTools } from "../review/consolidate.ts";
@@ -13,8 +14,8 @@ import { DesignTools } from "../review/design/task.ts";
 import { HuntTools } from "../review/hunt.ts";
 import { VerifyTools } from "../review/verify.ts";
 import { ReconcileTask } from "./tasks/reconcile.ts";
-import { ReplyTask } from "./tasks/reply.ts";
 import { ReplyTools } from "./tasks/reply-tools.ts";
+import { ReplyTask } from "./tasks/reply.ts";
 import { ReviewTask } from "./tasks/review.ts";
 
 export const ALL_TASKS = [ReviewTask, ReplyTask, ReconcileTask];
@@ -38,8 +39,10 @@ export async function openHarness(
 		{
 			models,
 			registry,
-			onReport: (r) =>
-				log.warn({ kind: r.kind, err: String((r as { error?: unknown }).error ?? "").slice(0, 300) }, "durable report"),
+			onReport: (r) => {
+				const err = isRecord(r) && "error" in r && r.error !== undefined ? errorMessage(r.error) : "";
+				log.warn({ kind: r.kind, err: err.slice(0, 300) }, "durable report");
+			},
 		},
 		ctx,
 	);

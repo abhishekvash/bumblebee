@@ -2,12 +2,11 @@
  * Model access: one pi-ai `Models` with the subscription providers (Codex OAuth, Claude Code CLI) and API-key
  * providers, backed by the file credential store.
  *
- * Roles (user decisions, 2026-11-20):
+ * Roles:
  *   Opus 5.5:           verifier (medium), hunter (high) and consolidator in the funnel; deep focused checks (`main`)
  *                       and replies (medium).
- *   Sol 6.2 (high):     native OCR review (funnel stage 1; BB_OCR_MODEL / BB_OCR_EFFORT) and design review
- *                       (BB_DESIGN_MODEL / BB_DESIGN_EFFORT). Both are subscription-only (no paid route).
- *   Astra 6.2:          in the Codex catalog (BB_ASTRA_MODEL) for overrides; no role uses it by default.
+ *   Sol 6.2 (high):     native OCR review (funnel stage 1) and design review.
+ *   Astra 6.2:          in the Codex catalog for overrides; no role uses it by default.
  *   Sol 6.1 (high):     focused checks (custom agents).
  * No cross-model fallback: when a role's model is rate-limited the work waits and retries (admission controller).
  * The only alternative per role is the SAME model on its paid API key, used only under a daily spend ceiling.
@@ -18,68 +17,67 @@ import { createModels, type MutableModels } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
-import type { Config } from "../config/env.ts";
+import { LOGIN_PROVIDERS, MODEL_DEFAULTS, type ProviderId } from "../config/constants.ts";
+import type { Config, ModelConfig } from "../config/env.ts";
 import { FileCredentialStore } from "./credential-store.ts";
 
-export type ModelRef = { readonly provider: string; readonly modelId: string };
+export { LOGIN_PROVIDERS, type ProviderId };
+
+export type ModelRef = { readonly provider: ProviderId; readonly modelId: string };
 export type Role = "main" | "design" | "reply" | "check" | "verify" | "hunt" | "consolidate" | "ocr";
 export type RoleSpec = {
-	readonly chain: readonly ModelRef[];
+	readonly chain: readonly [ModelRef, ...ModelRef[]];
 	readonly thinking: ModelThinkingLevel;
 	readonly label: string;
 };
 
-const OPUS: readonly ModelRef[] = [
-	{ provider: "claude-code", modelId: process.env.BB_OPUS_MODEL ?? "claude-opus-5-5" },
-	{ provider: "anthropic", modelId: process.env.BB_OPUS_MODEL ?? "claude-opus-5-5" },
-];
-export const ASTRA_ID = process.env.BB_ASTRA_MODEL ?? "gpt-6.2-astra";
-const SOL: readonly ModelRef[] = [
-	{ provider: "openai-codex", modelId: process.env.BB_SOL_MODEL ?? "gpt-6.1-sol" },
-	{ provider: "openai", modelId: process.env.BB_SOL_MODEL ?? "gpt-6.1-sol" },
-];
+/** Pure role-chain builder (no global env reads), so tests and runtime share identical resolution. */
+export function buildRoles(cfg?: Partial<ModelConfig>): Record<Role, RoleSpec> {
+	const opusModel = cfg?.opusModel ?? MODEL_DEFAULTS.opusModel;
+	const solModel = cfg?.solModel ?? MODEL_DEFAULTS.solModel;
+	const designProvider = cfg?.designProvider ?? MODEL_DEFAULTS.designProvider;
+	const designModel = cfg?.designModel ?? MODEL_DEFAULTS.designModel;
+	const designEffort = cfg?.designEffort ?? MODEL_DEFAULTS.designEffort;
+	const ocrModel = cfg?.ocrModel ?? MODEL_DEFAULTS.ocrModel;
+	const ocrEffort = cfg?.ocrEffort ?? MODEL_DEFAULTS.ocrEffort;
 
-const THINKING = new Set<ModelThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
-/** A thinking level from the environment, validated at startup (a typo would otherwise break every review stage). */
-function thinkingFrom(name: string, fallback: ModelThinkingLevel): ModelThinkingLevel {
-	const v = process.env[name];
-	if (v === undefined || v === "") return fallback;
-	if (!THINKING.has(v as ModelThinkingLevel))
-		throw new Error(`${name}=${v} is not a thinking level (${[...THINKING].join(", ")})`);
-	return v as ModelThinkingLevel;
+	const opus: readonly [ModelRef, ...ModelRef[]] = [
+		{ provider: "claude-code", modelId: opusModel },
+		{ provider: "anthropic", modelId: opusModel },
+	];
+	const sol: readonly [ModelRef, ...ModelRef[]] = [
+		{ provider: "openai-codex", modelId: solModel },
+		{ provider: "openai", modelId: solModel },
+	];
+
+	return {
+		main: { chain: opus, thinking: "medium", label: "Opus · main review" },
+		design: {
+			chain: [{ provider: designProvider, modelId: designModel }],
+			thinking: designEffort,
+			label: "Sol · design review",
+		},
+		verify: { chain: opus, thinking: "medium", label: "Opus · verifier" },
+		hunt: { chain: opus, thinking: "high", label: "Opus · hunter" },
+		consolidate: { chain: opus, thinking: "medium", label: "Opus · consolidator" },
+		ocr: {
+			chain: [{ provider: "openai-codex", modelId: ocrModel }],
+			thinking: ocrEffort,
+			label: "native OCR review",
+		},
+		reply: { chain: opus, thinking: "medium", label: "Opus · replies" },
+		check: { chain: sol, thinking: "high", label: "Sol high · focused checks" },
+	};
 }
 
-export const ROLES: Record<Role, RoleSpec> = {
-	main: { chain: OPUS, thinking: "medium", label: "Opus · main review" },
-	design: {
-		// BB_DESIGN_PROVIDER=openai routes design review to the paid API (same model) instead of the Codex login
-		chain: [
-			{
-				provider: process.env.BB_DESIGN_PROVIDER ?? "openai-codex",
-				modelId: process.env.BB_DESIGN_MODEL ?? "gpt-6.2-sol",
-			},
-		],
-		thinking: thinkingFrom("BB_DESIGN_EFFORT", "high"),
-		label: "Sol · design review",
-	},
-	verify: { chain: OPUS, thinking: "medium", label: "Opus · verifier" },
-	hunt: { chain: OPUS, thinking: "high", label: "Opus · hunter" },
-	consolidate: { chain: OPUS, thinking: "medium", label: "Opus · consolidator" },
-	ocr: {
-		chain: [{ provider: "openai-codex", modelId: process.env.BB_OCR_MODEL ?? "gpt-6.2-sol" }],
-		thinking: thinkingFrom("BB_OCR_EFFORT", "high"),
-		label: "native OCR review",
-	},
-	reply: { chain: OPUS, thinking: "medium", label: "Opus · replies" },
-	check: { chain: SOL, thinking: "high", label: "Sol high · focused checks" },
-};
-
-export type Tier = Role;
+/** Default role table for pure callers / tests without a booted `Config`. */
+export const DEFAULT_ROLES: Record<Role, RoleSpec> = buildRoles();
 
 export async function createBumblebeeModels(config: Config): Promise<MutableModels> {
 	const models = createModels({ credentials: new FileCredentialStore(config.paths.credentials) });
-	models.setProvider(withNewerCodexModels(openaiCodexProvider()));
-	models.setProvider(withNewerCodexModels(openaiProvider()));
+	const astraId = config.models.astraModel;
+	models.setProvider(withNewerCodexModels(openaiCodexProvider(), astraId));
+	models.setProvider(withNewerCodexModels(openaiProvider(), astraId));
 	models.setProvider(anthropicProvider());
 	// Vendored + compiled (see vendor/pi-claude-code/COMMIT). Optional: an unbuilt dist just disables the route (Opus
 	// then needs ANTHROPIC_API_KEY). Any other failure (a broken import, a throwing constructor) is surfaced.
@@ -94,25 +92,25 @@ export async function createBumblebeeModels(config: Config): Promise<MutableMode
  * pi-ai 1.5.2's Codex catalog predates gpt-6.2-sol and gpt-6.2-astra (the backend serves both; native OCR uses them).
  * Add each as a copy of its predecessor's entry so the subscription route can address it. No-op once the catalog has it.
  */
-const NEWER: readonly [id: string, template: string][] = [
-	["gpt-6.2-sol", "gpt-6.1-sol"],
-	[ASTRA_ID, "gpt-6-astra"],
-];
 function withNewerCodexModels<P extends ReturnType<typeof openaiCodexProvider> | ReturnType<typeof openaiProvider>>(
 	p: P,
+	astraId: string,
 ): P {
+	const newer: readonly [id: string, template: string][] = [
+		["gpt-6.2-sol", "gpt-6.1-sol"],
+		[astraId, "gpt-6-astra"],
+	];
 	const known = p.getModels();
-	const extra = NEWER.filter(([id]) => !known.some((m) => m.id === id)).flatMap(([id, tmpl]) => {
-		const t = known.find((m) => m.id === tmpl);
-		return t ? [{ ...t, id, name: id }] : [];
-	});
+	const extra = newer
+		.filter(([id]) => !known.some((m) => m.id === id))
+		.flatMap(([id, tmpl]) => {
+			const t = known.find((m) => m.id === tmpl);
+			return t ? [{ ...t, id, name: id }] : [];
+		});
 	if (extra.length === 0) return p;
 	return {
 		...p,
 		getModels: () => [...p.getModels(), ...extra],
 		getAllModels: () => [...(p.getAllModels?.() ?? p.getModels()), ...extra],
-	} as P;
+	};
 }
-
-/** Providers the operator can log into from the CLI (OAuth/device flows). */
-export const LOGIN_PROVIDERS = ["openai-codex"] as const;

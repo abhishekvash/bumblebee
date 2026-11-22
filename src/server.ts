@@ -10,7 +10,9 @@ import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { serveLogin } from "./admin/login.ts";
 import { acquireInstanceLock, serveAdmin } from "./admin/socket.ts";
+import { type ProviderId, SERVER_DEFAULTS } from "./config/constants.ts";
 import { type Config, requireGitHub } from "./config/env.ts";
+import { errorMessage } from "./core/errors.ts";
 import { INBOX_TTL_MS } from "./durable/docs.ts";
 import { openHarness } from "./durable/harness.ts";
 import { type RouteSettings, repair } from "./durable/router.ts";
@@ -21,36 +23,29 @@ import { reconcilePass } from "./github/reconcile.ts";
 import { mountWebhooks, runEffect } from "./github/webhooks.ts";
 import { log } from "./log.ts";
 import { Admission } from "./models/admission.ts";
-import { createBumblebeeModels, LOGIN_PROVIDERS } from "./models/index.ts";
+import { buildRoles, createBumblebeeModels, LOGIN_PROVIDERS } from "./models/index.ts";
 import { ROOT, setServices } from "./runtime.ts";
 import { ADVISORY_SCANNERS } from "./scanners/advisory.ts";
 import { refreshOsvDb } from "./scanners/osv.ts";
 import { binResolver, type ScannerSettings } from "./scanners/registry.ts";
 import { prepareDataDir, runasHelper, selfCheck } from "./tooluser.ts";
 
-function scannerSettings(config: Config, toolsDir?: string): ScannerSettings {
+function scannerSettings(config: Config): ScannerSettings {
 	return {
-		...(toolsDir ? { toolsDir } : {}),
-		osvDbDir: join(config.BB_DATA_DIR, "osv-db"),
-		osvMaxDbAgeMs: 48 * 3600_000,
+		...(config.toolsDir ? { toolsDir: config.toolsDir } : {}),
+		osvDbDir: config.paths.osvDb,
+		osvMaxDbAgeMs: SERVER_DEFAULTS.osvMaxDbAgeMs,
 		opengrepRules: [join(ROOT, "rules/opengrep/bumblebee-blocking.yml")],
 		extra: ADVISORY_SCANNERS,
 	};
 }
 
-/** Refresh the OSV offline DB when it is older than this (scans fail closed at 48 h). */
-const OSV_REFRESH_AFTER_MS = 12 * 3600_000;
-const SHUTDOWN_DRAIN_MS = 10_000;
-const WORKTREE_MAX_AGE_MS = 7 * 24 * 3600_000;
-
-/** OCR's home (config, login, sessions) when configured: written by OCR running as the tool user. */
-const ocrHome = () => (process.env.BB_OCR_HOME ? [process.env.BB_OCR_HOME] : []);
+const STATUS_PROVIDERS: readonly ProviderId[] = ["openai-codex", "claude-code", "openai", "anthropic"];
 
 export async function startServer(config: Config): Promise<void> {
 	mkdirSync(config.BB_DATA_DIR, { recursive: true });
 	// one server per data directory: pi-durable has no cross-process locking, and the socket helpers unlink live paths
-	// a new name: an older version left a PID file at `server.lock`, which isn't a SQLite file
-	acquireInstanceLock(join(config.BB_DATA_DIR, "run", "server.lock.db"));
+	acquireInstanceLock(config.paths.lockDb);
 	for (const dir of [
 		config.BB_DATA_DIR,
 		config.paths.mirrors,
@@ -61,48 +56,43 @@ export async function startServer(config: Config): Promise<void> {
 		mkdirSync(dir, { recursive: true });
 	mkdirSync(config.paths.auth, { recursive: true, mode: 0o700 });
 	// with a tool user: umask, ownership and modes so tools can read checkouts but nothing private (src/tooluser.ts)
+	const ocrHome = config.pipeline.ocrHome ? [config.pipeline.ocrHome] : [];
 	const toolDirs = {
 		readable: [config.paths.mirrors, config.paths.worktrees],
-		writable: [join(config.BB_DATA_DIR, "osv-db"), join(config.BB_DATA_DIR, "jev-cache"), ...ocrHome()],
+		writable: [config.paths.osvDb, config.paths.jevCache, ...ocrHome],
 	};
 	prepareDataDir(config.BB_DATA_DIR, {
 		db: config.paths.db,
-		private: [config.paths.auth, join(config.BB_DATA_DIR, "run"), config.paths.index, config.paths.atlas],
+		private: [config.paths.auth, config.paths.run, config.paths.index, config.paths.atlas],
 		...toolDirs,
 	});
 	await selfCheck({
-		secret: [
-			config.paths.auth,
-			config.paths.credentials,
-			config.paths.db,
-			config.paths.index,
-			...[
-				process.env.GITHUB_PRIVATE_KEY_FILE,
-				process.env.GITHUB_WEBHOOK_SECRET_FILE,
-				process.env.TYPESAFE_API_KEY_FILE,
-			].filter((f): f is string => !!f),
-		],
+		secret: [config.paths.auth, config.paths.credentials, config.paths.db, config.paths.index, ...config.secretFiles],
 		...toolDirs,
 	});
 	if (runasHelper()) log.info({ helper: runasHelper() }, "tools run as the tool user");
 	const gh = requireGitHub(config);
 	const app = new GitHubApp(gh);
 	const models = await createBumblebeeModels(config);
-	const admission = new Admission(models);
+	const roles = buildRoles(config.models);
+	const admission = new Admission(models, {
+		roles,
+		disabledProviders: config.models.disabledProviders,
+	});
 	const settings: RouteSettings & { debounceMs: number } = {
 		maxReviews: config.BB_MAX_REVIEWS,
-		paused: !!config.BB_PAUSED,
+		paused: config.BB_PAUSED,
 		debounceMs: config.BB_DEBOUNCE_MS,
 	};
-	const toolsDir = process.env.BB_TOOLS_DIR;
 	const workspace = new Workspace(config.paths.mirrors, config.paths.worktrees);
 	setServices({
 		config,
 		log,
 		models,
+		roles,
 		admission,
 		workspace,
-		scanners: scannerSettings(config, toolsDir),
+		scanners: scannerSettings(config),
 		github: (id) => app.installation(id),
 		botLogin: config.BB_BOT_LOGIN,
 		settings,
@@ -116,8 +106,8 @@ export async function startServer(config: Config): Promise<void> {
 
 	// durable reconciler (single instance)
 	const osv = {
-		bin: binResolver(toolsDir)("osv-scanner"),
-		dbDir: join(config.BB_DATA_DIR, "osv-db"),
+		bin: binResolver(config.toolsDir)("osv-scanner"),
+		dbDir: config.paths.osvDb,
 		probe: join(ROOT, "rules/osv-probe"),
 	};
 	let osvRefreshing: Promise<{ ok: boolean; detail: string }> | undefined;
@@ -130,27 +120,25 @@ export async function startServer(config: Config): Promise<void> {
 	setReconcileHooks({
 		pass: async () => {
 			// maintenance below runs even when the GitHub listing fails (prune and the OSV refresh need no GitHub)
-			await reconcilePass(harness, app, settings, (e) => runEffect(app, harness, ctx, e)).catch((e: Error) =>
-				log.warn({ err: e.message }, "reconcile pass failed"),
+			await reconcilePass(harness, app, settings, (e) => runEffect(app, harness, ctx, e)).catch((e: unknown) =>
+				log.warn({ err: errorMessage(e) }, "reconcile pass failed"),
 			);
 			// scheduled maintenance: worktrees left by reviews that failed before saving `prepared`, stale OSV DB
 			// (7 days: far longer than any live or sleeping review keeps its worktree)
-			const removed = await workspace.prune(WORKTREE_MAX_AGE_MS).catch((e: Error) => {
-				log.warn({ err: e.message }, "worktree prune failed");
-				return [] as string[];
+			const removed = await workspace.prune(SERVER_DEFAULTS.worktreeMaxAgeMs).catch((e: unknown): string[] => {
+				log.warn({ err: errorMessage(e) }, "worktree prune failed");
+				return [];
 			});
 			if (removed.length) log.info({ removed: removed.length }, "pruned old worktrees");
-			// the stamp lives in the published snapshot (`current/`); a pre-snapshot DB has it at the top level
 			const stamp = (() => {
-				for (const f of [join(osv.dbDir, "current", ".bb-refreshed"), join(osv.dbDir, ".bb-refreshed")]) {
-					try {
-						return statSync(f).mtimeMs;
-					} catch {}
+				try {
+					return statSync(join(osv.dbDir, "current", ".bb-refreshed")).mtimeMs;
+				} catch {
+					return 0;
 				}
-				return 0;
 			})();
-			if (Date.now() - stamp > OSV_REFRESH_AFTER_MS) {
-				const r = await refreshOsv().catch((e: Error) => ({ ok: false, detail: e.message }));
+			if (Date.now() - stamp > SERVER_DEFAULTS.osvRefreshAfterMs) {
+				const r = await refreshOsv().catch((e: unknown) => ({ ok: false, detail: errorMessage(e) }));
 				if (r.ok) log.info("osv db refreshed");
 				else log.warn({ detail: r.detail.slice(0, 500) }, "osv db refresh failed");
 			}
@@ -171,7 +159,7 @@ export async function startServer(config: Config): Promise<void> {
 		status: async () => {
 			const insp = await harness.inspect(ctx);
 			const providers = await Promise.all(
-				["openai-codex", "claude-code", "openai", "anthropic"].map(async (id) => ({
+				STATUS_PROVIDERS.map(async (id) => ({
 					id,
 					configured: (await models.checkAuth(id).catch(() => undefined)) !== undefined,
 				})),
@@ -189,17 +177,12 @@ export async function startServer(config: Config): Promise<void> {
 		"refresh-osv": async () => refreshOsv(),
 		reconcile: async () => reconcilePass(harness, app, settings, (e) => runEffect(app, harness, ctx, e)),
 	});
-	const login = serveLogin(
-		config.paths.adminSocket.replace(/admin\.sock$/, "login.sock"),
-		models,
-		LOGIN_PROVIDERS,
-		(p) => admission.authorized(p),
-	);
+	const login = serveLogin(config.paths.loginSocket, models, LOGIN_PROVIDERS, (p) => admission.authorized(p));
 
 	const http = new Hono();
 	http.get("/healthz", async (c) => {
 		const insp = await harness.inspect(ctx).catch(() => undefined);
-		const ok = !!insp && insp.scheduling !== "closing";
+		const ok = Boolean(insp) && insp?.scheduling !== "closing";
 		return c.json({ ok, paused: settings.paused }, ok ? 200 : 503);
 	});
 	mountWebhooks(http, {
@@ -218,8 +201,8 @@ export async function startServer(config: Config): Promise<void> {
 	// default). Node must keep them open longer than either, or the proxy can send a webhook POST on a socket Node just
 	// closed and answer GitHub with a 502 (POSTs aren't retried).
 	if (server instanceof HttpServer) {
-		server.keepAliveTimeout = 100_000;
-		server.headersTimeout = 101_000;
+		server.keepAliveTimeout = SERVER_DEFAULTS.keepAliveTimeoutMs;
+		server.headersTimeout = SERVER_DEFAULTS.headersTimeoutMs;
 	}
 
 	let stopping = false;
@@ -233,10 +216,10 @@ export async function startServer(config: Config): Promise<void> {
 				s.close(() => r());
 			});
 		const drain = Promise.all([closed(server), closed(admin), closed(login)]);
-		const deadline = new Promise<void>((r) => setTimeout(r, SHUTDOWN_DRAIN_MS).unref());
+		const deadline = new Promise<void>((r) => setTimeout(r, SERVER_DEFAULTS.shutdownDrainMs).unref());
 		await Promise.race([drain, deadline]);
-		(server as { closeAllConnections?: () => void }).closeAllConnections?.();
-		await harness.close(ctx).catch((e: Error) => log.warn({ err: e.message }, "harness close failed"));
+		if (server instanceof HttpServer) server.closeAllConnections();
+		await harness.close(ctx).catch((e: unknown) => log.warn({ err: errorMessage(e) }, "harness close failed"));
 		process.exit(0);
 	};
 	process.on("SIGTERM", () => void shutdown("SIGTERM"));

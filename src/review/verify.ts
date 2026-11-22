@@ -11,22 +11,27 @@
 
 import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
-import { defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { type ConversationId, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { z } from "zod";
 import { untrusted } from "../agents/prompts.ts";
 import { pool, runSubagent, type SubagentResult } from "../agents/subagent.ts";
 import { bindingOf, grepTool, listFilesTool, persistBinding, readFileTool } from "../agents/tools.ts";
 import { type Finding, fingerprint, isDeterministic, originKey, type Severity } from "../core/finding.ts";
 import type { AnyRuntime } from "../durable/util.ts";
+import { services } from "../runtime.ts";
 import { fitDiff } from "./diff-budget.ts";
 import {
 	checkQuotes,
 	type Evidence,
+	EvidenceZod,
 	evidenceSchema,
 	FACTS_GUIDE,
 	type Impact,
+	ImpactZod,
 	impactSchema,
 	type Reach,
+	ReachZod,
 	reachSchema,
 	related,
 	severityOf,
@@ -34,19 +39,30 @@ import {
 import { excludeHint } from "./prompts.ts";
 
 type Status = "confirmed" | "refuted" | "unverified";
-type RawCheck = {
-	id: number;
-	status: Status;
-	evidence: Evidence[];
-	trigger?: string;
-	reach?: Reach;
-	impact?: Impact;
-	refutation?: "handled_at" | "not_a_defect" | "duplicate_of";
-	duplicateOf?: number;
-	title?: string;
-	body?: string;
-	suggestion?: string;
-};
+
+const RawCheckSchema = z.object({
+	id: z.number(),
+	status: z.enum(["confirmed", "refuted", "unverified"]),
+	evidence: z.array(EvidenceZod).default([]),
+	trigger: z.string().optional(),
+	reach: ReachZod.optional(),
+	impact: ImpactZod.optional(),
+	refutation: z.enum(["handled_at", "not_a_defect", "duplicate_of"]).optional(),
+	duplicateOf: z.number().optional(),
+	title: z.string().optional(),
+	body: z.string().optional(),
+	suggestion: z.string().optional(),
+});
+const RawChecksNoteSchema = z.object({ checks: z.array(RawCheckSchema) });
+
+export function parseVerifyNote(
+	raw: unknown,
+): { ok: true; data: z.infer<typeof RawChecksNoteSchema> } | { ok: false; missing: boolean; error: string } {
+	if (raw === undefined) return { ok: false, missing: true, error: "ended without submit_checks" };
+	const parsed = RawChecksNoteSchema.safeParse(raw);
+	if (!parsed.success) return { ok: false, missing: false, error: parsed.error.message };
+	return { ok: true, data: parsed.data };
+}
 
 const submitChecksTool = defineTool({
 	name: "submit_checks",
@@ -70,7 +86,7 @@ const submitChecksTool = defineTool({
 		),
 	}),
 	execute: async (args, api, context) => {
-		const b = bindingOf(api.conversationId as number);
+		const b = bindingOf(api.conversationId);
 		b.notes.push({ checks: args.checks });
 		b.reported = true;
 		await persistBinding(api, context);
@@ -166,7 +182,7 @@ export type VerifyOutcome = {
 	tokens: number;
 	usd: number;
 	model?: string;
-	conversations: number[];
+	conversations: ConversationId[];
 };
 
 /** Short stable digest of an ordered list of fingerprints, for memo keys. */
@@ -264,8 +280,11 @@ export async function verifyClaims(
 		);
 	};
 
-	type Raw = { checks: RawCheck[] };
-	const noteOf = (r: SubagentResult) => (r.status === "done" ? (r.notes.at(-1) as Raw | undefined) : undefined);
+	const noteOf = (r: SubagentResult) => {
+		if (r.status !== "done") return undefined;
+		const parsed = parseVerifyNote(r.notes.at(-1));
+		return parsed.ok ? parsed.data : undefined;
+	};
 	/** Ids of this chunk a result answered (each once, in range). */
 	const answered = (r: SubagentResult, n: number) =>
 		new Set((noteOf(r)?.checks ?? []).map((c) => c.id).filter((id) => id >= 1 && id <= n));
@@ -312,12 +331,18 @@ export async function verifyClaims(
 		out.reads += r.calls;
 		out.model = `${r.model.provider}/${r.model.modelId}`;
 		out.conversations.push(r.conversationId);
-		const note = noteOf(r);
-		if (!note) {
+		const parsedNote = parseVerifyNote(r.notes.at(-1));
+		if (!parsedNote.ok) {
+			if (!parsedNote.missing) services().log.warn({ chunk: i, err: parsedNote.error }, "submit_checks schema drift");
 			out.failedChunks++;
-			failures.push("ended without submit_checks");
+			failures.push(
+				parsedNote.missing
+					? "ended without submit_checks"
+					: `invalid submit_checks payload: ${parsedNote.error.slice(0, 120)}`,
+			);
 			return;
 		}
+		const note = parsedNote.data;
 		const seen = new Set<number>();
 		for (const raw of note.checks) {
 			const item = items[raw.id - 1];

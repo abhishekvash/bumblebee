@@ -12,12 +12,17 @@ export function unquote(p: string): string {
 	const body = p.slice(1, -1);
 	const esc: Record<string, number> = { n: 10, t: 9, r: 13, b: 8, f: 12, a: 7, v: 11, '"': 34, "\\": 92 };
 	for (let i = 0; i < body.length; i++) {
-		const c = body[i]!;
+		const c = body[i];
+		if (c === undefined) continue;
 		if (c !== "\\") {
 			bytes.push(...Buffer.from(c, "utf8"));
 			continue;
 		}
-		const n = body[i + 1]!;
+		const n = body[i + 1];
+		if (n === undefined) {
+			bytes.push(92);
+			continue;
+		}
 		if (/[0-7]/.test(n)) {
 			bytes.push(Number.parseInt(body.slice(i + 1, i + 4), 8));
 			i += 3;
@@ -139,7 +144,7 @@ function pieces(sec: { path: string; text: string }, budget: number): string[] {
 		// start lines and counts), so line numbers counted from it stay right
 		flush();
 		const [at, ...lines] = h.replace(/\n$/, "").split("\n");
-		const m = HUNK.exec(at!);
+		const m = at ? HUNK.exec(at) : null;
 		if (!m) {
 			out.push(header + h);
 			continue;
