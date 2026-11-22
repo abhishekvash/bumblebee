@@ -26,6 +26,8 @@ export type Aggregated = {
 	summaryOnly: Placed[];
 	/** Previously open, now gone, from a scanner that completed OK: deterministic → fixed. */
 	fixed: string[];
+	/** High/critical AI findings marked fixed by recheck without stage-1 re-read agreement (mark fixed, keep thread open). */
+	singleSignalFixed?: string[];
 	/** Previously open AI/design findings on files touched by this delta: "possibly fixed" (not resolved). */
 	possiblyFixed: string[];
 	/** Hidden by minSeverity or suppression. */
@@ -58,6 +60,8 @@ export type AggregateInput = {
 	 * open AI/LLM finding turns "possibly fixed" only on a path its origin re-read (a path in no unit never does).
 	 */
 	reread?: Readonly<Record<string, readonly string[]>>;
+	/** Stage-2 recheck verdicts by finding fingerprint (`fixed` / `still_open` / `unverified`). */
+	recheckVerdicts?: Readonly<Record<string, { status: "fixed" | "still_open" | "unverified"; note?: string }>>;
 };
 
 export function aggregate(input: AggregateInput): Aggregated {
@@ -171,29 +175,46 @@ export function aggregate(input: AggregateInput): Aggregated {
 		? new Map(Object.entries(input.reread).map(([o, ps]) => [o, new Set(ps)] as const))
 		: undefined;
 	const fixed: string[] = [];
+	const singleSignalFixed: string[] = [];
 	const possiblyFixed: string[] = [];
 	for (const e of Object.values(input.ledger)) {
-		if (e.status !== "open" || currentFps.has(e.fp)) continue;
+		if ((e.status !== "open" && e.status !== "unknown") || currentFps.has(e.fp)) continue;
+		const recheck = input.recheckVerdicts?.[e.fp];
 		const tool = e.origin.startsWith("scanner:") ? e.origin.slice(8) : null;
 		// a file-scoped scanner covers only what it analysed, except a path that left the PR (deleted or reverted):
 		// its finding can't still be there
 		const gone = !!input.prPaths && !input.prPaths.has(e.path);
 		const covered = tool ? gone || (input.scannerCoverage?.get(tool)?.has(e.path) ?? true) : false;
-		if (e.deterministic && tool && input.completedScanners.has(tool) && covered) fixed.push(e.fp);
-		// a deterministic focused check that re-ran on this file with no hit there: fixed
-		else if (e.deterministic && e.origin.startsWith("check:") && input.reranOrigins.has(e.origin)) {
-			const scanned = input.checkCoverage?.get(e.origin);
-			if (gone || (scanned ? scanned.has(e.path) : input.deltaPaths.has(e.path))) fixed.push(e.fp);
-		} else if (!e.deterministic && gone && e.side !== "LEFT") {
-			// an AI finding on a file the PR no longer changes (fully reverted): the code it was about is gone
-			fixed.push(e.fp);
-		} else if (
+		const wasReread =
 			!e.deterministic &&
 			(rereadBy
 				? (rereadBy.get(e.origin)?.has(e.path) ?? false)
-				: input.deltaPaths.has(e.path) && input.reranOrigins.has(e.origin))
-		)
-			possiblyFixed.push(e.fp);
+				: input.deltaPaths.has(e.path) && input.reranOrigins.has(e.origin));
+
+		if (recheck?.status === "fixed") {
+			if (!e.deterministic && SEVERITY_RANK[e.severity] >= SEVERITY_RANK.high && !wasReread && !gone) {
+				singleSignalFixed.push(e.fp);
+			} else {
+				fixed.push(e.fp);
+			}
+			continue;
+		}
+		if (recheck?.status === "still_open") continue;
+
+		if (e.status === "open") {
+			if (e.deterministic && tool && input.completedScanners.has(tool) && covered) fixed.push(e.fp);
+			// a deterministic focused check that re-ran on this file with no hit there: fixed
+			else if (e.deterministic && e.origin.startsWith("check:") && input.reranOrigins.has(e.origin)) {
+				const scanned = input.checkCoverage?.get(e.origin);
+				if (gone || (scanned ? scanned.has(e.path) : input.deltaPaths.has(e.path))) fixed.push(e.fp);
+			} else if (!e.deterministic && gone && e.side !== "LEFT") {
+				// an AI finding on a file the PR no longer changes (fully reverted): the code it was about is gone
+				fixed.push(e.fp);
+			} else if (wasReread) possiblyFixed.push(e.fp);
+		} else if (!e.deterministic && gone && e.side !== "LEFT") {
+			// A previously unknown AI entry on a reverted/deleted file is now definitely gone.
+			fixed.push(e.fp);
+		}
 	}
 
 	fresh.sort(
@@ -220,5 +241,13 @@ export function aggregate(input: AggregateInput): Aggregated {
 		// it must not carry another open finding either.
 		inline.push({ anchor: p.anchor, members: [p] });
 	}
-	return { all, inline, summaryOnly, fixed, possiblyFixed, hidden: hiddenSet.size };
+	return {
+		all,
+		inline,
+		summaryOnly,
+		fixed,
+		...(singleSignalFixed.length ? { singleSignalFixed } : {}),
+		possiblyFixed,
+		hidden: hiddenSet.size,
+	};
 }

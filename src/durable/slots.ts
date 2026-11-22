@@ -20,6 +20,7 @@ export type ReviewStartInput = {
 	full: boolean;
 	aiEnabled: boolean;
 	force?: string;
+	gateOnly?: true;
 	installationId: number;
 };
 
@@ -81,6 +82,7 @@ export async function kick<S extends { phase: string }, R, H extends object>(
 				full: p.full,
 				aiEnabled: p.aiEnabled,
 				...(p.force ? { force: p.force } : {}),
+				...(p.gateOnly ? { gateOnly: true as const } : {}),
 				installationId: state.installationId,
 			},
 			{ ownership: { kind: "conversation" }, conversationId },

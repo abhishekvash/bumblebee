@@ -10,8 +10,10 @@ import { errorMessage, isRecord } from "../core/errors.ts";
 import { log } from "../log.ts";
 import type { createBumblebeeModels } from "../models/index.ts";
 import { ConsolidateTools } from "../review/consolidate.ts";
+import { DescribeTools } from "../review/describe.ts";
 import { DesignTools } from "../review/design/task.ts";
 import { HuntTools } from "../review/hunt.ts";
+import { RecheckTools } from "../review/recheck.ts";
 import { VerifyTools } from "../review/verify.ts";
 import { ReconcileTask } from "./tasks/reconcile.ts";
 import { ReplyTools } from "./tasks/reply-tools.ts";
@@ -34,6 +36,8 @@ export async function openHarness(
 	registry.install(VerifyTools);
 	registry.install(HuntTools);
 	registry.install(ConsolidateTools);
+	registry.install(RecheckTools);
+	registry.install(DescribeTools);
 	return Harness.open(
 		storage,
 		{

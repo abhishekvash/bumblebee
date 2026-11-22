@@ -15,13 +15,18 @@ import { fingerprint } from "../../core/finding.ts";
 import { must } from "../../core/must.ts";
 import { type PrKey, parsePrKey } from "../../core/pr-key.ts";
 import { redactSecrets } from "../../core/redact.ts";
-import { showFile } from "../../git/workspace.ts";
+import { isAncestor, prDiff, showFile } from "../../git/workspace.ts";
 import { AnchorMap, toReviewComment } from "../../github/diff.ts";
 import { checkExternalId, outboxKey, Publisher } from "../../github/outbox.ts";
+import { graphFor } from "../../index/imports.ts";
 import { limitTask, unlimitTask } from "../../models/task-limit.ts";
 import { type Aggregated, aggregate, type CommentGroup } from "../../review/aggregate.ts";
+import { fileWeights } from "../../review/areas.ts";
 import type { ChecksOutcome } from "../../review/checks.ts";
+import { parseCodeowners } from "../../review/codeowners.ts";
+import { type ConfidenceCoverage, deterministicHumanReview, scoreConfidence } from "../../review/confidence.ts";
 import { type Coverage, planCoverage } from "../../review/coverage.ts";
+import { chooseDescribeMode, type DescribeOutcome, describeBranch, pruneOverviewPaths } from "../../review/describe.ts";
 import { type DesignOutcome, runDesignCheck } from "../../review/design/task.ts";
 import {
 	claimsFor,
@@ -36,12 +41,30 @@ import {
 } from "../../review/funnel.ts";
 import { computeGate, type GateResult } from "../../review/gate.ts";
 import { mergeConcurrentLedger, reconcileLedger } from "../../review/ledger.ts";
-import { type AiOutcome, type Prepared, prepare, runChecks, scan, scratchFor } from "../../review/pipeline.ts";
+import { stripDescriptionBlock } from "../../review/markers.ts";
+import {
+	type AiOutcome,
+	changedPathsOf,
+	type Prepared,
+	prepare,
+	runChecks,
+	scan,
+	scratchFor,
+} from "../../review/pipeline.ts";
 import { estimate, planSettings } from "../../review/plan.ts";
-import { renderCheck, renderComment, renderSummary, type SizeNote } from "../../review/render.ts";
+import { type RecheckOutcome, recheckOpenFindings, selectRecheckCandidates } from "../../review/recheck.ts";
+import { renderCheck, renderComment, renderDescription, renderSummary, type SizeNote } from "../../review/render.ts";
 import { ROOT, services } from "../../runtime.ts";
 import type { ScanResult } from "../../scanners/types.ts";
-import { LedgerDoc, type LedgerEntry, OutboxDoc, PrStateDoc, type ReviewReason } from "../docs.ts";
+import {
+	LedgerDoc,
+	type LedgerEntry,
+	OutboxDoc,
+	OverviewDoc,
+	PrStateDoc,
+	type ReviewReason,
+	type StoredOverview,
+} from "../docs.ts";
 import { releaseSlot } from "../slots.ts";
 import type { AnyRuntime } from "../util.ts";
 
@@ -57,6 +80,8 @@ export type ReviewInput = {
 	aiEnabled: boolean;
 	/** `@bumblebee review --force` by this writer: review in full even above the size ceiling (this head only). */
 	force?: string;
+	/** Re-run of gate + summary/description only (after a waiver or suppression), skipping AI review. */
+	gateOnly?: true;
 	installationId: number;
 };
 
@@ -73,6 +98,12 @@ type Work = {
 	checks: ChecksOutcome | null;
 	design: DesignOutcome | null;
 	funnel: FunnelWork | null;
+	recheck?: RecheckOutcome | null;
+	describe?: DescribeOutcome | null;
+	overview?: StoredOverview | null;
+	overviewStale?: boolean;
+	unitSummariesByPath?: Record<string, string>;
+	aiCoverage?: { sha: string; full: boolean; reasons: string[] } | null;
 	conclusion: string | null;
 	posted: number;
 	/** The review plan's coverage (gaps, unread paths, per-origin re-read paths), from the ai phase. */
@@ -339,6 +370,15 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					)
 				: null;
 			if (!prepared.base.config.enabled) {
+				try {
+					await pub.upsertDescription("", `disabled.${input.generation}`, { expectedHeadSha: input.headSha });
+				} catch (e: unknown) {
+					if (runtime.signal.aborted) throw e;
+					s.log.warn(
+						{ pr: input.pr, err: redactSecrets(errorMessage(e)) },
+						"PR description cleanup failed (non-blocking)",
+					);
+				}
 				await saveWork(runtime, context, "finish", (w) => {
 					w.prepared = prepared;
 					w.conclusion = "disabled";
@@ -376,7 +416,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					? { by: st.forceLabel.by, via: "label" as const }
 					: undefined;
 			const tooLarge = p.plan.size === "tooLarge";
-			const aiOn = task.input.aiEnabled && p.base.config.ai;
+			const aiOn = !task.input.gateOnly && task.input.aiEnabled && p.base.config.ai;
 			// the refusal (and its headline) only applies when AI would run: with AI off, forcing changes nothing
 			const refused = aiOn && tooLarge && !forcedBy;
 			// with AI off the size policy is moot: no size line at all
@@ -391,6 +431,8 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 							: "normal";
 			if (aiOn && tooLarge && forcedBy) limitTask(runtime.taskId);
 			try {
+				// Never pass Bumblebee's own description block back to reviewers as author-stated PR intent.
+				const authorBody = stripDescriptionBlock(st?.body ?? "");
 				const checksInput = {
 					checks: p.base.checks,
 					worktree: p.worktree,
@@ -400,12 +442,12 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					// repo `exclude` applies to every check, not only blocking ones
 					deltaPaths: p.deltaPaths.filter((f) => !matchesAny(f, p.base.config.exclude)),
 					title: st?.title ?? "",
-					body: st?.body ?? "",
+					body: authorBody,
 					scratch: scratchFor(p.worktree, "checks"),
 					plan: p.plan,
 					parallel: s.config.pipeline.checkParallel,
 					astGrepBin: astGrepBin(),
-					aiEnabled: task.input.aiEnabled && p.base.config.ai,
+					aiEnabled: aiOn,
 					...(refused ? { aiSkip: "the PR is too large for an automatic review" } : {}),
 					// blocking checks look at the whole PR (not just the delta) and compare against the merge base
 					prPaths: p.changedPaths.filter((f) => !matchesAny(f, p.base.config.exclude)),
@@ -415,7 +457,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				// stage 1 in parallel: native OCR (Sol), focused checks, design review, the blind Opus hunter;
 				// scanners already ran in `scan`
 				const readers = aiOn && !refused;
-				const pr = { title: st?.title ?? "", body: st?.body ?? "" };
+				const pr = { title: st?.title ?? "", body: authorBody };
 				const [ocr, checks, design, hunted] = await settleAll([
 					readers ? ocrStage(runtime, p, context) : Promise.resolve(null),
 					stage(runtime, "checks", context, () => runChecks(runtime, checksInput, context)),
@@ -428,75 +470,266 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 						: stage(runtime, "design", context, () => runDesign(runtime, p, task.input, context)),
 					readers ? stage(runtime, "hunt", context, () => huntStage(runtime, p, pr, context)) : Promise.resolve(null),
 				]);
-				// stage 2: the Opus verifier checks OCR, check and linter claims against the code
+				// stage 2 in parallel: Opus verifier for new claims + Opus recheck for open/unknown ledger entries
 				const claims = claimsFor(w.scans ?? [], ocr, checks);
-				const verified = aiOn
-					? await stage(runtime, "verify", context, () => verifyStage(runtime, p, pr, claims, context))
-					: null;
+				const [verified, rechecked] = aiOn
+					? await settleAll([
+							stage(runtime, "verify", context, () => verifyStage(runtime, p, pr, claims, context)),
+							readers
+								? stage(runtime, "recheck", context, async (): Promise<RecheckOutcome> => {
+										const ledgerDoc = await runtime.snapshot(LedgerDoc, task.input.pr, context);
+										const entries = ledgerDoc?.entries ?? {};
+										const { owner, repo, number } = parsePrKey(task.input.pr);
+										const gh = s.github(task.input.installationId);
+										const threads = Object.keys(entries).length
+											? await gh.reviewThreads(owner, repo, number).catch(() => [])
+											: [];
+										const threadByComment = new Map(threads.map((t) => [t.firstCommentId, t]));
+										const threadFirstBody = new Map(threads.map((t) => [t.firstCommentId, t.firstBody]));
+										const writerLogins = await resolveWriters(
+											gh,
+											owner,
+											repo,
+											st?.author ?? "",
+											s.botLogin,
+											threads.map((t) => t.resolvedBy ?? ""),
+										);
+										const graph = await graphFor(p.mirror, p.headSha, p.repo, s.config.paths.atlas).catch(
+											() => undefined,
+										);
+										const relatedPaths = new Set<string>();
+										if (graph) {
+											for (const dp of p.deltaPaths) {
+												for (const dep of graph.imports[dp] ?? []) relatedPaths.add(dep);
+												for (const caller of graph.importedBy[dp] ?? []) relatedPaths.add(caller);
+											}
+										}
+										const stage1Findings = [
+											...(ocr?.findings ?? []),
+											...(checks?.findings ?? []),
+											...(hunted?.findings ?? []),
+										];
+										const candidates = selectRecheckCandidates({
+											ledger: entries,
+											headSha: p.headSha,
+											deltaPaths: new Set(p.deltaPaths),
+											prPaths: new Set(p.changedPaths),
+											revertedPaths: new Set(p.revertedPaths ?? []),
+											stage1Findings,
+											threadByComment,
+											writerLogins,
+											relatedPaths,
+										});
+										return recheckOpenFindings(
+											runtime,
+											{
+												key: `recheck-${p.headSha.slice(0, 8)}`,
+												headSha: p.headSha,
+												candidates,
+												threadFirstBody,
+												diffFor: (fromSha, paths) => prDiff(p.mirror, fromSha, p.headSha, paths),
+												title: pr.title,
+												body: pr.body,
+												worktree: p.worktree,
+											},
+											context,
+										);
+									})
+								: Promise.resolve(null),
+						])
+					: ([null, null] as const);
 				const fw: FunnelWork = { verify: verified, hunt: hunted };
-				// stage 3: the zoom-out pass over everything that survived, from every source
-				if (aiOn) {
-					const nonSecurity = (w.scans ?? [])
-						.filter((sc) => !sc.security)
-						.flatMap((sc) => sc.findings)
-						.filter((f) => f.meta?.preexisting !== true);
-					const pool = finalizeFunnel(
-						[...(ocr?.findings ?? []), ...(checks?.findings ?? []), ...(design?.findings ?? []), ...nonSecurity],
-						fw,
-					);
-					fw.consolidate = await stage(runtime, "consolidate", context, () =>
-						consolidateStage(runtime, p, pr, pool, context),
-					);
+				const changedSet = new Set(p.changedPaths);
+				const ovDoc = await runtime.snapshot(OverviewDoc, task.input.pr, context);
+				const mergedSummaries: Record<string, string> = {};
+				for (const [path, sum] of Object.entries(ovDoc?.unitSummariesByPath ?? {})) {
+					if (changedSet.has(path)) mergedSummaries[path] = sum;
 				}
+				for (const u of hunted?.unitSummaries ?? []) {
+					for (const path of u.paths) if (changedSet.has(path)) mergedSummaries[path] = u.summary;
+				}
+				const nonSecurity = (w.scans ?? [])
+					.filter((sc) => !sc.security)
+					.flatMap((sc) => sc.findings)
+					.filter((f) => f.meta?.preexisting !== true);
+				const pool = aiOn
+					? finalizeFunnel(
+							[...(ocr?.findings ?? []), ...(checks?.findings ?? []), ...(design?.findings ?? []), ...nonSecurity],
+							fw,
+						)
+					: [];
+
+				// stage 3 in parallel: Opus consolidation + PR overview narrator
+				const [consolidated, described] = await settleAll([
+					aiOn
+						? stage(runtime, "consolidate", context, () => consolidateStage(runtime, p, pr, pool, context))
+						: Promise.resolve(null),
+					readers && p.base.config.description.enabled
+						? stage(runtime, "describe", context, async (): Promise<DescribeOutcome> => {
+								const prevOv = ovDoc?.overview ?? null;
+								const prevIsAncestor = prevOv
+									? await isAncestor(p.mirror, prevOv.sha, p.headSha).catch(() => false)
+									: false;
+								let filesAddedOrRemoved = false;
+								let deltaLines = p.plan.totalLines;
+								let rawDeltaFromOv = p.deltaPaths;
+								if (prevOv && prevIsAncestor) {
+									const prevPaths = new Set(
+										await changedPathsOf(p.mirror, prevOv.mergeBase, prevOv.sha).catch(() => []),
+									);
+									filesAddedOrRemoved =
+										prevPaths.size !== changedSet.size || p.changedPaths.some((path) => !prevPaths.has(path));
+									const weights = await fileWeights(p.mirror, prevOv.sha, p.headSha).catch(() => []);
+									deltaLines = weights.reduce((sum, x) => sum + x.added + x.deleted, 0);
+									rawDeltaFromOv = await changedPathsOf(p.mirror, prevOv.sha, p.headSha).catch(() => p.deltaPaths);
+								}
+								const trueDeltaPaths = rawDeltaFromOv.filter((path) => !p.carriedPaths?.includes(path));
+								const mode = chooseDescribeMode(prevOv, {
+									baseSha: p.baseSha,
+									mergeBase: p.mergeBase,
+									reason: task.input.reason,
+									incremental: p.incremental,
+									prevIsAncestor,
+									filesAddedOrRemoved,
+									trueDeltaPaths,
+									deltaLines,
+								});
+								const codeownerRules = p.base.codeowners ? parseCodeowners(p.base.codeowners) : [];
+								const detTriggers = deterministicHumanReview({
+									changedPaths: p.changedPaths,
+									coverage: { full: true, reasons: [] },
+									humanPaths: p.base.config.description.humanPaths,
+									respectCodeowners: p.base.config.description.respectCodeowners,
+									codeownerRules,
+								});
+								const deterministicPaths = [...new Set(detTriggers.flatMap((t) => t.paths))];
+								const existingFindings = pool
+									.filter((f) => f.meta?.verify !== "refuted" && f.meta?.placement !== "merged")
+									.map((f) => ({ path: f.path, title: f.title }));
+								return describeBranch(
+									runtime,
+									{
+										key: `describe-${p.headSha.slice(0, 8)}`,
+										mode,
+										prepared: p,
+										title: pr.title,
+										authorBody,
+										prevOverview: prevOv,
+										unitSummariesByPath: mergedSummaries,
+										existingFindings,
+										deterministicPaths,
+									},
+									context,
+								);
+							})
+						: Promise.resolve(null),
+				]);
+				if (consolidated) fw.consolidate = consolidated;
+
 				const ocrModelId = s.roles.ocr.chain[0]?.modelId;
+				const aiOutcome = refused
+					? {
+							...funnelOutcome(null, fw, ocrModelId),
+							status: "skipped" as const,
+							detail: "the PR is too large for an automatic review",
+						}
+					: { ...funnelOutcome(ocr, fw, ocrModelId), findings: [...(ocr?.findings ?? [])] };
+				if (rechecked) {
+					aiOutcome.tokens += rechecked.tokens;
+					aiOutcome.usd += rechecked.usd;
+				}
+				if (described) {
+					aiOutcome.tokens += described.tokens;
+					aiOutcome.usd += described.usd;
+				}
+
+				const cov = planCoverage({
+					plan: p.plan,
+					aiOn,
+					refused,
+					hunt: {
+						state: !aiOn
+							? { kind: "off", why: "AI off" }
+							: refused
+								? { kind: "skipped", why: "too large" }
+								: !hunted || hunted.status === "skipped"
+									? { kind: "skipped", why: hunted?.detail ?? "nothing to read" }
+									: { kind: "ran" },
+						...(hunted?.unitReads ? { reads: hunted.unitReads } : {}),
+					},
+					design: {
+						state:
+							!design || design.status === "disabled"
+								? { kind: "off", why: design?.detail ?? "disabled" }
+								: design.status === "skipped"
+									? { kind: "skipped", why: design.detail ?? "skipped" }
+									: design.status === "failed" && !design.unitReads
+										? { kind: "failed", why: design.detail ?? "failed" }
+										: { kind: "ran" },
+						...(design?.unitReads ? { reads: design.unitReads } : {}),
+					},
+					checks: [...new Set([...Object.keys(checks?.reads ?? {}), ...Object.keys(checks?.scanned ?? {})])].map(
+						(origin) => ({
+							name: origin.replace(/^check:/, ""),
+							reads: checks?.reads?.[origin] ?? {},
+							...(checks?.matched?.[origin] ? { files: checks.matched[origin] } : {}),
+							...(checks?.scanned?.[origin] ? { scanned: checks.scanned[origin] } : {}),
+						}),
+					),
+					ocr,
+				});
+
+				let aiCoverage: ConfidenceCoverage;
+				if (task.input.gateOnly && st?.aiCoverage?.sha === p.headSha) {
+					aiCoverage = { full: st.aiCoverage.full, reasons: st.aiCoverage.reasons };
+				} else {
+					const reasons: string[] = [];
+					if (!aiOn) {
+						reasons.push(
+							st?.authorIsBot
+								? "AI review skipped for bot PR"
+								: !p.base.config.ai
+									? "AI review disabled in repo config"
+									: "AI review disabled",
+						);
+					} else if (refused) {
+						reasons.push(`PR exceeds automatic AI review ceiling (${p.plan.units.length} units)`);
+					} else {
+						if (aiOutcome.status === "failed") reasons.push("AI review failed");
+						for (const g of cov.gaps) {
+							if (g.stage === "design review") continue;
+							reasons.push(`${g.stage} missed ${g.paths.length} file(s)`);
+						}
+						if (verified?.status === "failed" || verified?.status === "partial")
+							reasons.push(`Opus verifier ${verified.status}`);
+						if (cov.unread.length > 0) reasons.push(`${cov.unread.length} file(s) not read by AI`);
+					}
+					aiCoverage = { full: reasons.length === 0, reasons: [...new Set(reasons)] };
+				}
+
+				const prevOv = ovDoc?.overview ?? null;
+				const nextOverview =
+					task.input.gateOnly && prevOv
+						? pruneOverviewPaths(prevOv, changedSet)
+						: (described?.overview ?? (prevOv ? pruneOverviewPaths(prevOv, changedSet) : null));
+				const overviewStale =
+					!task.input.gateOnly &&
+					!!prevOv &&
+					(!nextOverview || (nextOverview.sha !== p.headSha && described?.status !== "unchanged"));
+
 				await saveWork(runtime, context, "publish", (x) => {
-					x.ai = refused
-						? {
-								...funnelOutcome(null, fw, ocrModelId),
-								status: "skipped",
-								detail: "the PR is too large for an automatic review",
-							}
-						: { ...funnelOutcome(ocr, fw, ocrModelId), findings: [...(ocr?.findings ?? [])] };
+					x.ai = aiOutcome;
 					x.checks = checks;
 					x.design = design;
 					x.funnel = fw;
+					x.recheck = rechecked;
+					x.describe = described;
+					x.overview = nextOverview;
+					x.overviewStale = overviewStale;
+					x.unitSummariesByPath = mergedSummaries;
+					x.aiCoverage = { sha: p.headSha, full: aiCoverage.full, reasons: [...aiCoverage.reasons] };
 					x.size = { kind: sizeKind, ...(forcedBy && tooLarge ? { forcedBy } : {}) };
-					// one coverage check: every unit read by every stage that should read it (plan §3.3)
-					x.coverage = planCoverage({
-						plan: p.plan,
-						aiOn,
-						refused,
-						hunt: {
-							state: !aiOn
-								? { kind: "off", why: "AI off" }
-								: refused
-									? { kind: "skipped", why: "too large" }
-									: !hunted || hunted.status === "skipped"
-										? { kind: "skipped", why: hunted?.detail ?? "nothing to read" }
-										: { kind: "ran" },
-							...(hunted?.unitReads ? { reads: hunted.unitReads } : {}),
-						},
-						design: {
-							state:
-								!design || design.status === "disabled"
-									? { kind: "off", why: design?.detail ?? "disabled" }
-									: design.status === "skipped"
-										? { kind: "skipped", why: design.detail ?? "skipped" }
-										: design.status === "failed" && !design.unitReads
-											? { kind: "failed", why: design.detail ?? "failed" }
-											: { kind: "ran" },
-							...(design?.unitReads ? { reads: design.unitReads } : {}),
-						},
-						checks: [...new Set([...Object.keys(checks?.reads ?? {}), ...Object.keys(checks?.scanned ?? {})])].map(
-							(origin) => ({
-								name: origin.replace(/^check:/, ""),
-								reads: checks?.reads?.[origin] ?? {},
-								...(checks?.matched?.[origin] ? { files: checks.matched[origin] } : {}),
-								...(checks?.scanned?.[origin] ? { scanned: checks.scanned[origin] } : {}),
-							}),
-						),
-						ocr,
-					});
+					x.coverage = cov;
 				});
 			} finally {
 				unlimitTask(runtime.taskId);
@@ -529,6 +762,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				],
 				w.funnel,
 			);
+			const recheckVerdicts = w.recheck?.verdicts;
 			const agg: Aggregated = aggregate({
 				findings: allFindings,
 				anchors,
@@ -541,9 +775,10 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				checkCoverage: new Map(Object.entries(w.checks?.coverage ?? {}).map(([k, v]) => [k, new Set(v)] as const)),
 				reranOrigins: new Set([...(w.ai?.ranOrigins ?? []), ...(w.checks?.ranOrigins ?? [])]),
 				...(w.coverage ? { reread: w.coverage.reread } : {}),
+				...(recheckVerdicts ? { recheckVerdicts } : {}),
 			});
 
-			// 3. publish: inline comments → threads → resolve fixed → summary → check
+			// 3. publish: inline comments → threads → resolve fixed → summary → check → PR description (non-blocking)
 			const pub = publisherFor(runtime, input, context);
 			const runId = `${input.generation}.${runtime.taskId}`;
 			const comments = await prepareInlineComments(p, agg.inline, runId);
@@ -561,18 +796,23 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			if (await superseded(runtime, input, context)) return finishSuperseded(runtime, input, context);
 			const { owner, repo, number } = parsePrKey(input.pr);
 			const gh = s.github(input.installationId);
-			// threads are needed to resolve fixed findings, and to leave threads the developer resolved out of "Fix before
-			// merge" (any open finding with a comment); the latter is presentation only, so a failed read isn't fatal
+			const st = await runtime.snapshot(PrStateDoc, input.pr, context);
+			// threads are needed to resolve fixed findings, leave writer-resolved threads out of "Fix before merge",
+			// and score thread resolutions accurately in confidence
 			const needThreads = posted.size > 0 || agg.fixed.length > 0;
-			const commented = Object.values(ledger).some((e) => e.status === "open" && e.commentId !== null);
+			const hasOpenOrUnknown = Object.values(ledger).some((e) => e.status === "open" || e.status === "unknown");
+			let threadsUnavailable = false;
 			const threads = needThreads
 				? await gh.reviewThreads(owner, repo, number)
-				: commented
-					? await gh.reviewThreads(owner, repo, number).catch(() => [])
+				: hasOpenOrUnknown
+					? await gh.reviewThreads(owner, repo, number).catch(() => {
+							threadsUnavailable = true;
+							return [];
+						})
 					: [];
 			const threadByComment = new Map(threads.map((t) => [t.firstCommentId, t]));
 
-			const { nextLedger, fixedNow, possiblyFixed, resolveTargets } = reconcileLedger({
+			const { nextLedger, fixedNow, possiblyFixed, resolveTargets, fixedNoteTargets } = reconcileLedger({
 				ledger,
 				agg,
 				headSha: input.headSha,
@@ -580,16 +820,48 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				rejectedFps,
 				threadByComment,
 				botLogin: s.botLogin,
+				...(recheckVerdicts ? { recheckVerdicts } : {}),
 			});
 			for (const r of resolveTargets) await pub.resolveFixed(r.fp, r.commentId, r.threadId, input.headSha);
+			for (const r of fixedNoteTargets) await pub.noteFixed(r.fp, r.commentId, r.threadId, input.headSha);
 
-			const st = await runtime.snapshot(PrStateDoc, input.pr, context);
+			const writerLogins = await resolveWriters(gh, owner, repo, st?.author ?? "", s.botLogin, [
+				...threads.filter((t) => t.isResolved).map((t) => t.resolvedBy ?? ""),
+				...Object.values(nextLedger).flatMap((e) => [e.resolvedBy ?? "", e.suppressedBy ?? ""]),
+			]);
+			const writerResolvedComments = new Set(
+				threads
+					.filter((t) => t.isResolved && !!t.resolvedBy && writerLogins.has(t.resolvedBy))
+					.map((t) => t.firstCommentId),
+			);
+			const resolvedComments = new Set(threads.filter((t) => t.isResolved).map((t) => t.firstCommentId));
+
+			const aiCoverage: ConfidenceCoverage = w.aiCoverage
+				? { full: w.aiCoverage.full, reasons: w.aiCoverage.reasons }
+				: { full: false, reasons: ["AI coverage unknown"] };
+			const confidence = scoreConfidence({
+				headSha: input.headSha,
+				gate,
+				entries: Object.values(nextLedger),
+				threadByComment,
+				writerLogins,
+				coverage: aiCoverage,
+			});
+			const codeownerRules = p.base.codeowners ? parseCodeowners(p.base.codeowners) : [];
+			const humanTriggers = deterministicHumanReview({
+				changedPaths: p.changedPaths,
+				coverage: aiCoverage,
+				humanPaths: p.base.config.description.humanPaths,
+				respectCodeowners: p.base.config.description.respectCodeowners,
+				codeownerRules,
+			});
+
 			const reviewedShas = [...(st?.lastReviewedSha ? [st.lastReviewedSha] : []), input.headSha];
 			const tokens = (w.ai?.tokens ?? 0) + (w.checks?.tokens ?? 0);
 			const usd = (w.ai?.usd ?? 0) + (w.checks?.usd ?? 0);
 			const shownInLists = allFindings.filter((f) => {
-				const st = ledger[fingerprint(f)]?.status;
-				return st !== "suppressed" && st !== "waived";
+				const lst = ledger[fingerprint(f)]?.status;
+				return lst !== "suppressed" && lst !== "waived";
 			});
 			// a finding with an inline comment (or a would-be-inline one) is in "Fix before merge" already, even when this
 			// run placed it in the summary: never list it twice
@@ -604,7 +876,8 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				runId,
 				headSha: input.headSha,
 				pr: { owner, repo, number },
-				resolvedComments: new Set(threads.filter((t) => t.isResolved).map((t) => t.firstCommentId)),
+				resolvedComments,
+				writerResolvedComments,
 				gate,
 				scans,
 				posted: posted.size,
@@ -630,6 +903,30 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				...(w.coverage?.gaps.length ? { gaps: w.coverage.gaps } : {}),
 				...(w.coverage?.ocrNotes.length ? { ocrNotes: w.coverage.ocrNotes } : {}),
 				...(fsum ? { funnel: fsum } : {}),
+				confidence,
+				showConfidence: p.base.config.confidence.show,
+				humanTriggers,
+				...(w.recheck
+					? {
+							recheck: {
+								checked: w.recheck.checked,
+								fixed: w.recheck.fixed,
+								stillOpen: w.recheck.stillOpen,
+								status: w.recheck.status,
+								...(w.recheck.detail ? { detail: w.recheck.detail } : {}),
+							},
+						}
+					: {}),
+				...(w.describe
+					? {
+							describe: {
+								status: w.describe.status,
+								...(w.describe.mode ? { mode: w.describe.mode } : {}),
+								...(w.describe.detail ? { detail: w.describe.detail } : {}),
+							},
+						}
+					: {}),
+				...(threadsUnavailable ? { threadsUnavailable: true } : {}),
 				...(p.plan.stackNudge ? { stackNudge: p.plan.stackNudge } : {}),
 				...(sizeNote ? { size: sizeNote } : {}),
 				...(p.plan.areas.length > 1
@@ -645,9 +942,73 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				reviewedShas,
 			});
 			if (await superseded(runtime, input, context)) return finishSuperseded(runtime, input, context);
-			await pub.upsertSummary(summary, `final.${input.generation}`);
+			const summaryCommentId = await pub.upsertSummary(summary, `final.${input.generation}`);
 			const check = renderCheck(gate, scans, checkText);
 			if (w.checkRunId) await pub.completeCheck(w.checkRunId, gate.conclusion, check.title, check.summary, check.text);
+
+			// Update bounded PR description AFTER completing the Check Run, catching non-abort errors so a PATCH failure
+			// never fails the merge gate.
+			try {
+				if (!(await superseded(runtime, input, context))) {
+					if (p.base.config.description.enabled) {
+						const blockingSet = new Set(gate.blocking.map((b) => b.fp));
+						const stillOpenAtHead = (e: LedgerEntry) =>
+							e.recheck?.sha === input.headSha && e.recheck.status === "confirmed";
+						const openFixEntries = Object.values(nextLedger).filter(
+							(e) =>
+								e.status === "open" &&
+								(e.commentId !== null || e.inSummary || blockingSet.has(e.fp)) &&
+								!(
+									e.commentId !== null &&
+									!blockingSet.has(e.fp) &&
+									resolvedComments.has(e.commentId) &&
+									(writerResolvedComments.has(e.commentId) || !stillOpenAtHead(e))
+								),
+						);
+						const overviewSkippedReason =
+							w.size?.kind === "refused"
+								? "Branch overview skipped because this PR exceeds the automatic AI review ceiling"
+								: !input.aiEnabled
+									? st?.authorIsBot
+										? "Branch overview skipped (bot PR)"
+										: "Branch overview skipped (AI disabled)"
+									: !p.base.config.ai
+										? "Branch overview skipped (AI disabled in repo config)"
+										: w.describe?.status === "failed" && !w.overview
+											? "Branch overview unavailable (narrator failed)"
+											: undefined;
+						const desc = renderDescription({
+							runId,
+							headSha: input.headSha,
+							pr: { owner, repo, number },
+							summaryCommentId,
+							overview: w.overview ?? null,
+							overviewStale: !!w.overviewStale,
+							...(overviewSkippedReason ? { overviewSkippedReason } : {}),
+							openFixEntries,
+							humanTriggers,
+							humanReviewEnabled: p.base.config.description.humanReview,
+							diagramEnabled: p.base.config.description.diagram,
+							confidence,
+							showConfidence: p.base.config.confidence.show,
+						});
+						await pub.upsertDescription(desc.block, `final.${input.generation}`, {
+							expectedHeadSha: input.headSha,
+							shrink: desc.shrink,
+						});
+					} else {
+						await pub.upsertDescription("", `final.${input.generation}`, {
+							expectedHeadSha: input.headSha,
+						});
+					}
+				}
+			} catch (e: unknown) {
+				if (runtime.signal.aborted) throw e;
+				s.log.warn(
+					{ pr: input.pr, err: redactSecrets(errorMessage(e)) },
+					"PR description update failed (non-blocking)",
+				);
+			}
 
 			await runtime.commit(async (tx: Tx) => {
 				// merge into the CURRENT ledger: a waiver/suppression recorded by a reply while we were publishing
@@ -683,6 +1044,12 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				) {
 					st.lastReviewedSha = input.headSha;
 					st.unreadPaths = w?.unread ?? [];
+					if (w.aiCoverage) st.aiCoverage = w.aiCoverage;
+					if (w.overview || w.unitSummariesByPath !== undefined) {
+						const ov = await tx.doc(OverviewDoc, input.pr, null);
+						if (w.overview) ov.overview = w.overview;
+						if (w.unitSummariesByPath !== undefined) ov.unitSummariesByPath = w.unitSummariesByPath;
+					}
 				}
 				await release(tx, input.pr, runtime.taskId);
 				return {
@@ -827,4 +1194,24 @@ function astGrepBin(): string {
 	const tools = services().scanners.toolsDir;
 	const candidates = [tools ? join(tools, "ast-grep") : "", join(ROOT, "node_modules/.bin/ast-grep")].filter(Boolean);
 	return candidates.find((c) => existsSync(c)) ?? "ast-grep";
+}
+
+const WRITE_PERMS = new Set(["admin", "maintain", "write"]);
+async function resolveWriters(
+	gh: ReturnType<ReturnType<typeof services>["github"]>,
+	owner: string,
+	repo: string,
+	prAuthor: string,
+	botLogin: string,
+	logins: Iterable<string>,
+): Promise<Set<string>> {
+	const check = [...new Set(logins)].filter((u) => !!u && u !== prAuthor && u !== botLogin && !u.endsWith("[bot]"));
+	const out = new Set<string>();
+	await Promise.all(
+		check.map(async (login) => {
+			const perm = await gh.permission(owner, repo, login).catch(() => "none" as const);
+			if (WRITE_PERMS.has(perm)) out.add(login);
+		}),
+	);
+	return out;
 }

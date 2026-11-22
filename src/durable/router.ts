@@ -127,6 +127,13 @@ export function reduce(
 	switch (event.type) {
 		case "pr": {
 			const { snap } = event;
+			// Metadata edits (including Bumblebee's own description PATCH) must not overwrite headSha/baseSha if delivered out of order.
+			if (event.action === "edited_meta") {
+				state.title = snap.title;
+				state.body = snap.body;
+				state.updatedAt = now;
+				break;
+			}
 			const headChanged = state.headSha !== "" && state.headSha !== snap.headSha;
 			applySnap(snap);
 			// the webhook maps a reopen into draft to `draft`, and a closed PR can't otherwise be converted to draft:
@@ -151,7 +158,6 @@ export function reduce(
 				});
 				break;
 			}
-			if (event.action === "edited_meta") break;
 			const reason: ReviewReason = event.action;
 			if (event.action === "push" && !headChanged && state.lastReviewedSha === snap.headSha) break; // replayed push
 			newGeneration(reason, false);

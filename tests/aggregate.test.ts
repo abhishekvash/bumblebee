@@ -210,4 +210,96 @@ describe("aggregate", () => {
 		assert.deepEqual(new Set(agg.fixed), new Set(["fpScanFixed", "fpAiReverted"]));
 		assert.deepEqual(agg.possiblyFixed, ["fpAiReread"]);
 	});
+
+	it("applies recheckVerdicts (fixed on unknown, still_open blocks possiblyFixed, singleSignalFixed for high/crit AI)", () => {
+		const agg = aggregate({
+			findings: [],
+			anchors,
+			ledger: {
+				fpUnknownFixed: entry({
+					fp: "fpUnknownFixed",
+					origin: "ai:ocr",
+					path: "src/b.ts",
+					deterministic: false,
+					blocking: false,
+					severity: "medium",
+					status: "unknown",
+				}),
+				fpStillOpen: entry({
+					fp: "fpStillOpen",
+					origin: "ai:ocr",
+					path: "src/a.ts",
+					deterministic: false,
+					blocking: false,
+					severity: "medium",
+					status: "open",
+				}),
+				fpHighOneSignal: entry({
+					fp: "fpHighOneSignal",
+					origin: "ai:hunt",
+					path: "src/c.ts",
+					deterministic: false,
+					blocking: false,
+					severity: "high",
+					status: "open",
+				}),
+				fpHighTwoSignal: entry({
+					fp: "fpHighTwoSignal",
+					origin: "ai:ocr",
+					path: "src/d.ts",
+					deterministic: false,
+					blocking: false,
+					severity: "high",
+					status: "open",
+				}),
+				fpUnverified: entry({
+					fp: "fpUnverified",
+					origin: "ai:ocr",
+					path: "src/e.ts",
+					deterministic: false,
+					blocking: false,
+					severity: "medium",
+					status: "open",
+				}),
+			},
+			minSeverity: "medium",
+			completedScanners: new Set(),
+			scannerCoverage: new Map(),
+			deltaPaths: new Set(["src/a.ts", "src/c.ts", "src/d.ts"]),
+			prPaths: new Set(["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts", "src/e.ts"]),
+			reranOrigins: new Set(["ai:ocr"]),
+			reread: { "ai:ocr": ["src/a.ts", "src/d.ts"] },
+			recheckVerdicts: {
+				fpUnknownFixed: { status: "fixed" },
+				fpStillOpen: { status: "still_open" },
+				fpHighOneSignal: { status: "fixed" },
+				fpHighTwoSignal: { status: "fixed" },
+				fpUnverified: { status: "unverified" },
+			},
+		});
+
+		assert.ok(agg.fixed.includes("fpUnknownFixed"), "verified fixed on unknown medium moves to fixed");
+		assert.ok(
+			!agg.possiblyFixed.includes("fpStillOpen"),
+			"still_open prevents possiblyFixed even when re-read without re-report",
+		);
+		assert.ok(
+			!agg.fixed.includes("fpHighOneSignal"),
+			"H-A: high/crit AI with only recheck fixed and no origin re-read must NOT enter agg.fixed",
+		);
+		assert.ok(
+			agg.singleSignalFixed?.includes("fpHighOneSignal"),
+			"H-A: high/crit AI single-signal fixed goes to singleSignalFixed",
+		);
+		assert.ok(
+			agg.fixed.includes("fpHighTwoSignal") && !agg.singleSignalFixed?.includes("fpHighTwoSignal"),
+			"two-signal high AI (recheck fixed + origin re-read) promotes cleanly to agg.fixed",
+		);
+		assert.ok(
+			!agg.fixed.includes("fpUnverified") &&
+				!agg.possiblyFixed.includes("fpUnverified") &&
+				!agg.singleSignalFixed?.includes("fpUnverified"),
+			"unverified recheck leaves open finding unchanged",
+		);
+	});
 });

@@ -17,6 +17,53 @@ export const CONFIGURABLE_SCANNERS = new Set(
 		.map(([name]) => name),
 );
 
+const SCANNER_FILES = [
+	".gitleaks.toml",
+	".betterleaks.toml",
+	".gitleaksignore",
+	".betterleaksignore",
+	".semgrepignore",
+	".checkov.yml",
+	".checkov.yaml",
+	"osv-scanner.toml",
+	".github/actionlint.yaml",
+	".github/actionlint.yml",
+];
+
+/** Sensitive policy/config paths always surfaced in "Needs human review" (cannot be removed by repo config). */
+export const BUILTIN_POLICY_PATHS: readonly string[] = [
+	".bumblebee/**",
+	".opencodereview/**",
+	".github/workflows/**",
+	".github/actions/**",
+	"CODEOWNERS",
+	".github/CODEOWNERS",
+	"docs/CODEOWNERS",
+	...SCANNER_FILES,
+];
+
+/** Default high-impact paths surfaced in "Needs human review" (overridable via `description.humanPaths`). */
+export const DEFAULT_HUMAN_PATHS: readonly string[] = [
+	"**/auth/**",
+	"**/*migration*/**",
+	"**/db/migrate/**",
+	"**/{infra,terraform,deploy,k8s,helm}/**",
+	"**/Dockerfile*",
+	".github/dependabot.yml",
+];
+
+const DescriptionConfigSchema = z.object({
+	enabled: z.boolean().default(true),
+	diagram: z.boolean().default(true),
+	humanReview: z.boolean().default(true),
+	humanPaths: z.array(z.string()).default([...DEFAULT_HUMAN_PATHS]),
+	respectCodeowners: z.boolean().default(true),
+});
+
+const ConfidenceConfigSchema = z.object({
+	show: z.boolean().default(true),
+});
+
 const RepoConfigSchema = z.object({
 	enabled: z.boolean().default(true),
 	exclude: z.array(z.string()).default([]),
@@ -30,6 +77,9 @@ const RepoConfigSchema = z.object({
 		.default({}),
 	background: z.string().optional(),
 	ai: z.boolean().default(true),
+	// Zod 4 requires `.prefault({})` so inner defaults inside nested objects still apply when omitted.
+	description: DescriptionConfigSchema.prefault({}),
+	confidence: ConfidenceConfigSchema.prefault({}),
 });
 
 const KNOWN_CONFIG_KEYS = new Set(Object.keys(RepoConfigSchema.shape));
@@ -43,6 +93,16 @@ export type RepoConfig = {
 	readonly checks: { readonly design?: boolean };
 	readonly background?: string;
 	readonly ai: boolean;
+	readonly description: {
+		readonly enabled: boolean;
+		readonly diagram: boolean;
+		readonly humanReview: boolean;
+		readonly humanPaths: string[];
+		readonly respectCodeowners: boolean;
+	};
+	readonly confidence: {
+		readonly show: boolean;
+	};
 };
 
 function toRepoConfig(raw: z.infer<typeof RepoConfigSchema>): RepoConfig {
@@ -55,6 +115,16 @@ function toRepoConfig(raw: z.infer<typeof RepoConfigSchema>): RepoConfig {
 		checks: raw.checks.design !== undefined ? { design: raw.checks.design } : {},
 		...(raw.background !== undefined ? { background: raw.background } : {}),
 		ai: raw.ai,
+		description: {
+			enabled: raw.description?.enabled ?? true,
+			diagram: raw.description?.diagram ?? true,
+			humanReview: raw.description?.humanReview ?? true,
+			humanPaths: raw.description?.humanPaths ?? [...DEFAULT_HUMAN_PATHS],
+			respectCodeowners: raw.description?.respectCodeowners ?? true,
+		},
+		confidence: {
+			show: raw.confidence?.show ?? true,
+		},
 	};
 }
 
@@ -91,22 +161,10 @@ export type BaseConfig = {
 	readonly learningsMd?: string;
 	readonly checks: CheckDef[];
 	readonly ocrRuleJson?: string;
+	readonly codeowners?: string;
 	/** Scanner config files from base, by repo path (e.g. ".gitleaks.toml"). */
 	readonly scannerFiles: Record<string, string>;
 };
-
-const SCANNER_FILES = [
-	".gitleaks.toml",
-	".betterleaks.toml",
-	".gitleaksignore",
-	".betterleaksignore",
-	".semgrepignore",
-	".checkov.yml",
-	".checkov.yaml",
-	"osv-scanner.toml",
-	".github/actionlint.yaml",
-	".github/actionlint.yml",
-];
 
 function splitFrontmatter(text: string): { data: unknown; body: string } {
 	const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text);
@@ -209,6 +267,8 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 	const reviewMd = await read(".bumblebee/review.md");
 	const learningsMd = await read(".bumblebee/learnings.md");
 	const ocrRuleJson = await showFile(mirror, baseSha, ".opencodereview/rule.json");
+	const codeowners =
+		(await read(".github/CODEOWNERS")) ?? (await read("CODEOWNERS")) ?? (await read("docs/CODEOWNERS"));
 	return {
 		config,
 		configErrors: errors,
@@ -216,8 +276,18 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 		...(learningsMd !== undefined ? { learningsMd } : {}),
 		checks,
 		...(ocrRuleJson !== undefined ? { ocrRuleJson } : {}),
+		...(codeowners !== undefined ? { codeowners } : {}),
 		scannerFiles,
 	};
+}
+
+function salvageNested(shape: Record<string, z.ZodTypeAny>, raw: Record<string, unknown>): Record<string, unknown> {
+	const kept: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(raw)) {
+		const field = shape[k];
+		if (field && field.safeParse(v).success) kept[k] = v;
+	}
+	return kept;
 }
 
 /**
@@ -228,7 +298,17 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 function salvage(yaml: unknown): RepoConfig {
 	const raw = isRecord(yaml) ? yaml : {};
 	const kept: Record<string, unknown> = {};
-	for (const [k, v] of Object.entries(raw)) if (RepoConfigSchema.safeParse({ [k]: v }).success) kept[k] = v;
+	for (const [k, v] of Object.entries(raw)) {
+		if (RepoConfigSchema.safeParse({ [k]: v }).success) {
+			kept[k] = v;
+		} else if (k === "description" && isRecord(v)) {
+			const sub = salvageNested(DescriptionConfigSchema.shape, v);
+			if (Object.keys(sub).length > 0) kept[k] = sub;
+		} else if (k === "confidence" && isRecord(v)) {
+			const sub = salvageNested(ConfidenceConfigSchema.shape, v);
+			if (Object.keys(sub).length > 0) kept[k] = sub;
+		}
+	}
 	const config = toRepoConfig(RepoConfigSchema.parse(kept));
 	return { ...config, ai: "ai" in kept ? config.ai : false };
 }

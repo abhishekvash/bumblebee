@@ -134,4 +134,190 @@ describe("ledger reconciliation & concurrent merge", () => {
 		assert.equal(merged.fp2?.suppressedBy, "dev");
 		assert.ok(merged.fpExtra, "entries already in current ledger are preserved");
 	});
+
+	it("preserves extended fields across re-seen entries, enforces precedence, and routes single-signal fixed AI", () => {
+		const prevSeen = entry({
+			fp: "fpSeen",
+			origin: "ai:ocr",
+			deterministic: false,
+			blocking: false,
+			severity: "high",
+			commentId: 11,
+			threadId: "T_seen",
+			resolvedBy: "maintainer",
+			impact: "broken",
+			verify: "confirmed",
+			disposition: "fix",
+			claim: "old claim",
+			recheck: { sha: "sha0", status: "confirmed", note: "old note" },
+		});
+		const prevPossibly = entry({
+			fp: "fpStillOpen",
+			origin: "ai:ocr",
+			deterministic: false,
+			blocking: false,
+			severity: "medium",
+			commentId: 22,
+			threadId: "T_open",
+			status: "open",
+		});
+		const prevSingle = entry({
+			fp: "fpSingle",
+			origin: "ai:hunt",
+			deterministic: false,
+			blocking: false,
+			severity: "high",
+			commentId: 33,
+			threadId: "T_single",
+			status: "open",
+		});
+		const prevWaived = entry({
+			fp: "fpWaived",
+			origin: "ai:ocr",
+			deterministic: false,
+			blocking: false,
+			severity: "high",
+			status: "waived",
+			waiver: { by: "lead", reason: "accepted", at: 1 },
+		});
+
+		const prevUnverified = entry({
+			fp: "fpUnverified",
+			origin: "ai:ocr",
+			deterministic: false,
+			blocking: false,
+			severity: "medium",
+			commentId: 44,
+			threadId: "T_unv",
+			status: "open",
+		});
+
+		const reseenFinding = {
+			origin: { kind: "ai" as const, reviewer: "ocr" as const },
+			rule: "r1",
+			path: "src/a.ts",
+			startLine: 10,
+			endLine: 10,
+			severity: "high" as const,
+			title: "Bug",
+			body: "Null pointer when user missing",
+			blocking: false,
+			meta: { verify: "confirmed" as const, trigger: "user === null" },
+		};
+		const placed = {
+			fp: "fpSeen",
+			finding: reseenFinding,
+			anchor: { kind: "line" as const, path: "src/a.ts", line: 10, side: "RIGHT" as const },
+		};
+
+		const { nextLedger, fixedNow, possiblyFixed, resolveTargets, fixedNoteTargets } = reconcileLedger({
+			ledger: {
+				fpSeen: prevSeen,
+				fpStillOpen: prevPossibly,
+				fpSingle: prevSingle,
+				fpWaived: prevWaived,
+				fpUnverified: prevUnverified,
+			},
+			agg: {
+				all: [placed],
+				inline: [],
+				summaryOnly: [],
+				fixed: [],
+				singleSignalFixed: ["fpSingle"],
+				possiblyFixed: ["fpStillOpen"],
+				hidden: 0,
+			},
+			headSha: "sha2",
+			posted: new Map(),
+			rejectedFps: new Set(),
+			threadByComment: new Map([
+				[11, { id: "T_seen", isResolved: true, resolvedBy: "maintainer", replies: [] }],
+				[33, { id: "T_single", isResolved: false, replies: [] }],
+			]),
+			botLogin: "bumblebee[bot]",
+			recheckVerdicts: {
+				// seen again > recheck fixed
+				fpSeen: { status: "fixed", note: "stale recheck" },
+				// recheck still_open > possiblyFixed
+				fpStillOpen: { status: "still_open", note: "bug still present at line 12" },
+				// single-signal high/crit AI fix stays unknown + fixedNoteTargets
+				fpSingle: { status: "fixed", note: "looks guarded" },
+				// waived must never be overwritten by recheckVerdicts
+				fpWaived: { status: "fixed" },
+				// unverified leaves status open
+				fpUnverified: { status: "unverified" },
+			},
+		});
+
+		// Extended fields preserved / refreshed on re-seen entry
+		assert.equal(nextLedger.fpSeen?.status, "open", "seen again beats recheck fixed");
+		assert.equal(nextLedger.fpSeen?.verify, "confirmed");
+		assert.equal(nextLedger.fpSeen?.impact, "broken");
+		assert.equal(nextLedger.fpSeen?.disposition, "fix");
+		assert.equal(nextLedger.fpSeen?.resolvedBy, "maintainer");
+		assert.deepEqual(nextLedger.fpSeen?.recheck, { sha: "sha0", status: "confirmed", note: "old note" });
+		assert.match(nextLedger.fpSeen?.claim ?? "", /Trigger: user === null/);
+
+		// recheck still_open beats possiblyFixed and omits from returned possiblyFixed
+		assert.equal(nextLedger.fpStillOpen?.status, "open");
+		assert.deepEqual(nextLedger.fpStillOpen?.recheck, {
+			sha: "sha2",
+			status: "confirmed",
+			note: "bug still present at line 12",
+		});
+
+		// waived is untouched by recheckVerdicts; unverified leaves open untouched
+		assert.equal(nextLedger.fpWaived?.status, "waived");
+		assert.equal(nextLedger.fpUnverified?.status, "open");
+		assert.deepEqual(nextLedger.fpUnverified?.recheck, { sha: "sha2", status: "unverified" });
+
+		// H-A: single-signal high/crit AI stays at status "unknown" (c=0.5, NOT fixedNow), emits fixedNoteTargets
+		assert.equal(fixedNow.length, 0);
+		assert.deepEqual(
+			possiblyFixed.map((e) => e.fp),
+			["fpSingle"],
+		);
+		assert.equal(nextLedger.fpSingle?.status, "unknown");
+		assert.deepEqual(nextLedger.fpSingle?.recheck, { sha: "sha2", status: "fixed", note: "looks guarded" });
+		assert.deepEqual(resolveTargets, []);
+		assert.deepEqual(fixedNoteTargets, [{ fp: "fpSingle", commentId: 33, threadId: "T_single" }]);
+
+		// Re-running on sha3 when still single-signal must NOT emit duplicate fixedNoteTargets
+		const push3 = reconcileLedger({
+			ledger: nextLedger,
+			agg: {
+				all: [],
+				inline: [],
+				summaryOnly: [],
+				fixed: [],
+				singleSignalFixed: ["fpSingle"],
+				possiblyFixed: [],
+				hidden: 0,
+			},
+			headSha: "sha3",
+			posted: new Map(),
+			rejectedFps: new Set(),
+			threadByComment: new Map([[33, { id: "T_single", isResolved: false, replies: [] }]]),
+			botLogin: "bumblebee[bot]",
+			recheckVerdicts: { fpSingle: { status: "fixed" } },
+		});
+		assert.equal(push3.nextLedger.fpSingle?.status, "unknown");
+		assert.deepEqual(push3.fixedNoteTargets, []);
+		assert.deepEqual(push3.resolveTargets, []);
+
+		// Second signal arriving on sha4 (e.g. origin re-read without re-report -> agg.fixed) promotes to fixed + resolveTargets
+		const push4 = reconcileLedger({
+			ledger: push3.nextLedger,
+			agg: { all: [], inline: [], summaryOnly: [], fixed: ["fpSingle"], possiblyFixed: [], hidden: 0 },
+			headSha: "sha4",
+			posted: new Map(),
+			rejectedFps: new Set(),
+			threadByComment: new Map([[33, { id: "T_single", isResolved: false, replies: [] }]]),
+			botLogin: "bumblebee[bot]",
+			recheckVerdicts: { fpSingle: { status: "fixed" } },
+		});
+		assert.equal(push4.nextLedger.fpSingle?.status, "fixed");
+		assert.equal(push4.fixedNow.length, 1);
+		assert.deepEqual(push4.resolveTargets, [{ fp: "fpSingle", commentId: 33, threadId: "T_single" }]);
+	});
 });

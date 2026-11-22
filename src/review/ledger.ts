@@ -1,16 +1,48 @@
 /**
  * Pure ledger transitions for the `publish` phase:
- *   - reconcile aggregated findings, posted comments, and fixed/possibly-fixed entries into the next ledger;
- *   - decide which resolved-fixed review threads are safe to auto-resolve (never a thread with a human reply or
- *     another still-open finding);
+ *   - reconcile aggregated findings, posted comments, recheck verdicts, and fixed/possibly-fixed entries;
+ *   - decide which resolved-fixed review threads are safe to auto-resolve (never a thread with a human reply,
+ *     another still-open finding, or a single-signal high/critical AI recheck);
  *   - merge into the live ledger on commit so waivers/suppressions recorded concurrently by a reply always win.
  */
-import { isDeterministic, originKey } from "../core/finding.ts";
-import type { LedgerEntry } from "../durable/docs.ts";
+import { type Finding, isDeterministic, originKey, SEVERITY_RANK } from "../core/finding.ts";
+import type { FindingDisposition, LedgerEntry } from "../durable/docs.ts";
 import type { Aggregated } from "./aggregate.ts";
 
-export type ThreadState = { id: string; isResolved: boolean; replies: readonly { author: string }[] };
+export type ThreadState = {
+	id: string;
+	isResolved: boolean;
+	resolvedBy?: string | null;
+	replies: readonly { author: string }[];
+};
 export type ResolveTarget = { fp: string; commentId: number; threadId: string };
+
+function dispositionOf(f: Finding, commentId: number | null, inSummary: boolean): FindingDisposition {
+	if (f.meta?.preexisting === true) return "preexisting";
+	if (f.meta?.verify === "refuted") return "refuted";
+	if (f.meta?.placement === "merged") return "merged";
+	if (f.origin.kind === "design" && f.meta?.placement !== "inline") return "design";
+	if (f.blocking || commentId !== null || inSummary) return "fix";
+	const v = f.meta?.verify;
+	const p = f.meta?.placement;
+	const isHunter = f.origin.kind === "ai" && f.origin.reviewer === "hunt";
+	if (
+		p === "summary" ||
+		isHunter ||
+		(f.origin.kind !== "scanner" && v === "confirmed" && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.medium) ||
+		(f.origin.kind === "ai" && v === "unverified" && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.high)
+	) {
+		return "worth";
+	}
+	return "minor";
+}
+
+function claimExcerpt(f: Finding): string {
+	return [f.title, f.meta?.trigger ? `Trigger: ${f.meta.trigger}` : "", f.body.trim()]
+		.filter(Boolean)
+		.join(" — ")
+		.slice(0, 600);
+}
 
 export function reconcileLedger(a: {
 	ledger: Readonly<Record<string, LedgerEntry>>;
@@ -20,14 +52,19 @@ export function reconcileLedger(a: {
 	rejectedFps: ReadonlySet<string>;
 	threadByComment: ReadonlyMap<number, ThreadState>;
 	botLogin: string;
+	recheckVerdicts?: Readonly<Record<string, { status: "fixed" | "still_open" | "unverified"; note?: string }>>;
 }): {
 	nextLedger: Record<string, LedgerEntry>;
 	fixedNow: LedgerEntry[];
 	possiblyFixed: LedgerEntry[];
 	resolveTargets: ResolveTarget[];
+	fixedNoteTargets: ResolveTarget[];
 } {
 	const nextLedger: Record<string, LedgerEntry> = { ...a.ledger };
+	const seenInRun = new Set<string>();
+
 	for (const pl of a.agg.all) {
+		seenInRun.add(pl.fp);
 		const f = pl.finding;
 		const prev = nextLedger[pl.fp];
 		const shownInSummary = a.agg.summaryOnly.some((x) => x.fp === pl.fp) || a.rejectedFps.has(pl.fp);
@@ -35,6 +72,14 @@ export function reconcileLedger(a: {
 		// resolved, so it must be listed in the summary again rather than counted as "already commented"
 		const reopened = prev?.status === "fixed";
 		const commentId = a.posted.get(pl.fp) ?? (reopened && shownInSummary ? null : (prev?.commentId ?? null));
+		const inSummary = reopened ? shownInSummary : prev?.inSummary || shownInSummary;
+		const t = commentId !== null ? a.threadByComment.get(commentId) : undefined;
+		const resolvedBy = t ? (t.isResolved ? (t.resolvedBy ?? null) : null) : prev?.resolvedBy;
+		const verify = f.meta?.verify === "confirmed" || f.meta?.verify === "unverified" ? f.meta.verify : prev?.verify;
+		const impact = f.meta?.impact ?? prev?.impact;
+		const claim = claimExcerpt(f) || prev?.claim;
+		const disposition = dispositionOf(f, commentId, inSummary);
+
 		nextLedger[pl.fp] = {
 			fp: pl.fp,
 			origin: originKey(f.origin),
@@ -51,19 +96,33 @@ export function reconcileLedger(a: {
 			firstSeenSha: prev?.firstSeenSha ?? a.headSha,
 			lastSeenSha: a.headSha,
 			commentId,
-			threadId: commentId
-				? (a.threadByComment.get(commentId)?.id ?? prev?.threadId ?? null)
-				: reopened
-					? null
-					: (prev?.threadId ?? null),
-			inSummary: reopened ? shownInSummary : prev?.inSummary || shownInSummary,
+			threadId: commentId ? (t?.id ?? prev?.threadId ?? null) : reopened ? null : (prev?.threadId ?? null),
+			inSummary,
 			waiver: prev?.waiver ?? null,
 			suppressedBy: prev?.suppressedBy ?? null,
+			...(verify !== undefined ? { verify } : {}),
+			...(impact !== undefined ? { impact } : {}),
+			disposition,
+			...(claim ? { claim } : {}),
+			...(resolvedBy !== undefined ? { resolvedBy } : {}),
+			...(prev?.recheck ? { recheck: prev.recheck } : {}),
 		};
 	}
 
+	// Sync resolvedBy for all ledger entries not seen this run so thread resolution state stays current.
+	for (const [fp, e] of Object.entries(nextLedger)) {
+		if (seenInRun.has(fp) || e.commentId === null) continue;
+		const t = a.threadByComment.get(e.commentId);
+		if (!t) continue;
+		const resolvedBy = t.isResolved ? (t.resolvedBy ?? null) : null;
+		nextLedger[fp] = { ...e, resolvedBy };
+	}
+
+	const singleSignal = new Set(a.agg.singleSignalFixed ?? []);
 	const fixedNow: LedgerEntry[] = [];
 	const resolveTargets: ResolveTarget[] = [];
+	const fixedNoteTargets: ResolveTarget[] = [];
+
 	for (const fp of a.agg.fixed) {
 		const e = nextLedger[fp];
 		if (!e) continue;
@@ -73,17 +132,89 @@ export function reconcileLedger(a: {
 		const threadStillOpen = Object.values(nextLedger).some(
 			(o) => o.fp !== fp && o.threadId === e.threadId && o.status === "open" && !a.agg.fixed.includes(o.fp),
 		);
-		if (e.commentId && e.threadId && !humanReplied && !t?.isResolved && !threadStillOpen)
+		if (e.commentId && e.threadId && !humanReplied && !t?.isResolved && !threadStillOpen) {
 			resolveTargets.push({ fp, commentId: e.commentId, threadId: e.threadId });
+		}
 		const fixedEntry: LedgerEntry = { ...e, status: "fixed", lastSeenSha: a.headSha };
 		nextLedger[fp] = fixedEntry;
 		fixedNow.push(fixedEntry);
 	}
 
-	const possiblyFixed = a.agg.possiblyFixed.map((fp) => nextLedger[fp]).filter((e): e is LedgerEntry => !!e);
+	const possiblyFixed = a.agg.possiblyFixed
+		.filter((fp) => a.recheckVerdicts?.[fp]?.status !== "still_open")
+		.map((fp) => nextLedger[fp])
+		.filter((e): e is LedgerEntry => !!e);
 	for (const e of possiblyFixed) nextLedger[e.fp] = { ...e, status: "unknown" };
 
-	return { nextLedger, fixedNow, possiblyFixed, resolveTargets };
+	// H-A: A single-signal recheck "fixed" verdict on high/critical AI never promotes status to "fixed" (nor enters
+	// fixedNow) without a second signal. Keep it at status "unknown" (c=0.5, band <=3) and notify at most once.
+	const possiblyFixedSet = new Set(possiblyFixed.map((e) => e.fp));
+	for (const fp of singleSignal) {
+		if (seenInRun.has(fp)) continue;
+		const e = nextLedger[fp];
+		if (!e || e.status === "waived" || e.status === "suppressed") continue;
+		const t = e.commentId ? a.threadByComment.get(e.commentId) : undefined;
+		const humanReplied = (t?.replies ?? []).some((r) => r.author !== a.botLogin);
+		const threadStillOpen = Object.values(nextLedger).some(
+			(o) => o.fp !== fp && o.threadId === e.threadId && o.status === "open" && !a.agg.fixed.includes(o.fp),
+		);
+		if (
+			e.commentId &&
+			e.threadId &&
+			!humanReplied &&
+			!t?.isResolved &&
+			!threadStillOpen &&
+			e.recheck?.status !== "fixed"
+		) {
+			fixedNoteTargets.push({ fp, commentId: e.commentId, threadId: e.threadId });
+		}
+		const note = a.recheckVerdicts?.[fp]?.note ? { note: a.recheckVerdicts[fp].note } : {};
+		const updated: LedgerEntry = {
+			...e,
+			status: "unknown",
+			recheck: { sha: a.headSha, status: "fixed", ...note },
+		};
+		nextLedger[fp] = updated;
+		if (!possiblyFixedSet.has(fp)) {
+			possiblyFixed.push(updated);
+			possiblyFixedSet.add(fp);
+		} else {
+			const idx = possiblyFixed.findIndex((p) => p.fp === fp);
+			if (idx >= 0) possiblyFixed[idx] = updated;
+		}
+	}
+
+	// Apply recheck verdicts AFTER possiblyFixed so:
+	//   - `seen again this run > recheck fixed` (seenInRun skipped);
+	//   - `recheck still_open > possiblyFixed` (restores status "open" and persists recheck);
+	//   - `singleSignal` already transitioned to "unknown" above is not overwritten to "fixed".
+	for (const [fp, rv] of Object.entries(a.recheckVerdicts ?? {})) {
+		if (seenInRun.has(fp) || singleSignal.has(fp)) continue;
+		const e = nextLedger[fp];
+		if (!e || e.status === "waived" || e.status === "suppressed") continue;
+		const note = rv.note ? { note: rv.note } : {};
+		if (rv.status === "fixed") {
+			nextLedger[fp] = {
+				...e,
+				status: "fixed",
+				lastSeenSha: a.headSha,
+				recheck: { sha: a.headSha, status: "fixed", ...note },
+			};
+		} else if (rv.status === "still_open") {
+			nextLedger[fp] = {
+				...e,
+				...(e.status === "unknown" ? { status: "open" as const } : {}),
+				recheck: { sha: a.headSha, status: "confirmed", ...note },
+			};
+		} else {
+			nextLedger[fp] = {
+				...e,
+				recheck: { sha: a.headSha, status: "unverified", ...note },
+			};
+		}
+	}
+
+	return { nextLedger, fixedNow, possiblyFixed, resolveTargets, fixedNoteTargets };
 }
 
 /**

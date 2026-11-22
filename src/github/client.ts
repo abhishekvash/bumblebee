@@ -56,6 +56,7 @@ export type PullInfo = {
 export type Thread = {
 	id: string;
 	isResolved: boolean;
+	resolvedBy?: string | null;
 	firstCommentId: number;
 	firstBody: string;
 	replies: { author: string; body: string }[];
@@ -65,6 +66,7 @@ export type Thread = {
 export interface GitHubPort {
 	token(): Promise<string>;
 	pull(owner: string, repo: string, number: number): Promise<PullInfo>;
+	updatePullBody?(owner: string, repo: string, number: number, body: string): Promise<void>;
 	listOpenPulls(owner: string, repo: string): Promise<PullInfo[]>;
 	permission(owner: string, repo: string, user: string): Promise<RepoPermission>;
 	createReview(
@@ -156,6 +158,10 @@ export class OctokitPort implements GitHubPort {
 	async pull(owner: string, repo: string, number: number): Promise<PullInfo> {
 		const { data: p } = await this.#octo.rest.pulls.get({ owner, repo, pull_number: number });
 		return toPull(p);
+	}
+
+	async updatePullBody(owner: string, repo: string, number: number, body: string): Promise<void> {
+		await this.#octo.rest.pulls.update({ owner, repo, pull_number: number, body });
 	}
 
 	async listOpenPulls(owner: string, repo: string): Promise<PullInfo[]> {
@@ -272,6 +278,7 @@ export class OctokitPort implements GitHubPort {
 		type Node = {
 			id: string;
 			isResolved: boolean;
+			resolvedBy?: { login: string } | null;
 			comments: { totalCount: number; nodes: Comment[] };
 		};
 		const res = await this.#octo.graphql.paginate<{
@@ -280,7 +287,7 @@ export class OctokitPort implements GitHubPort {
 			`query($owner:String!,$repo:String!,$pr:Int!,$cursor:String){
 			  repository(owner:$owner,name:$repo){ pullRequest(number:$pr){
 			    reviewThreads(first:50, after:$cursor){
-			      nodes{ id isResolved comments(first:100){ totalCount nodes{ fullDatabaseId body author{ login } } } }
+			      nodes{ id isResolved resolvedBy{ login } comments(first:100){ totalCount nodes{ fullDatabaseId body author{ login } } } }
 			      pageInfo{ hasNextPage endCursor } } } } }`,
 			{ owner, repo, pr: number },
 		);
@@ -298,6 +305,7 @@ export class OctokitPort implements GitHubPort {
 			threads.push({
 				id: t.id,
 				isResolved: t.isResolved,
+				resolvedBy: t.resolvedBy?.login ?? null,
 				firstCommentId: Number(first.fullDatabaseId),
 				firstBody: first.body,
 				replies,

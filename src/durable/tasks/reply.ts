@@ -300,6 +300,8 @@ If their point reflects a general team convention that future reviews should res
 							e.status = "suppressed";
 							e.suppressedBy = ask.author;
 						}
+						// Re-render summary & confidence score after suppressing an AI finding.
+						await requeue(tx, task.input);
 						// the thread closes only when every finding it carries is closed
 						return threadFps.some((fp) => fp !== entry.fp && l.entries[fp]?.status === "open");
 					},
@@ -340,7 +342,15 @@ async function requeue(tx: Tx, input: ReplyInput): Promise<void> {
 	const st = await tx.doc(PrStateDoc, input.pr, { installationId: input.installationId });
 	if (st.closed) return;
 	if (st.pending) st.pending.priority = true;
-	else st.pending = { generation: st.generation, reason: "command", priority: true, full: true, aiEnabled: false };
+	else
+		st.pending = {
+			generation: st.generation,
+			reason: "command",
+			priority: true,
+			full: true,
+			aiEnabled: false,
+			gateOnly: true,
+		};
 	const slots = await tx.doc(SlotsDoc);
 	enqueueWaiting(slots, input.pr, true, Date.now());
 	await kick(tx, services().settings, ReviewTask, slots);

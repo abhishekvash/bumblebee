@@ -137,7 +137,20 @@ ai: true
 checks: { design: true }
 scanners: { zizmor: true, actionlint: false }  # security scanners can't be disabled
 background: "Payments service; money is integer cents."
+description:
+  enabled: true            # maintain a bounded Bumblebee overview block in the PR description
+  diagram: true            # render a native Mermaid diagram when helpful
+  humanReview: true        # include "Needs human review" (risky paths, CODEOWNERS, coverage gaps, judgment calls)
+  humanPaths: ["**/auth/**", "**/*migration*/**", "**/db/migrate/**", "**/{infra,terraform,deploy,k8s,helm}/**", "**/Dockerfile*", ".github/dependabot.yml"]
+  respectCodeowners: true  # reads .github/CODEOWNERS, CODEOWNERS, or docs/CODEOWNERS from base/default branch
+confidence:
+  show: true               # show the deterministic 1–5 Merge Confidence score in the PR description & summary
 ```
+
+**PR overview & Merge Confidence (1–5):**
+- Bumblebee writes only between `<!-- bb:description:start -->` and `<!-- bb:description:end -->`, leaving author-written text outside the markers untouched. GitHub's `PATCH /pulls/{number}` endpoint has no conditional `If-Match`/ETag check, so Bumblebee re-reads the live PR body immediately before patching and skips no-op updates, though a concurrent manual edit in the brief window between that read and write could still race.
+- For stacked PRs, config and `CODEOWNERS` are read from the repo's default branch (not the parent PR's branch) for trust-boundary safety.
+- Confidence bands are deterministic: `5/5` (nothing open above low + full coverage), `4/5` (medium issues open), `3/5` (high open, or capped at `3/5` when not fully AI-reviewed), `2/5` (open critical or ≥2 highs), `1/5` (merge gate failed or severe multi-critical/high issues). Open findings touched or resolved on later pushes are rechecked by Opus automatically.
 
 Scope: general lint and type checking belong to the repo's own CI, not to Bumblebee. Bumblebee only runs analysis
 whose findings need triage and noise control: secrets, vulnerable dependencies, curated security rules (blocking),

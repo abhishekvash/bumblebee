@@ -24,7 +24,7 @@ import { FileCredentialStore } from "./credential-store.ts";
 export { LOGIN_PROVIDERS, type ProviderId };
 
 export type ModelRef = { readonly provider: ProviderId; readonly modelId: string };
-export type Role = "main" | "design" | "reply" | "check" | "verify" | "hunt" | "consolidate" | "ocr";
+export type Role = "main" | "design" | "reply" | "check" | "verify" | "hunt" | "consolidate" | "describe" | "ocr";
 export type RoleSpec = {
 	readonly chain: readonly [ModelRef, ...ModelRef[]];
 	readonly thinking: ModelThinkingLevel;
@@ -60,6 +60,7 @@ export function buildRoles(cfg?: Partial<ModelConfig>): Record<Role, RoleSpec> {
 		verify: { chain: opus, thinking: "medium", label: "Opus · verifier" },
 		hunt: { chain: opus, thinking: "high", label: "Opus · hunter" },
 		consolidate: { chain: opus, thinking: "medium", label: "Opus · consolidator" },
+		describe: { chain: opus, thinking: "medium", label: "Opus · PR overview" },
 		ocr: {
 			chain: [{ provider: "openai-codex", modelId: ocrModel }],
 			thinking: ocrEffort,

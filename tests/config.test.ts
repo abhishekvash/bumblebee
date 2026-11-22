@@ -90,7 +90,73 @@ describe("config/repo-config", () => {
 		assert.equal(loaded.config.ai, true, "unknown keys must not trigger salvage() and turn AI off");
 		assert.equal(loaded.config.minSeverity, "high");
 		assert.equal(loaded.config.scanners.opengrep, false);
+		assert.equal(loaded.config.description.enabled, true);
+		assert.equal(loaded.config.confidence.show, true);
 		assert.ok(loaded.configErrors.some((e) => e.includes("unknownTopKey")));
 		assert.ok(loaded.configErrors.some((e) => e.includes("madeUpScanner")));
+	});
+
+	it("applies Zod 4 nested defaults on empty/partial configs and loads base-branch CODEOWNERS (H1)", async () => {
+		const fs = await import("node:fs/promises");
+		const os = await import("node:os");
+		const path = await import("node:path");
+		const { execFile } = await import("node:child_process");
+		const { promisify } = await import("node:util");
+		const exec = promisify(execFile);
+
+		const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "bb-cfg-desc-"));
+		const git = (args: string[]) =>
+			exec("git", args, { cwd: tmp, env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
+
+		try {
+			await git(["init", "-q", "-b", "main"]);
+			await git(["config", "user.email", "t@example.com"]);
+			await git(["config", "user.name", "Tester"]);
+			await fs.mkdir(path.join(tmp, ".github"), { recursive: true });
+			await fs.mkdir(path.join(tmp, ".bumblebee"), { recursive: true });
+			await fs.writeFile(path.join(tmp, ".bumblebee", "config.yml"), "{}\n");
+			await fs.writeFile(path.join(tmp, ".github", "CODEOWNERS"), "* @fallback\n/src/auth/ @sec-team\n");
+			await git(["add", "."]);
+			await git(["commit", "-q", "-m", "empty config + codeowners"]);
+			const { stdout: sha1 } = await git(["rev-parse", "HEAD"]);
+
+			const { parseCodeowners } = await import("../src/review/codeowners.ts");
+			const emptyLoaded = await loadBaseConfig(tmp, sha1.trim());
+			assert.equal(emptyLoaded.config.description.enabled, true);
+			assert.equal(emptyLoaded.config.description.diagram, true);
+			assert.equal(emptyLoaded.config.description.humanReview, true);
+			assert.equal(emptyLoaded.config.description.respectCodeowners, true);
+			assert.equal(emptyLoaded.config.confidence.show, true);
+			const parsedOwners = parseCodeowners(emptyLoaded.codeowners ?? "");
+			assert.equal(parsedOwners.length, 2);
+			assert.equal(parsedOwners[0]?.catchAll, true);
+			assert.equal(parsedOwners[1]?.catchAll, false);
+			assert.deepEqual(parsedOwners[1]?.owners, ["@sec-team"]);
+
+			await fs.writeFile(path.join(tmp, ".bumblebee", "config.yml"), "description:\n  diagram: false\n");
+			await git(["add", ".bumblebee/config.yml"]);
+			await git(["commit", "-q", "-m", "partial description config"]);
+			const { stdout: sha2 } = await git(["rev-parse", "HEAD"]);
+
+			const partialLoaded = await loadBaseConfig(tmp, sha2.trim());
+			assert.equal(partialLoaded.config.description.enabled, true);
+			assert.equal(partialLoaded.config.description.diagram, false);
+			assert.equal(partialLoaded.config.description.humanReview, true);
+
+			// M-A: typo/invalid subfield inside `description` must not clobber explicit `enabled: false` via salvage
+			await fs.writeFile(
+				path.join(tmp, ".bumblebee", "config.yml"),
+				'description:\n  enabled: false\n  humanPaths: "**/auth/**"\n',
+			);
+			await git(["add", ".bumblebee/config.yml"]);
+			await git(["commit", "-q", "-m", "partially invalid description config"]);
+			const { stdout: sha3 } = await git(["rev-parse", "HEAD"]);
+
+			const salvagedLoaded = await loadBaseConfig(tmp, sha3.trim());
+			assert.equal(salvagedLoaded.config.description.enabled, false);
+			assert.ok(salvagedLoaded.configErrors.some((e) => e.includes("description.humanPaths")));
+		} finally {
+			await fs.rm(tmp, { recursive: true, force: true });
+		}
 	});
 });

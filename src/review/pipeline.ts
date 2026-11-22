@@ -20,7 +20,7 @@ import { buildPlan, type PlanSettings, type ReviewPlan } from "./plan.ts";
  * Changed paths from Git's NUL-delimited inventory (new path for renames, old path for deletions). Unlike the patch
  * parser, it can't lose a path with spaces whose diff has no ---/+++ lines (binary or mode-only changes).
  */
-async function changedPathsOf(mirror: string, from: string, to: string): Promise<string[]> {
+export async function changedPathsOf(mirror: string, from: string, to: string): Promise<string[]> {
 	const out = await git(mirror, ["diff", "--no-ext-diff", "-z", "--name-status", "-M", `${from}..${to}`]);
 	return namesFromNameStatusZ(out);
 }

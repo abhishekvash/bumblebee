@@ -9,7 +9,7 @@ import {
 	type TaskId,
 } from "@earendil-works/pi-durable";
 import { SERVER_DEFAULTS } from "../config/constants.ts";
-import type { Severity } from "../core/finding.ts";
+import type { FindingImpact, Severity } from "../core/finding.ts";
 import type { PrKey } from "../core/pr-key.ts";
 import type { Command } from "../github/events.ts";
 
@@ -33,6 +33,8 @@ export type PendingReview = {
 	aiEnabled: boolean;
 	/** `@bumblebee review --force` by this writer: review in full even above the size ceiling (this head only). */
 	force?: string;
+	/** Re-run of gate + summary/description only (after a waiver or suppression), skipping AI review. */
+	gateOnly?: true;
 };
 
 export type PendingAsk =
@@ -77,6 +79,8 @@ export type PrState = {
 	unreadPaths: string[];
 	/** The force-review label, recorded only when a writer added it; cleared when it is removed. */
 	forceLabel: { by: string; at: number } | null;
+	/** AI coverage record for the last reviewed head, preserved so gate-only waiver/suppression re-runs keep it. */
+	aiCoverage?: { sha: string; full: boolean; reasons: string[] } | null;
 	updatedAt: number;
 };
 
@@ -107,12 +111,14 @@ export const PrStateDoc = defineDocFamily<PrState, { installationId: number }>({
 		lastReviewedSha: null,
 		unreadPaths: [],
 		forceLabel: null,
+		aiCoverage: null,
 		updatedAt: 0,
 	}),
 	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 20,
 });
 
 export type FindingStatus = "open" | "fixed" | "unknown" | "waived" | "suppressed";
+export type FindingDisposition = "fix" | "worth" | "minor" | "refuted" | "merged" | "preexisting" | "design";
 export type LedgerEntry = {
 	fp: string;
 	origin: string;
@@ -133,6 +139,13 @@ export type LedgerEntry = {
 	inSummary: boolean;
 	waiver: { by: string; reason: string; at: number } | null;
 	suppressedBy: string | null;
+	verify?: "confirmed" | "unverified";
+	impact?: FindingImpact;
+	disposition?: FindingDisposition;
+	/** Short claim excerpt (<=600 chars) for open-finding recheck on later pushes. */
+	claim?: string;
+	resolvedBy?: string | null;
+	recheck?: { sha: string; status: "confirmed" | "fixed" | "unverified"; note?: string };
 };
 export type Ledger = { entries: Record<string, LedgerEntry> };
 
@@ -191,4 +204,30 @@ export const CatalogDoc = defineDoc<Catalog>({
 	scope: "session",
 	initial: () => ({ prs: {} }),
 	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 50,
+});
+
+export type StoredHumanReview = { path: string; startLine?: number; endLine?: number; why: string };
+export type StoredOverview = {
+	sha: string;
+	baseSha: string;
+	mergeBase: string;
+	totalLines: number;
+	tldr: string;
+	changeType: "engineering" | "product" | "mixed";
+	userFlow?: { before: string; after: string; detail?: string };
+	mermaid?: string;
+	humanReview: StoredHumanReview[];
+};
+export type OverviewState = {
+	overview: StoredOverview | null;
+	/** Per-path hunter summaries merged across incremental runs so structural full refreshes keep whole-branch context. */
+	unitSummariesByPath: Record<string, string>;
+};
+export const OverviewDoc = defineDocFamily<OverviewState, null>({
+	kind: "bb.overview",
+	version: 1,
+	scope: "session",
+	family: true,
+	initial: () => ({ overview: null, unitSummariesByPath: {} }),
+	checkpointWhen: () => true,
 });

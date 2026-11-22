@@ -5,17 +5,33 @@
 import { type Finding, isDeterministic, SEVERITY_RANK, type Severity } from "../core/finding.ts";
 import { must } from "../core/must.ts";
 import { redactSecrets } from "../core/redact.ts";
-import type { LedgerEntry } from "../durable/docs.ts";
+import type { LedgerEntry, StoredOverview } from "../durable/docs.ts";
 import { POLICY_VERSION } from "../scanners/policy.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import type { CommentGroup } from "./aggregate.ts";
+import type { ConfidenceBand, ConfidenceResult, HumanReviewTrigger } from "./confidence.ts";
 import type { GateResult } from "./gate.ts";
-import { clean, fpMarker, parseFps, runMarker, SUMMARY_MARKER } from "./markers.ts";
+import {
+	clean,
+	DESCRIPTION_END,
+	DESCRIPTION_START,
+	fpMarker,
+	parseFps,
+	runMarker,
+	sanitizeNarratorText,
+	SUMMARY_MARKER,
+} from "./markers.ts";
 import { fenceFor, fitSuggestion } from "./suggestion.ts";
 
 export { clean, fpMarker, parseFps, runMarker, SUMMARY_MARKER };
 
 const ICON: Record<string, string> = { critical: "🔴", high: "🟠", medium: "🟡", low: "🔵", info: "⚪" };
+const CONF_ICON: Record<ConfidenceBand, string> = { 5: "🟢", 4: "🟡", 3: "🟠", 2: "🔴", 1: "⛔" };
+const CHANGE_LABEL: Record<StoredOverview["changeType"], string> = {
+	engineering: "Engineering",
+	product: "Product / UX",
+	mixed: "Mixed (Engineering + Product / UX)",
+};
 const MAX_SUMMARY = 60_000;
 
 function aiLabel(f: Finding, reviewer: string): string {
@@ -142,6 +158,8 @@ export type SummaryInput = {
 	pr: { owner: string; repo: string; number: number };
 	/** Root comment ids of review threads resolved in GitHub: those findings leave "Fix before merge" (blocking ones stay). */
 	resolvedComments?: ReadonlySet<number>;
+	/** Subset of `resolvedComments` resolved by a non-author writer (stays hidden even if an AI recheck ran). */
+	writerResolvedComments?: ReadonlySet<number>;
 	gate: GateResult;
 	scans: readonly ScanResult[];
 	/** Inline comments posted by this run. */
@@ -153,6 +171,12 @@ export type SummaryInput = {
 	design?: { status: "done" | "skipped" | "degraded" | "failed" | "disabled"; markdown?: string; detail?: string };
 	checks?: { ran: string[]; failed: string[] };
 	funnel?: FunnelSummary;
+	confidence?: ConfidenceResult;
+	showConfidence?: boolean;
+	humanTriggers?: readonly HumanReviewTrigger[];
+	recheck?: { checked: number; fixed: number; stillOpen: number; status?: string; detail?: string };
+	describe?: { status: string; mode?: string; detail?: string };
+	threadsUnavailable?: boolean;
 	/** Advisory: the PR looks like several independent changes. */
 	stackNudge?: string;
 	/** The size policy (review plan): a large PR's note, a refused PR's headline, a forced review's cost. */
@@ -400,6 +424,11 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 				? "**Merge gate: ✅ passed.**"
 				: "**Merge gate: ⚪ neutral** (paused).";
 	head.push(`${verdict} ${GATE_SCOPE}`);
+	if (s.confidence && s.showConfidence !== false) {
+		head.push(
+			`**Merge confidence: ${CONF_ICON[s.confidence.band]} ${s.confidence.band}/5** — ${clean(s.confidence.headline)}. ${clean(s.confidence.reason)}`,
+		);
+	}
 	head.push(`<sub>head \`${s.headSha.slice(0, 7)}\` · policy \`${POLICY_VERSION}\`</sub>`);
 	// blocking findings are rows of "Fix before merge"; what's left are scanners and checks that didn't complete
 	const findingReason = (r: string) => s.gate.blocking.some((b) => r.endsWith(`[fp \`${b.fp}\`]`));
@@ -507,6 +536,19 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 			: "- Coverage: every reviewable changed line was read by the reviewers that ran.",
 	);
 	ran.push(`- ${s.posted} new inline comment(s) this run.`);
+	if (s.recheck && (s.recheck.checked > 0 || s.recheck.status === "failed")) {
+		ran.push(
+			`- Open-finding recheck: checked ${s.recheck.checked}, fixed ${s.recheck.fixed}, still open ${s.recheck.stillOpen}${s.recheck.detail ? ` (${clean(s.recheck.detail)})` : ""}.`,
+		);
+	}
+	if (s.describe) {
+		ran.push(
+			`- PR overview narrator (${s.describe.mode ?? "full"}): ${s.describe.status}${s.describe.detail ? ` (${clean(s.describe.detail)})` : ""}.`,
+		);
+	}
+	if (s.threadsUnavailable) {
+		ran.push("- Note: could not read PR review threads; thread resolutions treated conservatively as open.");
+	}
 	if (s.cost)
 		ran.push(
 			`- Cost: ${s.cost.tokens.toLocaleString()} tokens · ~$${s.cost.usd.toFixed(3)} list-price · ${s.cost.models.join(", ")}${s.cost.fallbackUsed ? " · ⚠️ API-key fallback used" : ""}`,
@@ -527,8 +569,12 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	// fix before merge: findings with a live inline comment, would-be-inline ones that couldn't be anchored, and
 	// blocking ones (the summary is rebuilt every run, so this comes from the ledger)
 	const blocking = new Set(s.gate.blocking.map((b) => b.fp));
+	const stillOpenAtHead = (e: LedgerEntry) => e.recheck?.sha === s.headSha && e.recheck.status === "confirmed";
 	const resolved = (e: LedgerEntry) =>
-		e.commentId !== null && !blocking.has(e.fp) && !!s.resolvedComments?.has(e.commentId);
+		e.commentId !== null &&
+		!blocking.has(e.fp) &&
+		!!s.resolvedComments?.has(e.commentId) &&
+		(!!s.writerResolvedComments?.has(e.commentId) || !stillOpenAtHead(e));
 	const resolvedCount = s.openEntries.filter(resolved).length;
 	const fix = s.openEntries
 		.filter((e) => (e.commentId !== null || e.inSummary || blocking.has(e.fp)) && !resolved(e))
@@ -542,7 +588,8 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	const fixRow = (e: LedgerEntry) => {
 		const at = `${e.path}:${e.startLine}`;
 		const where = e.commentId !== null ? `[${code(at)}](${prUrl}#discussion_r${e.commentId})` : code(at);
-		return `- ${blocking.has(e.fp) ? "⛔ " : ""}${ICON[e.severity] ?? ""} **${clean(e.title)}** · ${where} · ${originShort(e.origin)}`;
+		const still = stillOpenAtHead(e) && !s.writerResolvedComments?.has(e.commentId ?? -1) ? " · still present" : "";
+		return `- ${blocking.has(e.fp) ? "⛔ " : ""}${ICON[e.severity] ?? ""} **${clean(e.title)}** · ${where} · ${originShort(e.origin)}${still}`;
 	};
 	const fixFit = fitRows(fix, FIX_ROWS, budget, (xs, more) =>
 		[...xs.map(fixRow), ...(more ? [MORE(more)] : [])].join("\n"),
@@ -594,6 +641,24 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 			),
 			weight: 2,
 		});
+	if (s.confidence && s.showConfidence !== false) {
+		const c = s.confidence;
+		const confUnits: string[] = [
+			`- Band: **${c.band}/5** (${clean(c.headline)})${c.cappedByCoverage ? ` — raw ${c.rawBand}/5, capped at 3 by coverage` : ""}`,
+			`- Weights: critical=${c.weights.critical}, high=${c.weights.high}, medium=${c.weights.medium}`,
+			`- Coverage: ${c.coverage.full ? "full" : `incomplete (${clean(c.coverage.reasons.join("; "))})`}`,
+			...c.counted.map(
+				(f) =>
+					`- ${ICON[f.severity] ?? ""} **${clean(f.title)}** · ${code(`${f.path}:${f.startLine}`)} · v=${f.v}, c=${f.c} (${f.clearance}), weight=${f.weight}`,
+			),
+			...(s.humanTriggers ?? []).map((t) =>
+				t.paths.length > 0
+					? `- Human review trigger (${t.label}): ${t.paths.slice(0, 8).map(code).join(", ")}${t.paths.length > 8 ? `, +${t.paths.length - 8} more` : ""}`
+					: `- Human review trigger (${t.label}): ${clean(t.detail ?? "")}`,
+			),
+		];
+		check.push({ title: "Merge confidence", count: c.counted.length, units: confUnits, weight: 4 });
+	}
 
 	let design: string[] = [];
 	if (s.design) {
@@ -689,4 +754,151 @@ function cap(text: string, max = 60_000): string {
 	const cut = text.slice(0, text.lastIndexOf("\n", max - 200) + 1 || max - 200);
 	const omitted = text.slice(cut.length).split("\n").filter(Boolean).length;
 	return `${cut}\n…${omitted} more line(s) omitted (output limit).`;
+}
+
+export type DescriptionRenderInput = {
+	runId: string;
+	headSha: string;
+	pr: { owner: string; repo: string; number: number };
+	summaryCommentId?: number;
+	overview?: StoredOverview | null;
+	overviewStale?: boolean;
+	overviewSkippedReason?: string;
+	openFixEntries?: readonly LedgerEntry[];
+	humanTriggers: readonly HumanReviewTrigger[];
+	humanReviewEnabled: boolean;
+	diagramEnabled: boolean;
+	confidence: ConfidenceResult;
+	showConfidence: boolean;
+};
+
+/**
+ * Render the bounded PR-description block (`<!-- bb:description:start -->` … `<!-- bb:description:end -->`),
+ * returning both the full block and a progressive shrink callback for GitHub's 65k PR-body ceiling.
+ */
+export function renderDescription(input: DescriptionRenderInput): {
+	block: string;
+	shrink: (maxChars: number) => string | null;
+} {
+	const prUrl = `https://github.com/${input.pr.owner}/${input.pr.repo}/pull/${input.pr.number}`;
+	const ov = input.overview;
+	const linkSha = ov?.sha ?? input.headSha;
+	const blobUrl = (path: string, startLine?: number, endLine?: number) => {
+		const encoded = path.split("/").map(encodeURIComponent).join("/");
+		const frag = startLine ? (endLine && endLine > startLine ? `#L${startLine}-L${endLine}` : `#L${startLine}`) : "";
+		return `https://github.com/${input.pr.owner}/${input.pr.repo}/blob/${linkSha}/${encoded}${frag}`;
+	};
+
+	const headParts: string[] = ["### 🐝 Bumblebee Overview"];
+	if (ov) headParts.push(`\`${CHANGE_LABEL[ov.changeType]}\``);
+	if (input.showConfidence)
+		headParts.push(`**Confidence: ${input.confidence.band}/5** ${CONF_ICON[input.confidence.band]}`);
+	const topLine = headParts.join(" · ");
+
+	const tldr = ov
+		? `${sanitizeNarratorText(ov.tldr)}${input.overviewStale ? ` _(cached from \`${ov.sha.slice(0, 7)}\`)_` : ""}`
+		: input.overviewSkippedReason
+			? `_${clean(input.overviewSkippedReason)}._`
+			: "";
+
+	const userFlowLines: string[] = [];
+	if (ov && ov.changeType !== "engineering" && ov.userFlow) {
+		userFlowLines.push(
+			"**User-facing change:**",
+			`- **Before:** ${sanitizeNarratorText(ov.userFlow.before)}`,
+			`- **After:** ${sanitizeNarratorText(ov.userFlow.after)}`,
+			...(ov.userFlow.detail ? [`- ${sanitizeNarratorText(ov.userFlow.detail)}`] : []),
+		);
+	}
+
+	const diagramLines: string[] = input.diagramEnabled && ov?.mermaid ? ["```mermaid", ov.mermaid, "```"] : [];
+
+	const detLines: string[] = [];
+	const aiHumanLines: string[] = [];
+	if (input.humanReviewEnabled) {
+		for (const t of input.humanTriggers) {
+			if (t.paths.length === 0) {
+				detLines.push(`- **${t.label}:** ${clean(t.detail ?? "")}`);
+			} else {
+				const shown = t.paths.slice(0, 5).map(code).join(", ");
+				const more = t.paths.length > 5 ? `, +${t.paths.length - 5} more` : "";
+				detLines.push(`- **${t.label}:** ${shown}${more}`);
+			}
+		}
+		const openFixes = input.openFixEntries ?? [];
+		for (const h of ov?.humanReview ?? []) {
+			const overlapsFix =
+				h.startLine === undefined
+					? openFixes.some((e) => e.path === h.path)
+					: openFixes.some(
+							(e) =>
+								e.path === h.path &&
+								e.startLine <= (h.endLine ?? h.startLine ?? e.startLine) + 3 &&
+								(h.startLine ?? 0) <= e.endLine + 3,
+						);
+			if (overlapsFix) continue;
+			const loc = h.startLine
+				? h.endLine && h.endLine > h.startLine
+					? `${h.path}:${h.startLine}-${h.endLine}`
+					: `${h.path}:${h.startLine}`
+				: h.path;
+			aiHumanLines.push(
+				`- [${code(loc)}](${blobUrl(h.path, h.startLine, h.endLine)}) — ${sanitizeNarratorText(h.why)}`,
+			);
+		}
+	}
+
+	const verdictLines: string[] = [];
+	if (input.showConfidence) {
+		const c = input.confidence;
+		const commentLink = input.summaryCommentId
+			? ` (see [Bumblebee review](${prUrl}#issuecomment-${input.summaryCommentId}))`
+			: "";
+		verdictLines.push(
+			"---",
+			`## **${CONF_ICON[c.band]} Merge Confidence: ${c.band} / 5 — ${clean(c.headline)}**`,
+			`> ${clean(c.reason)}${commentLink}.${c.raise ? ` ${clean(c.raise)}` : ""}`,
+		);
+	}
+
+	const footerLines = [
+		`<sub>head \`${input.headSha.slice(0, 7)}\` · updated by Bumblebee</sub>`,
+		runMarker(input.runId),
+		DESCRIPTION_END,
+	];
+
+	const build = (opts: {
+		tldr: boolean;
+		userFlow: boolean;
+		diagram: boolean;
+		detHuman: boolean;
+		aiHuman: boolean;
+	}): string => {
+		const sections: string[][] = [[DESCRIPTION_START, "---", topLine]];
+		if (opts.tldr && tldr) sections.push([tldr]);
+		if (opts.userFlow && userFlowLines.length) sections.push(userFlowLines);
+		if (opts.diagram && diagramLines.length) sections.push(diagramLines);
+		const hr = [...(opts.detHuman ? detLines : []), ...(opts.aiHuman ? aiHumanLines : [])];
+		if (hr.length) sections.push(["#### 👀 Needs human review", ...hr]);
+		if (verdictLines.length) sections.push(verdictLines);
+		sections.push(footerLines);
+		return redactSecrets(sections.map((s) => s.join("\n")).join("\n\n"));
+	};
+
+	const full = build({ tldr: true, userFlow: true, diagram: true, detHuman: true, aiHuman: true });
+	const shrink = (maxChars: number): string | null => {
+		if (full.length <= maxChars) return full;
+		const variants = [
+			{ tldr: true, userFlow: true, diagram: false, detHuman: true, aiHuman: true },
+			{ tldr: true, userFlow: true, diagram: false, detHuman: true, aiHuman: false },
+			{ tldr: true, userFlow: false, diagram: false, detHuman: true, aiHuman: false },
+			{ tldr: false, userFlow: false, diagram: false, detHuman: false, aiHuman: false },
+		];
+		for (const v of variants) {
+			const candidate = build(v);
+			if (candidate.length <= maxChars) return candidate;
+		}
+		return null;
+	};
+	return { block: full, shrink };
 }

@@ -12,7 +12,15 @@ import { errorMessage, httpStatus, isRecord } from "../core/errors.ts";
 import { must } from "../core/must.ts";
 import { redactSecrets } from "../core/redact.ts";
 import { type Outbox, OutboxDoc } from "../durable/docs.ts";
-import { parseFps, runMarker, SUMMARY_MARKER } from "../review/markers.ts";
+import {
+	descriptionHasRun,
+	descriptionSemanticallyEqual,
+	parseFps,
+	runMarker,
+	spliceDescriptionBlock,
+	stripDescriptionBlock,
+	SUMMARY_MARKER,
+} from "../review/markers.ts";
 import type { CheckConclusion, GitHubPort, ReviewComment } from "./client.ts";
 
 type Commit = <T>(change: (tx: Tx) => T | Promise<T>, context: Context) => Promise<T>;
@@ -181,6 +189,62 @@ export class Publisher {
 	}
 
 	/**
+	 * Bounded PR-description block (`<!-- bb:description:start -->` … `<!-- bb:description:end -->`).
+	 * Re-reads live PR body immediately before `PATCH`, checks head SHA, preserves author text verbatim, skips
+	 * semantic no-ops (avoiding `pull_request: [edited]` workflow churn), and shrinks progressively under GitHub's 65k cap.
+	 * Passing an empty `block` strips an existing block when a repo disables `description.enabled`.
+	 */
+	async upsertDescription(
+		block: string,
+		phase: string,
+		opts: { expectedHeadSha: string; shrink?: (maxChars: number) => string | null },
+	): Promise<{ updated: boolean; reason: string }> {
+		const cleanedBlock = block.trim() === "" ? "" : redactSecrets(block);
+		return this.#intent<{ updated: boolean; reason: string }>(
+			`description.${phase}`,
+			async () => {
+				const live = await this.#gh.pull(this.#owner, this.#repo, this.#number);
+				if (cleanedBlock === "") {
+					return stripDescriptionBlock(live.body) !== live.body
+						? undefined
+						: { updated: false, reason: "already_absent" };
+				}
+				return descriptionHasRun(live.body, this.#runId) ? { updated: true, reason: "reconciled" } : undefined;
+			},
+			async () => {
+				if (!this.#gh.updatePullBody) return { updated: false, reason: "unsupported" };
+				const live = await this.#gh.pull(this.#owner, this.#repo, this.#number);
+				if (live.headSha !== opts.expectedHeadSha) return { updated: false, reason: "head_moved" };
+				if (cleanedBlock === "") {
+					const stripped = stripDescriptionBlock(live.body);
+					if (stripped === live.body) return { updated: false, reason: "already_absent" };
+					this.#fence();
+					await this.#gh.updatePullBody(this.#owner, this.#repo, this.#number, stripped);
+					return { updated: true, reason: "stripped" };
+				}
+				if (descriptionSemanticallyEqual(live.body, cleanedBlock)) return { updated: false, reason: "unchanged" };
+
+				const authorLen = stripDescriptionBlock(live.body).length;
+				const maxBlock = 65_000 - authorLen - 16;
+				let chosen = cleanedBlock;
+				if (chosen.length > maxBlock) {
+					const shrunk = opts.shrink?.(maxBlock);
+					if (!shrunk) return { updated: false, reason: "body_size_limit" };
+					chosen = redactSecrets(shrunk);
+					if (chosen.length > maxBlock) return { updated: false, reason: "body_size_limit" };
+					if (descriptionSemanticallyEqual(live.body, chosen)) return { updated: false, reason: "unchanged" };
+				}
+
+				const next = spliceDescriptionBlock(live.body, chosen);
+				if (next === live.body) return { updated: false, reason: "unchanged" };
+				this.#fence();
+				await this.#gh.updatePullBody(this.#owner, this.#repo, this.#number, next);
+				return { updated: true, reason: "updated" };
+			},
+		);
+	}
+
+	/**
 	 * Post inline comments in chunks of ≤50 per review. A 422 (unresolvable anchor) rejects a whole review, so the
 	 * chunk is bisected: good comments post, bad ones are returned for the summary. Reconciles by fp marker.
 	 */
@@ -310,6 +374,40 @@ export class Publisher {
 			async () => {
 				return { ok: await this.#gh.resolveThread(threadId) };
 			},
+		);
+	}
+
+	/**
+	 * Post a non-resolving "looks fixed" note when a high/critical AI finding is marked fixed by recheck alone
+	 * without stage-1 re-read agreement, leaving the thread open for human confirmation.
+	 */
+	async noteFixed(fp: string, commentId: number, threadId: string, headSha: string): Promise<void> {
+		void fp;
+		const marker = runMarker(this.#runId);
+		await this.#intent(
+			`fixed.note.${threadId}`,
+			async () => {
+				const all = await this.#gh.listReviewComments(this.#owner, this.#repo, this.#number);
+				const c = all.find(
+					(x) =>
+						x.inReplyTo === commentId &&
+						x.user === this.#botLogin &&
+						x.body.includes(marker) &&
+						x.body.startsWith("✅ Looks fixed"),
+				);
+				return c ? { id: c.id } : undefined;
+			},
+			async () => ({
+				id: (
+					await this.#gh.replyToComment(
+						this.#owner,
+						this.#repo,
+						this.#number,
+						commentId,
+						`✅ Looks fixed in \`${headSha.slice(0, 7)}\` (leaving thread open pending full confirmation).\n${marker}`,
+					)
+				).id,
+			}),
 		);
 	}
 }

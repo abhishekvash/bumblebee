@@ -139,6 +139,7 @@ describe("waiver authorization & gate integration", () => {
 			const st = await h.snapshot(PrStateDoc, PR, ctx);
 			const sl = await h.snapshot(SlotsDoc, ctx);
 			assert.ok((st!.pending?.priority ?? false) || sl!.waiting.some((w) => w.pr === PR && w.priority));
+			if (st!.pending) assert.equal(st!.pending.gateOnly, true, "waiver requeue must mark pending gateOnly");
 
 			const scans = [
 				{

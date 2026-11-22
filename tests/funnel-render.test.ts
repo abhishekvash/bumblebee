@@ -202,4 +202,79 @@ describe("funnel & render determinism", () => {
 		assert.ok(!body.includes("```suggestion"));
 		assert.ok(clean("<!-- bb:summary -->").includes("\u200b"));
 	});
+
+	it("renders Merge confidence Check Run section and still-present tag on rechecked still_open findings", async () => {
+		const { scoreConfidence } = await import("../src/review/confidence.ts");
+		const gate = computeGate([], {});
+		const stillOpenEntry: LedgerEntry = {
+			fp: "fpStillOpen",
+			origin: "ai:ocr",
+			rule: "correctness",
+			path: "src/a.ts",
+			startLine: 10,
+			endLine: 12,
+			side: "RIGHT",
+			severity: "high",
+			title: "Null dereference on missing user",
+			deterministic: false,
+			blocking: false,
+			status: "open",
+			firstSeenSha: "1111111",
+			lastSeenSha: "1111111",
+			commentId: 501,
+			threadId: "PRRT_1",
+			inSummary: false,
+			waiver: null,
+			suppressedBy: null,
+			verify: "confirmed",
+			disposition: "fix",
+			recheck: { sha: "11111112222222", status: "confirmed" },
+		};
+		const conf = scoreConfidence({
+			headSha: "11111112222222",
+			gate,
+			entries: [stillOpenEntry],
+			threadByComment: new Map([[501, { isResolved: true, resolvedBy: "pr-author" }]]),
+			writerLogins: new Set(["maintainer"]),
+			coverage: { full: true, reasons: [] },
+		});
+		const { summary, checkText } = renderSummary({
+			runId: "1.43",
+			headSha: "11111112222222",
+			pr: { owner: "acme", repo: "api", number: 7 },
+			gate,
+			scans: [],
+			posted: 0,
+			openEntries: [stillOpenEntry],
+			fixedNow: [],
+			possiblyFixed: [],
+			ai: { status: "done", reviewers: 3, findings: 1 },
+			reviewedShas: ["11111112222222"],
+			confidence: conf,
+			resolvedComments: new Set([501]),
+		});
+		assert.match(summary, /· still present/);
+		assert.match(checkText, /## Merge confidence \(1\)/);
+		assert.match(checkText, /- Band: \*\*3\/5\*\*/);
+		assert.match(checkText, /Null dereference on missing user/);
+
+		const writerSummary = renderSummary({
+			runId: "1.44",
+			headSha: "11111112222222",
+			pr: { owner: "acme", repo: "api", number: 7 },
+			gate,
+			scans: [],
+			posted: 0,
+			openEntries: [stillOpenEntry],
+			fixedNow: [],
+			possiblyFixed: [],
+			ai: { status: "done", reviewers: 3, findings: 1 },
+			reviewedShas: ["11111112222222"],
+			confidence: conf,
+			resolvedComments: new Set([501]),
+			writerResolvedComments: new Set([501]),
+		}).summary;
+		assert.ok(!writerSummary.includes("### Fix before merge"));
+		assert.match(writerSummary, /1 finding\(s\) whose thread you resolved are not listed/);
+	});
 });

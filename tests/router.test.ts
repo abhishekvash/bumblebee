@@ -118,6 +118,52 @@ describe("router.reduce", () => {
 		reduce(st, { type: "force_label", installationId: 7, pr: "acme/api#1", by: "lead", on: false }, 600);
 		assert.equal(st.forceLabel, null);
 	});
+
+	it("edited_meta updates title/body/updatedAt out of order without reverting headSha/baseSha/baseRef", () => {
+		const st = initialState();
+		reduce(
+			st,
+			{
+				type: "pr",
+				action: "opened",
+				snap: snap({
+					headSha: "head2",
+					baseSha: "base2",
+					baseRef: "main",
+					title: "Old title",
+					body: "Old body",
+				}),
+			},
+			100,
+		);
+		assert.equal(st.headSha, "head2");
+
+		// Out-of-order edited_meta webhook (e.g. from Bumblebee's own PR body PATCH) carries an older headSha/baseSha/baseRef
+		const metaRes = reduce(
+			st,
+			{
+				type: "pr",
+				action: "edited_meta",
+				snap: snap({
+					headSha: "head1_stale",
+					baseSha: "base1_stale",
+					baseRef: "release-stale",
+					title: "Updated title",
+					body: "Updated body",
+				}),
+			},
+			200,
+		);
+		assert.equal(metaRes.enqueue, null, "edited_meta must not enqueue a new review");
+		assert.equal(metaRes.abortActive, false);
+		assert.deepEqual(metaRes.effects, []);
+		assert.equal(st.headSha, "head2", "headSha must not revert to stale snapshot");
+		assert.equal(st.baseSha, "base2", "baseSha must not revert to stale snapshot");
+		assert.equal(st.baseRef, "main", "baseRef must not revert to stale snapshot");
+		assert.equal(st.title, "Updated title");
+		assert.equal(st.body, "Updated body");
+		assert.equal(st.updatedAt, 200);
+	});
 });
 
 describe("router.repair", () => {
