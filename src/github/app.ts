@@ -57,7 +57,9 @@ export class GitHubApp {
 			}));
 	}
 
-	async installationRepos(installationId: number): Promise<{ owner: string; repo: string; defaultBranch: string }[]> {
+	async installationRepos(
+		installationId: number,
+	): Promise<{ owner: string; repo: string; defaultBranch: string; cloneUrl?: string }[]> {
 		const octo = new Octokit({
 			authStrategy: createAppAuth,
 			auth: { appId: this.#creds.appId, privateKey: this.#creds.privateKey, installationId },
@@ -65,6 +67,6 @@ export class GitHubApp {
 		const all = await octo.paginate(octo.rest.apps.listReposAccessibleToInstallation, { per_page: 100 });
 		return all
 			.filter((r) => !r.archived)
-			.map((r) => ({ owner: r.owner.login, repo: r.name, defaultBranch: r.default_branch }));
+			.map((r) => ({ owner: r.owner.login, repo: r.name, defaultBranch: r.default_branch, cloneUrl: r.clone_url }));
 	}
 }

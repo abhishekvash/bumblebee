@@ -4,9 +4,38 @@
  */
 import type { ConversationId, Task, TaskId, Tx } from "@earendil-works/pi-durable";
 import type { PrKey } from "../core/pr-key.ts";
-import { type PrState, PrStateDoc, type ReviewReason, type Slots, SlotsDoc } from "./docs.ts";
+import { type AtlasRepoState, type PrState, PrStateDoc, type ReviewReason, type Slots, SlotsDoc } from "./docs.ts";
 
-export type RouteSettings = { maxReviews: number; paused: boolean };
+export type RouteSettings = { maxReviews: number; paused: boolean; atlasEnabled?: boolean };
+
+export type AtlasStartInput = {
+	repo: string;
+	installationId: number;
+	forceRefresh: boolean;
+};
+
+/** Start `bb.atlas.merge` for `repo` inside the caller's commit if idle, dirty, and Atlas + server are active. */
+export async function kickAtlas<S extends { phase: string }, R, H extends object>(
+	tx: Tx,
+	repo: string,
+	state: AtlasRepoState,
+	settings: RouteSettings,
+	atlasTask: Task<AtlasStartInput, S, R, H>,
+): Promise<TaskId | null> {
+	if (!settings.atlasEnabled || settings.paused || !state.dirty || state.activeTaskId !== null) return null;
+	const conv = await tx.createConversation({ ownership: { kind: "ownerless" } });
+	const taskId = await tx.createTask(
+		atlasTask,
+		{
+			repo,
+			installationId: state.installationId,
+			forceRefresh: state.forceRefresh,
+		},
+		{ ownership: { kind: "conversation" }, conversationId: conv.id },
+	);
+	state.activeTaskId = taskId;
+	return taskId;
+}
 
 /** Input shape `kick` constructs when starting a review task. */
 export type ReviewStartInput = {

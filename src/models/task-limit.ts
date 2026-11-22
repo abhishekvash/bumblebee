@@ -7,7 +7,7 @@
 import type { TaskId } from "@earendil-works/pi-durable";
 import type { Role } from "./index.ts";
 
-const OPUS_ROLES = new Set<Role>(["hunt", "verify", "consolidate", "describe", "main", "reply"]);
+const OPUS_ROLES = new Set<Role>(["hunt", "verify", "consolidate", "describe", "main", "reply", "atlas"]);
 const familyOf = (role: Role) => (OPUS_ROLES.has(role) ? "opus" : "sol");
 
 class Semaphore {

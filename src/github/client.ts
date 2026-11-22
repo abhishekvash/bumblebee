@@ -37,6 +37,7 @@ export type PullInfo = {
 	number: number;
 	state: "open" | "closed";
 	merged: boolean;
+	mergeSha?: string;
 	draft: boolean;
 	headSha: string;
 	headRef: string;
@@ -66,6 +67,7 @@ export type Thread = {
 export interface GitHubPort {
 	token(): Promise<string>;
 	pull(owner: string, repo: string, number: number): Promise<PullInfo>;
+	defaultBranchHead?(owner: string, repo: string, branch: string): Promise<string | undefined>;
 	updatePullBody?(owner: string, repo: string, number: number, body: string): Promise<void>;
 	listOpenPulls(owner: string, repo: string): Promise<PullInfo[]>;
 	permission(owner: string, repo: string, user: string): Promise<RepoPermission>;
@@ -158,6 +160,16 @@ export class OctokitPort implements GitHubPort {
 	async pull(owner: string, repo: string, number: number): Promise<PullInfo> {
 		const { data: p } = await this.#octo.rest.pulls.get({ owner, repo, pull_number: number });
 		return toPull(p);
+	}
+
+	async defaultBranchHead(owner: string, repo: string, branch: string): Promise<string | undefined> {
+		try {
+			const { data } = await this.#octo.rest.git.getRef({ owner, repo, ref: `heads/${branch}` });
+			return data.object.sha;
+		} catch (e: unknown) {
+			if (httpStatus(e) === 404) return undefined;
+			throw e;
+		}
 	}
 
 	async updatePullBody(owner: string, repo: string, number: number, body: string): Promise<void> {
@@ -392,6 +404,7 @@ export type OctokitPullLike = {
 	readonly number: number;
 	readonly state: string;
 	readonly merged_at?: string | null;
+	readonly merge_commit_sha?: string | null;
 	readonly draft?: boolean;
 	readonly head: { readonly sha: string; readonly ref: string };
 	readonly base: {
@@ -410,6 +423,7 @@ export function toPull(p: OctokitPullLike): PullInfo {
 		number: p.number,
 		state: p.state === "closed" ? "closed" : "open",
 		merged: Boolean(p.merged_at),
+		...(p.merge_commit_sha ? { mergeSha: p.merge_commit_sha } : {}),
 		draft: Boolean(p.draft),
 		headSha: p.head.sha,
 		headRef: p.head.ref,

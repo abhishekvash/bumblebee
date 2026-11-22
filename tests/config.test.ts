@@ -5,7 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import { PIPELINE_DEFAULTS, SERVER_DEFAULTS } from "../src/config/constants.ts";
-import { cliPaths, hostProcessEnv, initialLogLevel, loadConfig, requireGitHub } from "../src/config/env.ts";
+import {
+	cliAtlasUrl,
+	cliPaths,
+	hostProcessEnv,
+	initialLogLevel,
+	loadConfig,
+	requireGitHub,
+} from "../src/config/env.ts";
 import { loadBaseConfig } from "../src/config/repo-config.ts";
 
 describe("config/env", () => {
@@ -58,6 +65,34 @@ describe("config/env", () => {
 		assert.equal(initialLogLevel({ BB_LOG_LEVEL: "debug" }), "debug");
 		assert.equal(initialLogLevel({ BB_LOG_LEVEL: "not-a-level" }), SERVER_DEFAULTS.logLevel);
 		assert.equal(hostProcessEnv({ PATH: "relative:/usr/bin:.:/bin", HOME: "/h" }).sanitizedPath, "/usr/bin:/bin");
+		assert.equal(cliAtlasUrl({}), undefined);
+		assert.equal(cliAtlasUrl({ BB_ATLAS_URL: "  http://127.0.0.1:8008  " }), "http://127.0.0.1:8008");
+	});
+
+	it("parses Atlas/MCP flags, rejects invalid or colliding MCP ports, and keeps Atlas off by default", () => {
+		const def = loadConfig({});
+		assert.equal(def.atlas.enabled, false);
+		assert.equal(def.atlas.mcpEnabled, false);
+		assert.equal(def.atlas.mcpHost, "127.0.0.1");
+		assert.equal(def.atlas.mcpPort, 8008);
+
+		const on = loadConfig({
+			BB_ATLAS_ENABLED: "1",
+			BB_MCP_ALLOWED_ORIGINS: "http://localhost:8008, https://atlas.internal",
+			BB_MCP_ALLOWED_HOSTS: "atlas.internal, my-box.tailnet.ts",
+		});
+		assert.equal(on.atlas.enabled, true);
+		assert.equal(on.atlas.mcpEnabled, true);
+		assert.equal(on.atlas.mcpPort, 8008);
+		assert.deepEqual(on.atlas.allowedOrigins, ["http://localhost:8008", "https://atlas.internal"]);
+		assert.deepEqual(on.atlas.allowedHosts, ["atlas.internal", "my-box.tailnet.ts"]);
+
+		const noMcp = loadConfig({ BB_ATLAS_ENABLED: "1", BB_MCP_ENABLED: "0", BB_MCP_PORT: "3000" });
+		assert.equal(noMcp.atlas.enabled, true);
+		assert.equal(noMcp.atlas.mcpEnabled, false);
+
+		assert.throws(() => loadConfig({ BB_MCP_PORT: "80085" }));
+		assert.throws(() => loadConfig({ BB_ATLAS_ENABLED: "1", BB_PORT: "3000", BB_MCP_PORT: "3000" }));
 	});
 });
 
@@ -154,7 +189,24 @@ describe("config/repo-config", () => {
 
 			const salvagedLoaded = await loadBaseConfig(tmp, sha3.trim());
 			assert.equal(salvagedLoaded.config.description.enabled, false);
+			assert.equal(salvagedLoaded.config.atlas, false, "salvaged config must fail closed on atlas");
 			assert.ok(salvagedLoaded.configErrors.some((e) => e.includes("description.humanPaths")));
+
+			// Explicit atlas: false opts repo out
+			await fs.writeFile(path.join(tmp, ".bumblebee", "config.yml"), "atlas: false\n");
+			await git(["add", ".bumblebee/config.yml"]);
+			await git(["commit", "-q", "-m", "atlas opt-out"]);
+			const { stdout: sha4 } = await git(["rev-parse", "HEAD"]);
+			const optOutLoaded = await loadBaseConfig(tmp, sha4.trim());
+			assert.equal(optOutLoaded.config.atlas, false);
+
+			// Syntax-invalid YAML fails closed on atlas as well
+			await fs.writeFile(path.join(tmp, ".bumblebee", "config.yml"), ":\n  - [\n");
+			await git(["add", ".bumblebee/config.yml"]);
+			await git(["commit", "-q", "-m", "broken yaml"]);
+			const { stdout: sha5 } = await git(["rev-parse", "HEAD"]);
+			const brokenLoaded = await loadBaseConfig(tmp, sha5.trim());
+			assert.equal(brokenLoaded.config.atlas, false);
 		} finally {
 			await fs.rm(tmp, { recursive: true, force: true });
 		}

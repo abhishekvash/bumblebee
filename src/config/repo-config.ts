@@ -77,6 +77,7 @@ const RepoConfigSchema = z.object({
 		.default({}),
 	background: z.string().optional(),
 	ai: z.boolean().default(true),
+	atlas: z.boolean().default(true),
 	// Zod 4 requires `.prefault({})` so inner defaults inside nested objects still apply when omitted.
 	description: DescriptionConfigSchema.prefault({}),
 	confidence: ConfidenceConfigSchema.prefault({}),
@@ -93,6 +94,7 @@ export type RepoConfig = {
 	readonly checks: { readonly design?: boolean };
 	readonly background?: string;
 	readonly ai: boolean;
+	readonly atlas: boolean;
 	readonly description: {
 		readonly enabled: boolean;
 		readonly diagram: boolean;
@@ -115,6 +117,7 @@ function toRepoConfig(raw: z.infer<typeof RepoConfigSchema>): RepoConfig {
 		checks: raw.checks.design !== undefined ? { design: raw.checks.design } : {},
 		...(raw.background !== undefined ? { background: raw.background } : {}),
 		ai: raw.ai,
+		atlas: raw.atlas,
 		description: {
 			enabled: raw.description?.enabled ?? true,
 			diagram: raw.description?.diagram ?? true,
@@ -208,7 +211,7 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 					}
 				}
 			}
-		} else config = { ...config, ai: false };
+		} else config = { ...config, ai: false, atlas: false };
 	}
 	const checks: CheckDef[] = [];
 	const checkFiles = await listTree(mirror, baseSha, ".bumblebee/checks");
@@ -310,7 +313,11 @@ function salvage(yaml: unknown): RepoConfig {
 		}
 	}
 	const config = toRepoConfig(RepoConfigSchema.parse(kept));
-	return { ...config, ai: "ai" in kept ? config.ai : false };
+	return {
+		...config,
+		ai: "ai" in kept ? config.ai : false,
+		atlas: "atlas" in kept ? config.atlas : false,
+	};
 }
 
 /** Minimal glob → RegExp (supports **, *, ?, {a,b}). Case-sensitive, matched against repo-relative paths. */

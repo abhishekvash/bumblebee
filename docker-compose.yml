@@ -9,12 +9,17 @@ services:
       BB_DATA_DIR: /data
       # Caddy and the healthcheck dial 3000; pin it so a BB_PORT in .env can't break ingress.
       BB_PORT: "3000"
+      # MCP/Atlas runs on a dedicated unauthenticated port (8008); expose only behind Tailscale Serve or Cloudflare Access.
+      BB_MCP_HOST: "0.0.0.0"
+      BB_MCP_PORT: "8008"
       GITHUB_PRIVATE_KEY_FILE: /run/secrets/github_private_key
       GITHUB_WEBHOOK_SECRET_FILE: /run/secrets/github_webhook_secret
     secrets: [github_private_key, github_webhook_secret]
     volumes:
       - bb-data:/data
-    expose: ["3000"]
+    expose: ["3000", "8008"]
+    # For host-level Tailscale Serve (`tailscale serve --bg http://127.0.0.1:8008`), uncomment:
+    # ports: ["127.0.0.1:8008:8008"]
     # Tools run as `bbtool` via a setuid helper (docs/setup.md "Tool user"): don't add
     # `security_opt: [no-new-privileges:true]`, which disables it (the server then refuses to start).
     # Keep scanners and agent tooling from starving the host.

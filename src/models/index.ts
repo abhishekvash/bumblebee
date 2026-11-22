@@ -17,14 +17,24 @@ import { createModels, type MutableModels } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
-import { LOGIN_PROVIDERS, MODEL_DEFAULTS, type ProviderId } from "../config/constants.ts";
+import { ATLAS_DEFAULTS, LOGIN_PROVIDERS, MODEL_DEFAULTS, type ProviderId } from "../config/constants.ts";
 import type { Config, ModelConfig } from "../config/env.ts";
 import { FileCredentialStore } from "./credential-store.ts";
 
 export { LOGIN_PROVIDERS, type ProviderId };
 
 export type ModelRef = { readonly provider: ProviderId; readonly modelId: string };
-export type Role = "main" | "design" | "reply" | "check" | "verify" | "hunt" | "consolidate" | "describe" | "ocr";
+export type Role =
+	| "main"
+	| "design"
+	| "reply"
+	| "check"
+	| "verify"
+	| "hunt"
+	| "consolidate"
+	| "describe"
+	| "ocr"
+	| "atlas";
 export type RoleSpec = {
 	readonly chain: readonly [ModelRef, ...ModelRef[]];
 	readonly thinking: ModelThinkingLevel;
@@ -40,6 +50,7 @@ export function buildRoles(cfg?: Partial<ModelConfig>): Record<Role, RoleSpec> {
 	const designEffort = cfg?.designEffort ?? MODEL_DEFAULTS.designEffort;
 	const ocrModel = cfg?.ocrModel ?? MODEL_DEFAULTS.ocrModel;
 	const ocrEffort = cfg?.ocrEffort ?? MODEL_DEFAULTS.ocrEffort;
+	const atlasEffort = cfg?.atlasEffort ?? ATLAS_DEFAULTS.effort;
 
 	const opus: readonly [ModelRef, ...ModelRef[]] = [
 		{ provider: "claude-code", modelId: opusModel },
@@ -49,6 +60,17 @@ export function buildRoles(cfg?: Partial<ModelConfig>): Record<Role, RoleSpec> {
 		{ provider: "openai-codex", modelId: solModel },
 		{ provider: "openai", modelId: solModel },
 	];
+	// Atlas editor defaults to subscription-only Opus so background merge updates never drain paid review API credit.
+	const atlasChain: readonly [ModelRef, ...ModelRef[]] = cfg?.atlasProvider
+		? [
+				{
+					provider: cfg.atlasProvider,
+					modelId:
+						cfg.atlasModel ??
+						(cfg.atlasProvider === "openai-codex" || cfg.atlasProvider === "openai" ? solModel : opusModel),
+				},
+			]
+		: [{ provider: "claude-code", modelId: cfg?.atlasModel ?? opusModel }];
 
 	return {
 		main: { chain: opus, thinking: "medium", label: "Opus · main review" },
@@ -68,6 +90,7 @@ export function buildRoles(cfg?: Partial<ModelConfig>): Record<Role, RoleSpec> {
 		},
 		reply: { chain: opus, thinking: "medium", label: "Opus · replies" },
 		check: { chain: sol, thinking: "high", label: "Sol high · focused checks" },
+		atlas: { chain: atlasChain, thinking: atlasEffort, label: "Opus · atlas editor" },
 	};
 }
 

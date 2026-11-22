@@ -5,6 +5,9 @@
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { MutableModels } from "@earendil-works/pi-ai/models";
+import type { runAtlasEditor } from "./atlas/editor.ts";
+import type { AtlasQueryService } from "./atlas/query.ts";
+import type { AtlasStore } from "./atlas/store.ts";
 import type { Config } from "./config/env.ts";
 import type { Workspace } from "./git/workspace.ts";
 import type { GitHubPort } from "./github/client.ts";
@@ -23,7 +26,15 @@ export type Services = {
 	readonly scanners: ScannerSettings;
 	readonly github: (installationId: number) => GitHubPort;
 	readonly botLogin: string;
-	readonly settings: { readonly maxReviews: number; readonly paused: boolean; readonly debounceMs: number };
+	readonly settings: {
+		readonly maxReviews: number;
+		readonly paused: boolean;
+		readonly debounceMs: number;
+		readonly atlasEnabled?: boolean;
+	};
+	readonly atlasStore?: AtlasStore;
+	readonly atlasQuery?: AtlasQueryService;
+	readonly atlasEditorRunner?: typeof runAtlasEditor;
 };
 
 let current: Services | undefined;

@@ -116,5 +116,92 @@ describe("github/events", () => {
 			fp: "abcdef0123456789",
 			reason: "false positive",
 		});
+		assert.deepEqual(parseCommand("@bumblebee atlas", "@bumblebee"), { kind: "atlas", feature: "" });
+		assert.deepEqual(parseCommand("@bumblebee atlas checkout-flow", "@bumblebee"), {
+			kind: "atlas",
+			feature: "checkout-flow",
+		});
+	});
+
+	it("normalizes closed mergeSha/defaultBranch/cloneUrl and push_default only on default branch", () => {
+		const closed = normalize(
+			"pull_request",
+			{
+				...basePr,
+				action: "closed",
+				repository: {
+					full_name: "acme/api",
+					default_branch: "main",
+					clone_url: "https://github.com/acme/api.git",
+				},
+				pull_request: {
+					...basePr.pull_request,
+					merged: true,
+					merge_commit_sha: "merge-sha-9",
+				},
+			},
+			opts,
+		);
+		assert.equal(closed.type, "closed");
+		if (closed.type === "closed") {
+			assert.equal(closed.merged, true);
+			assert.equal(closed.mergeSha, "merge-sha-9");
+			assert.equal(closed.defaultBranch, "main");
+			assert.equal(closed.cloneUrl, "https://github.com/acme/api.git");
+		}
+
+		const pushMain = normalize(
+			"push",
+			{
+				ref: "refs/heads/main",
+				before: "sha-before",
+				after: "sha-after",
+				deleted: false,
+				installation: { id: 7 },
+				repository: {
+					full_name: "acme/api",
+					default_branch: "main",
+					clone_url: "https://github.com/acme/api.git",
+				},
+			},
+			opts,
+		);
+		assert.deepEqual(pushMain, {
+			type: "push_default",
+			installationId: 7,
+			repo: "acme/api",
+			defaultBranch: "main",
+			cloneUrl: "https://github.com/acme/api.git",
+			beforeSha: "sha-before",
+			afterSha: "sha-after",
+		});
+
+		const pushFeat = normalize(
+			"push",
+			{
+				ref: "refs/heads/feat/x",
+				before: "sha-before",
+				after: "sha-feat",
+				deleted: false,
+				installation: { id: 7 },
+				repository: { full_name: "acme/api", default_branch: "main" },
+			},
+			opts,
+		);
+		assert.equal(pushFeat.type, "ignore");
+
+		const pushDeleted = normalize(
+			"push",
+			{
+				ref: "refs/heads/main",
+				before: "sha-before",
+				after: "0000000000000000000000000000000000000000",
+				deleted: true,
+				installation: { id: 7 },
+				repository: { full_name: "acme/api", default_branch: "main" },
+			},
+			opts,
+		);
+		assert.equal(pushDeleted.type, "ignore");
 	});
 });

@@ -15,6 +15,7 @@ Read this first when picking the work up again. Ops: `docs/setup.md`, `docs/scan
 - `core/` — zero-dependency leaf primitives (`finding.ts`, `pr-key.ts`, `redact.ts`).
 - `config/` — Zod server env config (`env.ts`), lazy per-call tunables (`tunables.ts`), and base-branch repo config (`repo-config.ts`).
 - `index/` — git tree blob batching (`blobs.ts`), static import graph + on-disk SHA cache (`imports.ts`), and OpenAI embeddings snapshot (`embed.ts`).
+- `atlas/` — Atlas Phase 1 living product map (`schema.ts`, `store.ts`, `bundle.ts`, `search.ts`, `query.ts`, `editor.ts`, `mcp.ts`). See `docs/atlas.md`.
 - `agents/` — generic durable subagent runtime (`subagent.ts`, `tools.ts`, `codemode.ts`, `prompts.ts`); zero imports from `review/`.
 - `models/` — provider setup, rate-limit admission, credential store, and forced-review concurrency cap.
 - `scanners/` — blocking security scanners (`betterleaks`, `osv`, `opengrep`), advisory scanners (`zizmor`, opt-in `actionlint`), versioned policy, and circuit breaker.
@@ -54,7 +55,7 @@ next incremental review.
   - API key: `BB_OCR_HOME` + `OPENAI_RESPONSES_API_KEY`, and `BB_DESIGN_PROVIDER=openai`.
 
 ## Open items
-- `@bumblebee atlas` is disabled ("pages aren't available yet") until a product atlas page builder exists.
+- Atlas Phase 2: wire `AtlasQueryService.forPaths` into Bumblebee's PR review funnel (Hunter, Verifier, Design, Narrator) once MCP/laptop-bootstrap quality is validated.
 - Lower-value leftovers: redact secrets in reviewer *inputs*, persist rate-limit cooldowns across restarts, router
   snapshot ordering fence.
 - Deploy, pilot advisory-only on 1–2 monorepo services, then require the Bumblebee check in branch protection.

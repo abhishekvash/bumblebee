@@ -4,10 +4,11 @@
  */
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import type { Harness, TaskId } from "@earendil-works/pi-durable";
+import type { AtlasStore } from "../atlas/store.ts";
 import { errorMessage } from "../core/errors.ts";
 import { isPrKey, type PrKey, parsePrKey, prKey } from "../core/pr-key.ts";
-import { CatalogDoc, INBOX_TTL_MS, PrStateDoc } from "../durable/docs.ts";
-import { applyAborts, type Effect, type RouteSettings, repair, route } from "../durable/router.ts";
+import { AtlasRegistryDoc, AtlasRepoDoc, CatalogDoc, INBOX_TTL_MS, PrStateDoc } from "../durable/docs.ts";
+import { applyAborts, type Effect, type RouteSettings, repair, route, routeAtlas } from "../durable/router.ts";
 import { log } from "../log.ts";
 import type { GitHubApp } from "./app.ts";
 import type { GitHubPort } from "./client.ts";
@@ -22,11 +23,15 @@ export async function reconcilePass(
 	app: GitHubApp,
 	settings: RouteSettings,
 	onEffect?: (e: Effect) => Promise<void>,
+	opts?: { readonly atlasStore?: AtlasStore },
 ): Promise<{ synced: number; failed: string[] }> {
 	await repair(harness, settings, ctx, INBOX_TTL_MS);
 	let synced = 0;
 	const failed: string[] = [];
-	const catalog = await harness.snapshot(CatalogDoc, ctx);
+	const [catalog, atlasRegistry] = await Promise.all([
+		harness.snapshot(CatalogDoc, ctx),
+		settings.atlasEnabled ? harness.snapshot(AtlasRegistryDoc, ctx) : Promise.resolve(undefined),
+	]);
 	// open catalogued PRs grouped by repo, once (the catalog keeps every PR ever seen)
 	const openByRepo = new Map<string, PrKey[]>();
 	for (const [key, c] of Object.entries(catalog?.prs ?? {})) {
@@ -141,6 +146,9 @@ export async function reconcilePass(
 						type: "closed",
 						snap,
 						merged: p.merged,
+						...(p.mergeSha ? { mergeSha: p.mergeSha } : {}),
+						...(p.defaultBranch ? { defaultBranch: p.defaultBranch } : {}),
+						...(p.cloneUrl ? { cloneUrl: p.cloneUrl } : {}),
 					},
 					settings,
 					ctx,
@@ -149,6 +157,30 @@ export async function reconcilePass(
 				);
 				await after(out);
 				if (!out.duplicate) synced++;
+			}
+			if (settings.atlasEnabled && r.defaultBranch) {
+				const fullName = `${r.owner}/${r.repo}`;
+				const known = Boolean(atlasRegistry?.repos[fullName]) || (await opts?.atlasStore?.hasRepo(fullName));
+				if (known) {
+					const head = await port.defaultBranchHead?.(r.owner, r.repo, r.defaultBranch).catch(() => undefined);
+					const repoDoc = await harness.snapshot(AtlasRepoDoc, fullName, ctx);
+					if (head && head !== repoDoc?.lastProcessedSha && !repoDoc?.dirty && !repoDoc?.activeTaskId) {
+						const out = await routeAtlas(
+							harness,
+							`reconcile-atlas:${fullName}:${head}`,
+							{
+								kind: "push_default",
+								installationId: inst.id,
+								repo: fullName,
+								defaultBranch: r.defaultBranch,
+								cloneUrl: r.cloneUrl ?? repoDoc?.cloneUrl ?? `https://github.com/${fullName}.git`,
+							},
+							settings,
+							ctx,
+						);
+						if (out.queued) synced++;
+					}
+				}
 			}
 		}
 	}

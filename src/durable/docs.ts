@@ -231,3 +231,59 @@ export const OverviewDoc = defineDocFamily<OverviewState, null>({
 	initial: () => ({ overview: null, unitSummariesByPath: {} }),
 	checkpointWhen: () => true,
 });
+
+export type PendingAtlasPr = {
+	pr: number;
+	title: string;
+	body: string;
+	author: string;
+	authorIsBot: boolean;
+	headSha: string;
+	baseSha: string;
+	mergeSha?: string;
+	mergedAt: string;
+};
+
+export type AtlasRepoState = {
+	installationId: number;
+	cloneUrl: string;
+	defaultBranch: string;
+	lastProcessedSha: string | null;
+	dirty: boolean;
+	forceRefresh: boolean;
+	optedOut: boolean;
+	pendingPrs: PendingAtlasPr[];
+	activeTaskId: TaskId | null;
+	lastManualRefreshAt: number;
+	updatedAt: number;
+};
+
+export const AtlasRepoDoc = defineDocFamily<AtlasRepoState, { installationId?: number }>({
+	kind: "bb.atlasRepo",
+	version: 1,
+	scope: "session",
+	family: true,
+	initial: (seed) => ({
+		installationId: seed.installationId ?? 0,
+		cloneUrl: "",
+		defaultBranch: "",
+		lastProcessedSha: null,
+		dirty: false,
+		forceRefresh: false,
+		optedOut: false,
+		pendingPrs: [],
+		activeTaskId: null,
+		lastManualRefreshAt: 0,
+		updatedAt: 0,
+	}),
+	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 20,
+});
+
+export type AtlasRegistry = { repos: Record<string, { updatedAt: number }> };
+export const AtlasRegistryDoc = defineDoc<AtlasRegistry>({
+	kind: "bb.atlasRegistry",
+	version: 1,
+	scope: "session",
+	initial: () => ({ repos: {} }),
+	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 50,
+});

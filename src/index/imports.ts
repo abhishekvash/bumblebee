@@ -261,3 +261,59 @@ export async function graphFor(
 	}
 	return g;
 }
+
+/** Files that (transitively, up to `depth`) import any of `changed`. Excludes the changed files themselves. */
+export function whoUses(
+	g: ImportGraph,
+	changed: readonly string[],
+	depth = 2,
+): { file: string; via: string; hops: number }[] {
+	const changedSet = new Set(changed);
+	const seen = new Map<string, { via: string; hops: number }>();
+	let frontier = changed.map((c) => ({ file: c, via: c }));
+	for (let hop = 1; hop <= depth && frontier.length > 0; hop++) {
+		const next: { file: string; via: string }[] = [];
+		for (const { file, via } of frontier) {
+			const callers = Object.hasOwn(g.importedBy, file) ? (g.importedBy[file] ?? []) : [];
+			for (const u of callers) {
+				if (changedSet.has(u) || seen.has(u)) continue;
+				seen.set(u, { via, hops: hop });
+				next.push({ file: u, via });
+			}
+		}
+		frontier = next;
+	}
+	return [...seen.entries()]
+		.map(([file, v]) => ({ file, ...v }))
+		.sort((a, b) => a.hops - b.hops || a.file.localeCompare(b.file));
+}
+
+const DEFAULT_GRAPH_FILE = "atlas-default.json";
+
+/** Persist the default-branch import graph separately from PR `imports-<sha>.json` so pruning never evicts it. */
+export async function saveDefaultGraph(repo: string, graph: ImportGraph, cacheRoot: string): Promise<void> {
+	const dir = join(cacheRoot, repo.replace("/", "__"));
+	const file = join(dir, DEFAULT_GRAPH_FILE);
+	await fs.mkdir(dir, { recursive: true });
+	const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+	await fs.writeFile(tmp, JSON.stringify(graph));
+	await fs.rename(tmp, file).catch(async (e: unknown) => {
+		await fs.rm(tmp, { force: true });
+		throw e;
+	});
+}
+
+/** Load Atlas's cached default-branch import graph for `repo`, if present. */
+export async function loadDefaultGraph(
+	repo: string,
+	cacheRoot: string,
+): Promise<{ graph: ImportGraph; mtimeMs: number } | undefined> {
+	const file = join(cacheRoot, repo.replace("/", "__"), DEFAULT_GRAPH_FILE);
+	try {
+		const [st, raw] = await Promise.all([fs.stat(file), fs.readFile(file, "utf8")]);
+		const graph = ImportGraphSchema.parse(JSON.parse(raw));
+		return { graph, mtimeMs: st.mtimeMs };
+	} catch {
+		return undefined;
+	}
+}

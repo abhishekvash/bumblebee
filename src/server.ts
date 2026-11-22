@@ -5,17 +5,22 @@ import { mkdirSync, statSync } from "node:fs";
 import { Server as HttpServer } from "node:http";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import type { Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { serveLogin } from "./admin/login.ts";
 import { acquireInstanceLock, serveAdmin } from "./admin/socket.ts";
+import { createAtlasHttpApp } from "./atlas/mcp.ts";
+import { AtlasQueryService } from "./atlas/query.ts";
+import { AtlasStore } from "./atlas/store.ts";
 import { type ProviderId, SERVER_DEFAULTS } from "./config/constants.ts";
 import { type Config, requireGitHub } from "./config/env.ts";
 import { errorMessage } from "./core/errors.ts";
-import { INBOX_TTL_MS } from "./durable/docs.ts";
+import { AtlasRepoDoc, INBOX_TTL_MS } from "./durable/docs.ts";
 import { openHarness } from "./durable/harness.ts";
-import { type RouteSettings, repair } from "./durable/router.ts";
+import { type RouteSettings, repair, routeAtlas } from "./durable/router.ts";
+import { checkMirrorRepoSha } from "./durable/tasks/atlas-merge.ts";
 import { ReconcileTask, setReconcileHooks } from "./durable/tasks/reconcile.ts";
 import { Workspace } from "./git/workspace.ts";
 import { GitHubApp } from "./github/app.ts";
@@ -67,7 +72,14 @@ export async function startServer(config: Config): Promise<void> {
 		...toolDirs,
 	});
 	await selfCheck({
-		secret: [config.paths.auth, config.paths.credentials, config.paths.db, config.paths.index, ...config.secretFiles],
+		secret: [
+			config.paths.auth,
+			config.paths.credentials,
+			config.paths.db,
+			config.paths.index,
+			config.paths.atlas,
+			...config.secretFiles,
+		],
 		...toolDirs,
 	});
 	if (runasHelper()) log.info({ helper: runasHelper() }, "tools run as the tool user");
@@ -79,12 +91,21 @@ export async function startServer(config: Config): Promise<void> {
 		roles,
 		disabledProviders: config.models.disabledProviders,
 	});
-	const settings: RouteSettings & { debounceMs: number } = {
+	const settings: RouteSettings & { debounceMs: number; atlasEnabled: boolean } = {
 		maxReviews: config.BB_MAX_REVIEWS,
 		paused: config.BB_PAUSED,
 		debounceMs: config.BB_DEBOUNCE_MS,
+		atlasEnabled: config.atlas.enabled,
 	};
 	const workspace = new Workspace(config.paths.mirrors, config.paths.worktrees);
+	let harnessRef: Harness | undefined;
+	const isRepoOptedOut = async (repo: string): Promise<boolean> => {
+		if (!harnessRef) return false;
+		const doc = await harnessRef.snapshot(AtlasRepoDoc, repo, ctx).catch(() => undefined);
+		return doc?.optedOut === true;
+	};
+	const atlasStore = new AtlasStore(config.paths.atlas);
+	const atlasQuery = new AtlasQueryService(atlasStore, { atlasDir: config.paths.atlas, isRepoOptedOut });
 	setServices({
 		config,
 		log,
@@ -96,8 +117,11 @@ export async function startServer(config: Config): Promise<void> {
 		github: (id) => app.installation(id),
 		botLogin: config.BB_BOT_LOGIN,
 		settings,
+		atlasStore,
+		atlasQuery,
 	});
 	const harness = await openHarness(await openNodeSqliteStorage(config.paths.db), models);
+	harnessRef = harness;
 
 	// repair before scheduling: free dead slots, re-abort superseded, prune inbox
 	const rep = await repair(harness, settings, ctx, INBOX_TTL_MS);
@@ -120,8 +144,8 @@ export async function startServer(config: Config): Promise<void> {
 	setReconcileHooks({
 		pass: async () => {
 			// maintenance below runs even when the GitHub listing fails (prune and the OSV refresh need no GitHub)
-			await reconcilePass(harness, app, settings, (e) => runEffect(app, harness, ctx, e)).catch((e: unknown) =>
-				log.warn({ err: errorMessage(e) }, "reconcile pass failed"),
+			await reconcilePass(harness, app, settings, (e) => runEffect(app, harness, ctx, e), { atlasStore }).catch(
+				(e: unknown) => log.warn({ err: errorMessage(e) }, "reconcile pass failed"),
 			);
 			// scheduled maintenance: worktrees left by reviews that failed before saving `prepared`, stale OSV DB
 			// (7 days: far longer than any live or sleeping review keeps its worktree)
@@ -175,7 +199,8 @@ export async function startServer(config: Config): Promise<void> {
 			};
 		},
 		"refresh-osv": async () => refreshOsv(),
-		reconcile: async () => reconcilePass(harness, app, settings, (e) => runEffect(app, harness, ctx, e)),
+		reconcile: async () =>
+			reconcilePass(harness, app, settings, (e) => runEffect(app, harness, ctx, e), { atlasStore }),
 	});
 	const login = serveLogin(config.paths.loginSocket, models, LOGIN_PROVIDERS, (p) => admission.authorized(p));
 
@@ -205,6 +230,78 @@ export async function startServer(config: Config): Promise<void> {
 		server.headersTimeout = SERVER_DEFAULTS.headersTimeoutMs;
 	}
 
+	let mcpServer: ReturnType<typeof serve> | undefined;
+	if (config.atlas.mcpEnabled) {
+		const atlasApp = createAtlasHttpApp({
+			store: atlasStore,
+			query: atlasQuery,
+			allowedOrigins: config.atlas.allowedOrigins,
+			allowedHosts: config.atlas.allowedHosts,
+			...(config.atlas.userHeader ? { userHeader: config.atlas.userHeader } : {}),
+			isPaused: () => settings.paused,
+			isRepoOptedOut,
+			checkRepoSha: async (repo, sha) => {
+				const repoDoc = await harness.snapshot(AtlasRepoDoc, repo, ctx).catch(() => undefined);
+				return checkMirrorRepoSha(workspace.mirrorPath(repo), sha, {
+					lastProcessedSha: repoDoc?.lastProcessedSha ?? null,
+					...(repoDoc?.defaultBranch ? { defaultBranch: repoDoc.defaultBranch } : {}),
+				});
+			},
+			triggerRefresh: async (repo) => {
+				const [ownerTarget, repoTarget] = repo.split("/");
+				let canonicalRepo: string | undefined;
+				let installationId: number | undefined;
+				let defaultBranch: string | undefined;
+				let cloneUrl: string | undefined;
+				const installs = await app.installations().catch(() => []);
+				for (const inst of installs) {
+					const repos = await app.installationRepos(inst.id).catch(() => []);
+					const hit = repos.find(
+						(r) =>
+							r.owner.toLowerCase() === ownerTarget?.toLowerCase() &&
+							r.repo.toLowerCase() === repoTarget?.toLowerCase(),
+					);
+					if (hit) {
+						canonicalRepo = `${hit.owner}/${hit.repo}`;
+						installationId = inst.id;
+						defaultBranch = hit.defaultBranch;
+						cloneUrl = hit.cloneUrl ?? `https://github.com/${canonicalRepo}.git`;
+						break;
+					}
+				}
+				if (!canonicalRepo || !installationId) {
+					throw new Error(`Repository "${repo}" is not installed on this Bumblebee instance.`);
+				}
+				const res = await routeAtlas(
+					harness,
+					undefined,
+					{
+						kind: "refresh",
+						repo: canonicalRepo,
+						installationId,
+						...(defaultBranch ? { defaultBranch } : {}),
+						...(cloneUrl ? { cloneUrl } : {}),
+						force: true,
+						manual: true,
+					},
+					settings,
+					ctx,
+				);
+				return {
+					queued: res.queued,
+					...(res.cooldownUntil !== undefined ? { cooldownUntil: res.cooldownUntil } : {}),
+				};
+			},
+		});
+		mcpServer = serve({ fetch: atlasApp.fetch, port: config.atlas.mcpPort, hostname: config.atlas.mcpHost }, (info) =>
+			log.info({ host: config.atlas.mcpHost, port: info.port }, "atlas mcp listening"),
+		);
+		if (mcpServer instanceof HttpServer) {
+			mcpServer.keepAliveTimeout = SERVER_DEFAULTS.keepAliveTimeoutMs;
+			mcpServer.headersTimeout = SERVER_DEFAULTS.headersTimeoutMs;
+		}
+	}
+
 	let stopping = false;
 	const shutdown = async (signal: string) => {
 		if (stopping) return;
@@ -215,10 +312,16 @@ export async function startServer(config: Config): Promise<void> {
 			new Promise<void>((r) => {
 				s.close(() => r());
 			});
-		const drain = Promise.all([closed(server), closed(admin), closed(login)]);
+		const drain = Promise.all([
+			closed(server),
+			...(mcpServer ? [closed(mcpServer)] : []),
+			closed(admin),
+			closed(login),
+		]);
 		const deadline = new Promise<void>((r) => setTimeout(r, SERVER_DEFAULTS.shutdownDrainMs).unref());
 		await Promise.race([drain, deadline]);
 		if (server instanceof HttpServer) server.closeAllConnections();
+		if (mcpServer instanceof HttpServer) mcpServer.closeAllConnections();
 		await harness.close(ctx).catch((e: unknown) => log.warn({ err: errorMessage(e) }, "harness close failed"));
 		process.exit(0);
 	};

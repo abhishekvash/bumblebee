@@ -13,6 +13,8 @@ import { defineTask, type Tx } from "@earendil-works/pi-durable";
 import { untrusted } from "../../agents/prompts.ts";
 import { ensureTaskConversation, reportedTurn } from "../../agents/subagent.ts";
 import { bindReviewer, unbindReviewer } from "../../agents/tools.ts";
+import { AtlasQueryService, type RepoCommentFeatureView } from "../../atlas/query.ts";
+import { AtlasStore } from "../../atlas/store.ts";
 import { errorMessage } from "../../core/errors.ts";
 import { type PrKey, parsePrKey } from "../../core/pr-key.ts";
 import { redactSecrets } from "../../core/redact.ts";
@@ -161,8 +163,55 @@ async function act(task: { input: ReplyInput }, runtime: AnyRuntime, context: Co
 			return finish(runtime, task.input, context, ok ? "waived" : "waive: not found");
 		}
 		if (cmd.kind === "atlas") {
-			await say("Atlas pages aren't available yet. This command will work once Bumblebee builds them.");
-			return finish(runtime, task.input, context, "atlas: unavailable");
+			if (perm === "none") {
+				return finish(runtime, task.input, context, "atlas: ignored (no permission)");
+			}
+			if (!s.config.atlas.enabled) {
+				await say("Atlas is disabled on this Bumblebee instance.");
+				return finish(runtime, task.input, context, "atlas: disabled");
+			}
+			const fullName = `${owner}/${repo}`;
+			const querySvc =
+				s.atlasQuery ??
+				new AtlasQueryService(s.atlasStore ?? new AtlasStore(s.config.paths.atlas), {
+					atlasDir: s.config.paths.atlas,
+				});
+			const q = cmd.feature.trim();
+			if (!q) {
+				const list = await querySvc.listForRepoComment(fullName);
+				if (list.length === 0) {
+					await say(`No Atlas pages found for \`${fullName}\`.`);
+					return finish(runtime, task.input, context, "atlas: empty");
+				}
+				const lines = list.map(
+					(f) => `- \`${f.slug}\` — **${f.title}**${f.summary ? `: ${f.summary}` : ""}${f.stale ? " *(stale)*" : ""}`,
+				);
+				await say(
+					`**Atlas features for \`${fullName}\`**\n\n${lines.join("\n")}\n\n_Run \`${s.config.BB_COMMAND} atlas <slug>\` for details._`,
+				);
+				return finish(runtime, task.input, context, "atlas: list");
+			}
+			let view = await querySvc.getForRepoComment(q.toLowerCase(), fullName);
+			if (!view) {
+				const hits = await querySvc.search(q, { repo: fullName, limit: 3, strictRepoOnly: true });
+				for (const hit of hits.features) {
+					view = await querySvc.getForRepoComment(hit.slug, fullName);
+					if (view) break;
+				}
+			}
+			if (!view) {
+				const avail = await querySvc.listForRepoComment(fullName);
+				const hint = avail.length
+					? ` Available for \`${fullName}\`: ${avail
+							.slice(0, 12)
+							.map((f) => `\`${f.slug}\``)
+							.join(", ")}.`
+					: "";
+				await say(`No Atlas page matched \`${q}\` in \`${fullName}\`.${hint}`);
+				return finish(runtime, task.input, context, "atlas: not found");
+			}
+			await say(renderRepoAtlasComment(view, fullName));
+			return finish(runtime, task.input, context, `atlas: ${view.slug}`);
 		}
 		if (cmd.kind === "forget") {
 			await say("Learnings live in `.bumblebee/learnings.md`; edit or remove the line there (via a PR).");
@@ -354,4 +403,37 @@ async function requeue(tx: Tx, input: ReplyInput): Promise<void> {
 	const slots = await tx.doc(SlotsDoc);
 	enqueueWaiting(slots, input.pr, true, Date.now());
 	await kick(tx, services().settings, ReviewTask, slots);
+}
+
+/** Single-repo Markdown rendering for `@bumblebee atlas` (strictly omits cross-repo slices/PRs). */
+function renderRepoAtlasComment(view: RepoCommentFeatureView, repo: string): string {
+	const lines: string[] = [
+		`### Atlas: ${view.title} (\`${view.slug}\`)`,
+		`_${view.kind} · rev ${view.revision}${view.stale ? " · **stale** (verify against code)" : ""}_`,
+	];
+	if (view.summary) {
+		lines.push("", view.summary);
+	}
+	if (view.pinned.length > 0) {
+		lines.push("", "**Pinned notes:**");
+		for (const p of view.pinned) lines.push(`- ${p.text} _(${p.author})_`);
+	}
+	lines.push("", `**Code in \`${repo}\`:**`);
+	if (view.slice.paths.length > 0) {
+		lines.push(`- Paths: ${view.slice.paths.map((p) => `\`${p}\``).join(", ")}`);
+	}
+	if (view.slice.symbols.length > 0) {
+		lines.push(`- Symbols: ${view.slice.symbols.map((sym) => `\`${sym}\``).join(", ")}`);
+	}
+	if (view.slice.verifiedSha) {
+		lines.push(`- Last verified commit: \`${view.slice.verifiedSha.slice(0, 7)}\``);
+	}
+	if (view.slice.notes) {
+		lines.push("", view.slice.notes);
+	}
+	if (view.sourcePRs.length > 0) {
+		lines.push("", "**Recent PRs:**");
+		for (const pr of view.sourcePRs.slice(0, 5)) lines.push(`- #${pr.pr}: ${pr.title}`);
+	}
+	return lines.join("\n");
 }

@@ -9,9 +9,12 @@
  */
 import type { Context } from "@earendil-works/chord/context";
 import type { Harness, TaskId, Tx } from "@earendil-works/pi-durable";
+import { ATLAS_DEFAULTS } from "../config/constants.ts";
 import { isPrKey, type PrKey } from "../core/pr-key.ts";
 import type { BbEvent, PrSnapshot } from "../github/events.ts";
 import {
+	AtlasRegistryDoc,
+	AtlasRepoDoc,
 	CatalogDoc,
 	InboxDoc,
 	type PendingReview,
@@ -20,7 +23,8 @@ import {
 	type ReviewReason,
 	SlotsDoc,
 } from "./docs.ts";
-import { enqueueWaiting, ensureConversation, kick, type RouteSettings } from "./slots.ts";
+import { enqueueWaiting, ensureConversation, kick, kickAtlas, type RouteSettings } from "./slots.ts";
+import { AtlasMergeTask } from "./tasks/atlas-merge.ts";
 import { ReplyTask } from "./tasks/reply.ts";
 import { ReviewTask } from "./tasks/review.ts";
 
@@ -43,8 +47,8 @@ export type Effect =
 			on: "issue" | "review";
 	  };
 
-/** Subset of `BbEvent` reduced directly into `PrState` (ignore and thread_reply are handled before `reduce`). */
-export type ReducibleEvent = Exclude<BbEvent, { type: "ignore" } | { type: "thread_reply" }>;
+/** Subset of `BbEvent` reduced directly into `PrState` (ignore, thread_reply, and push_default are handled before `reduce`). */
+export type ReducibleEvent = Exclude<BbEvent, { type: "ignore" } | { type: "thread_reply" } | { type: "push_default" }>;
 
 // ─── pure reducer ────────────────────────────────────────────────────────
 
@@ -251,7 +255,7 @@ export async function route(
 		if (inbox.seen[delivery] !== undefined) return { duplicate: true, abort: [], effects: [] };
 		inbox.seen[delivery] = now;
 
-		if (event.type === "ignore") return { duplicate: false, abort: [], effects: [] };
+		if (event.type === "ignore" || event.type === "push_default") return { duplicate: false, abort: [], effects: [] };
 
 		const pr = event.type === "pr" || event.type === "closed" ? event.snap.pr : event.pr;
 		const installationId =
@@ -300,9 +304,117 @@ export async function route(
 
 		catalog.prs[pr] = { open: !state.closed, updatedAt: now };
 
+		if (event.type === "closed" && event.merged && settings.atlasEnabled) {
+			const repo = `${event.snap.owner}/${event.snap.repo}`;
+			const reg = await tx.doc(AtlasRegistryDoc);
+			const canTrack = Boolean(event.defaultBranch) || Object.hasOwn(reg.repos, repo);
+			if (canTrack) {
+				const atlasRepo = await tx.doc(AtlasRepoDoc, repo, { installationId });
+				const expectedDefault = event.defaultBranch ?? atlasRepo.defaultBranch;
+				if (expectedDefault && event.snap.baseRef === expectedDefault) {
+					atlasRepo.installationId = installationId;
+					if (event.cloneUrl) atlasRepo.cloneUrl = event.cloneUrl;
+					if (event.defaultBranch) atlasRepo.defaultBranch = event.defaultBranch;
+					if (!atlasRepo.pendingPrs.some((p) => p.pr === event.snap.number)) {
+						atlasRepo.pendingPrs.push({
+							pr: event.snap.number,
+							title: event.snap.title,
+							body: event.snap.body.slice(0, 6000),
+							author: event.snap.author,
+							authorIsBot: event.snap.authorIsBot,
+							headSha: event.snap.headSha,
+							baseSha: event.snap.baseSha,
+							...(event.mergeSha ? { mergeSha: event.mergeSha } : {}),
+							mergedAt: new Date(now).toISOString(),
+						});
+						if (atlasRepo.pendingPrs.length > ATLAS_DEFAULTS.maxPendingPrs) {
+							atlasRepo.pendingPrs = atlasRepo.pendingPrs.slice(-ATLAS_DEFAULTS.maxPendingPrs);
+						}
+					}
+					atlasRepo.dirty = true;
+					atlasRepo.updatedAt = now;
+					reg.repos[repo] = { updatedAt: now };
+					await kickAtlas(tx, repo, atlasRepo, settings, AtlasMergeTask);
+				}
+			}
+		}
+
 		await drainAsks(tx, state, pr, settings);
 		await kick(tx, settings, ReviewTask);
 		return { duplicate: false, abort, effects };
+	}, context);
+}
+
+export type AtlasTrigger =
+	| {
+			readonly kind: "push_default";
+			readonly installationId: number;
+			readonly repo: string;
+			readonly defaultBranch: string;
+			readonly cloneUrl: string;
+	  }
+	| {
+			readonly kind: "refresh";
+			readonly repo: string;
+			readonly installationId?: number;
+			readonly defaultBranch?: string;
+			readonly cloneUrl?: string;
+			readonly force?: boolean;
+			readonly manual?: boolean;
+	  };
+
+export type AtlasRouteOutcome = {
+	readonly duplicate: boolean;
+	readonly queued: boolean;
+	readonly cooldownUntil?: number;
+};
+
+/** Route default-branch pushes, reconcile catch-ups, or manual refreshes into `AtlasRepoDoc` + `bb.atlas.merge`. */
+export async function routeAtlas(
+	harness: Harness,
+	delivery: string | undefined,
+	trigger: AtlasTrigger,
+	settings: RouteSettings,
+	context: Context,
+	now = Date.now(),
+): Promise<AtlasRouteOutcome> {
+	return harness.commit(async (tx) => {
+		if (delivery) {
+			const inbox = await tx.doc(InboxDoc);
+			if (inbox.seen[delivery] !== undefined) return { duplicate: true, queued: false };
+			inbox.seen[delivery] = now;
+		}
+		if (!settings.atlasEnabled) return { duplicate: false, queued: false };
+
+		const atlasRepo = await tx.doc(
+			AtlasRepoDoc,
+			trigger.repo,
+			trigger.installationId !== undefined ? { installationId: trigger.installationId } : {},
+		);
+		if (trigger.kind === "push_default") {
+			atlasRepo.installationId = trigger.installationId;
+			atlasRepo.defaultBranch = trigger.defaultBranch;
+			atlasRepo.cloneUrl = trigger.cloneUrl;
+		} else {
+			if (trigger.installationId !== undefined) atlasRepo.installationId = trigger.installationId;
+			if (trigger.defaultBranch) atlasRepo.defaultBranch = trigger.defaultBranch;
+			if (trigger.cloneUrl) atlasRepo.cloneUrl = trigger.cloneUrl;
+			if (trigger.manual) {
+				const until = atlasRepo.lastManualRefreshAt + ATLAS_DEFAULTS.refreshCooldownMs;
+				if (atlasRepo.lastManualRefreshAt > 0 && now < until) {
+					return { duplicate: false, queued: false, cooldownUntil: until };
+				}
+				atlasRepo.lastManualRefreshAt = now;
+			}
+			if (trigger.force !== false) atlasRepo.forceRefresh = true;
+		}
+
+		atlasRepo.dirty = true;
+		atlasRepo.updatedAt = now;
+		const reg = await tx.doc(AtlasRegistryDoc);
+		reg.repos[trigger.repo] = { updatedAt: now };
+		await kickAtlas(tx, trigger.repo, atlasRepo, settings, AtlasMergeTask);
+		return { duplicate: false, queued: true };
 	}, context);
 }
 
@@ -324,6 +436,16 @@ export async function repair(
 	// slots BEFORE liveness: a review created after this snapshot is not a candidate, and one in it that inspect()
 	// doesn't list really ended (task ids are never reused); the commit re-checks the entry is unchanged.
 	const slots = await harness.snapshot(SlotsDoc, context);
+	const atlasActiveBefore = new Map<string, string>();
+	if (settings.atlasEnabled) {
+		const regSnap = await harness.snapshot(AtlasRegistryDoc, context);
+		for (const repo of Object.keys(regSnap?.repos ?? {})) {
+			const st = await harness.snapshot(AtlasRepoDoc, repo, context);
+			if (st?.activeTaskId !== null && st?.activeTaskId !== undefined) {
+				atlasActiveBefore.set(repo, String(st.activeTaskId));
+			}
+		}
+	}
 	const liveByKey = new Map<string, TaskId>(
 		(await harness.inspect(context)).tasks.map((t) => [String(t.record.id), t.record.id]),
 	);
@@ -356,6 +478,23 @@ export async function repair(
 				if (!c.open || !isPrKey(pr)) continue;
 				const st = await tx.doc(PrStateDoc, pr, { installationId: 0 });
 				await drainAsks(tx, st, pr, settings);
+			}
+		}
+		if (settings.atlasEnabled) {
+			const reg = await tx.doc(AtlasRegistryDoc);
+			for (const repo of Object.keys(reg.repos)) {
+				const st = await tx.doc(AtlasRepoDoc, repo, {});
+				const deadId = atlasActiveBefore.get(repo);
+				if (
+					deadId !== undefined &&
+					st.activeTaskId !== null &&
+					String(st.activeTaskId) === deadId &&
+					!liveByKey.has(deadId)
+				) {
+					st.activeTaskId = null;
+					freed.push({ taskId: deadId, pr: `${repo}#0` as PrKey });
+				}
+				await kickAtlas(tx, repo, st, settings, AtlasMergeTask);
 			}
 		}
 		await kick(tx, settings, ReviewTask, s);

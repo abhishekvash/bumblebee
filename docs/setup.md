@@ -47,7 +47,7 @@ Compose pins the server to port 3000 (Caddy and the healthcheck dial it); don't 
 docker compose --profile cloudflared up -d --build      # or: --profile caddy (needs BB_DOMAIN + ports 80/443)
 # Podman: podman compose --profile cloudflared up -d --build
 ```
-Only `POST /webhooks` is exposed publicly. `/healthz` and the admin sockets stay internal.
+Only `POST /webhooks` on port `3000` is exposed publicly. `/healthz` and the admin sockets stay internal. When Atlas is enabled (`BB_ATLAS_ENABLED=1`), its unauthenticated MCP server listens on its own dedicated port (`BB_MCP_PORT=8008`) for Tailscale Serve or Cloudflare Access — see `docs/atlas.md`.
 
 ## 5. Model logins (run inside the container; credentials live in the `/data` volume)
 ```sh
@@ -173,7 +173,7 @@ and zizmor for workflow security. actionlint (workflow lint) is off unless a rep
 - `@bumblebee review --force`: full review even above the size limit, for the current commit (write access required).
   The label `bumblebee:force-review` does the same for every push while it stays.
 - `@bumblebee waive <fp> <reason>`: waive a blocking finding (write access, not the PR author).
-- `@bumblebee atlas <feature>`: show an atlas page (once product pages exist).
+- `@bumblebee atlas [feature]`: show Atlas features or a single-repo feature page (when `BB_ATLAS_ENABLED=1`; see `docs/atlas.md`).
 - Replies in Bumblebee threads are answered. "False positive" on an AI finding suppresses it for this PR.
 
 ## Local development

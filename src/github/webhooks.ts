@@ -11,7 +11,7 @@ import { errorMessage, isRecord } from "../core/errors.ts";
 import { KeyedQueue } from "../core/keyed-queue.ts";
 import { parsePrKey } from "../core/pr-key.ts";
 import { PrStateDoc } from "../durable/docs.ts";
-import { applyAborts, type Effect, type RouteSettings, route } from "../durable/router.ts";
+import { applyAborts, type Effect, type RouteSettings, route, routeAtlas } from "../durable/router.ts";
 import type { Log } from "../log.ts";
 import type { GitHubApp } from "./app.ts";
 import { type BbEvent, isBotUser, normalize } from "./events.ts";
@@ -55,6 +55,29 @@ export function mountWebhooks(http: Hono, deps: WebhookDeps): void {
 		if (event.type === "ignore") {
 			log.debug({ reason: event.reason }, "ignored");
 			return c.json({ ok: true, ignored: event.reason }, 200);
+		}
+		if (event.type === "push_default") {
+			const settings = deps.settings();
+			if (!settings.atlasEnabled) {
+				log.debug({ repo: event.repo }, "push_default ignored (atlas disabled)");
+				return c.json({ ok: true, ignored: "atlas disabled" }, 200);
+			}
+			const out = await routeAtlas(
+				deps.harness,
+				delivery,
+				{
+					kind: "push_default",
+					installationId: event.installationId,
+					repo: event.repo,
+					defaultBranch: event.defaultBranch,
+					cloneUrl: event.cloneUrl,
+				},
+				settings,
+				deps.context,
+			);
+			if (out.duplicate) return c.json({ ok: true, duplicate: true }, 200);
+			log.info({ repo: event.repo, queued: out.queued }, "routed atlas push");
+			return c.json({ ok: true }, 202);
 		}
 		// the force-review label counts only from a writer: GitHub lets triage users label PRs too. Removing it needs no
 		// check (it only lowers what the PR may spend)

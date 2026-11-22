@@ -3,9 +3,17 @@ import { after, describe, it } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { MemoryStorage, type TaskId } from "@earendil-works/pi-durable";
-import { INBOX_TTL_MS, InboxDoc, type PrState, PrStateDoc, SlotsDoc } from "../src/durable/docs.ts";
+import {
+	AtlasRegistryDoc,
+	AtlasRepoDoc,
+	INBOX_TTL_MS,
+	InboxDoc,
+	type PrState,
+	PrStateDoc,
+	SlotsDoc,
+} from "../src/durable/docs.ts";
 import { openHarness } from "../src/durable/harness.ts";
-import { reduce, repair, route } from "../src/durable/router.ts";
+import { reduce, repair, route, routeAtlas } from "../src/durable/router.ts";
 import type { PrSnapshot } from "../src/github/events.ts";
 
 function initialState(): PrState {
@@ -203,5 +211,114 @@ describe("router.repair", () => {
 		const dup = await route(h, "del-1", { type: "ignore", reason: "noop" }, settings, ctx);
 		assert.equal(first.duplicate, false);
 		assert.equal(dup.duplicate, true);
+	});
+
+	it("routes merged PRs and push_default into AtlasRepoDoc only when atlasEnabled, enforces cooldown, and clears dead Atlas tasks", async () => {
+		const h = await openHarness(new MemoryStorage(), createModels());
+		after(() => h.close(ctx));
+
+		// Inert when atlasEnabled is false
+		const disabledRes = await routeAtlas(
+			h,
+			"atlas-off-1",
+			{
+				kind: "push_default",
+				installationId: 7,
+				repo: "acme/api",
+				defaultBranch: "main",
+				cloneUrl: "https://github.com/acme/api.git",
+			},
+			{ maxReviews: 2, paused: true, atlasEnabled: false },
+			ctx,
+			1000,
+		);
+		assert.equal(disabledRes.queued, false);
+		assert.equal(await h.snapshot(AtlasRepoDoc, "acme/api", ctx), undefined);
+
+		const atlasSettings = { maxReviews: 2, paused: true, atlasEnabled: true };
+		// Merged PR onto default branch records pendingPr + marks repo dirty
+		await route(
+			h,
+			"closed-merge-1",
+			{
+				type: "closed",
+				snap: snap({ number: 44, baseRef: "main", title: "Merge feature" }),
+				merged: true,
+				mergeSha: "m44",
+				defaultBranch: "main",
+				cloneUrl: "https://github.com/acme/api.git",
+			},
+			atlasSettings,
+			ctx,
+			2000,
+		);
+		const afterMerge = await h.snapshot(AtlasRepoDoc, "acme/api", ctx);
+		assert.equal(afterMerge?.dirty, true);
+		assert.equal(afterMerge?.pendingPrs[0]?.pr, 44);
+		assert.equal(afterMerge?.pendingPrs[0]?.mergeSha, "m44");
+
+		// Manual refresh cooldown check
+		const man1 = await routeAtlas(
+			h,
+			undefined,
+			{ kind: "refresh", repo: "acme/api", manual: true },
+			atlasSettings,
+			ctx,
+			10_000,
+		);
+		assert.equal(man1.queued, true);
+		const man2 = await routeAtlas(
+			h,
+			undefined,
+			{ kind: "refresh", repo: "acme/api", manual: true },
+			atlasSettings,
+			ctx,
+			11_000,
+		);
+		assert.equal(man2.queued, false);
+		assert.ok(man2.cooldownUntil && man2.cooldownUntil > 11_000);
+
+		// Repair frees dead activeTaskId on AtlasRepoDoc
+		await h.commit(async (tx) => {
+			const reg = await tx.doc(AtlasRegistryDoc);
+			reg.repos["acme/api"] = { updatedAt: 12_000 };
+			const st = await tx.doc(AtlasRepoDoc, "acme/api", {});
+			st.activeTaskId = 8888 as TaskId;
+		}, ctx);
+		const rep = await repair(h, atlasSettings, ctx, INBOX_TTL_MS, 20_000);
+		assert.ok(rep.freed.includes("8888:acme/api#0"));
+		assert.equal((await h.snapshot(AtlasRepoDoc, "acme/api", ctx))?.activeTaskId, null);
+
+		// Low: merged PR without defaultBranch on un-enrolled repo does not guess defaultBranch from PR baseRef
+		await route(
+			h,
+			"closed-unknown-default",
+			{
+				type: "closed",
+				snap: snap({ owner: "acme", repo: "unknown", pr: "acme/unknown#1", number: 1, baseRef: "release-2" }),
+				merged: true,
+			},
+			atlasSettings,
+			ctx,
+			21_000,
+		);
+		assert.equal(await h.snapshot(AtlasRepoDoc, "acme/unknown", ctx), undefined);
+
+		// M4: repair() snapshots activeTaskId BEFORE inspect(), so live tasks remain protected without clearing activeTaskId
+		await routeAtlas(
+			h,
+			"atlas-live-race",
+			{ kind: "push_default", installationId: 7, repo: "acme/race", defaultBranch: "main", cloneUrl: "x" },
+			{ maxReviews: 2, paused: false, atlasEnabled: true },
+			ctx,
+			22_000,
+		);
+		const liveDoc = await h.snapshot(AtlasRepoDoc, "acme/race", ctx);
+		assert.ok(liveDoc?.activeTaskId !== null);
+		const raceRepair = await repair(h, { maxReviews: 2, paused: false, atlasEnabled: true }, ctx, INBOX_TTL_MS, 23_000);
+		assert.equal(
+			raceRepair.freed.some((f) => f.includes("acme/race")),
+			false,
+		);
 	});
 });

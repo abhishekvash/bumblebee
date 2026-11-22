@@ -108,3 +108,21 @@ export const SCANNER_DEFAULTS = {
 
 /** A writer adds this label to force a full AI review of a PR above the size ceiling; it lasts while the label stays. */
 export const FORCE_LABEL = "bumblebee:force-review";
+
+export const ATLAS_AUTO_UPDATE_MODES = ["off", "seeded", "all"] as const;
+export type AtlasAutoUpdateMode = (typeof ATLAS_AUTO_UPDATE_MODES)[number];
+
+export const ATLAS_DEFAULTS = {
+	mcpHost: "127.0.0.1",
+	mcpPort: 8008,
+	autoUpdate: "seeded" as AtlasAutoUpdateMode,
+	debounceMs: 60_000,
+	staleAfterTouches: 3,
+	maxPendingPrs: 30,
+	maxSourcePrsPerFeature: 20,
+	refreshCooldownMs: 5 * 60_000,
+	effort: "medium" as ThinkingLevel,
+	mcpBodyMaxBytes: 1 << 20,
+	bundleBodyMaxBytes: 10 << 20,
+	maxReviewDeferrals: 5,
+} as const;

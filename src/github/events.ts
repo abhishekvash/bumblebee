@@ -37,7 +37,23 @@ export type BbEvent =
 			readonly action: "opened" | "push" | "ready" | "reopened" | "base_changed" | "draft" | "edited_meta";
 			readonly snap: PrSnapshot;
 	  }
-	| { readonly type: "closed"; readonly snap: PrSnapshot; readonly merged: boolean }
+	| {
+			readonly type: "closed";
+			readonly snap: PrSnapshot;
+			readonly merged: boolean;
+			readonly mergeSha?: string;
+			readonly defaultBranch?: string;
+			readonly cloneUrl?: string;
+	  }
+	| {
+			readonly type: "push_default";
+			readonly installationId: number;
+			readonly repo: string;
+			readonly defaultBranch: string;
+			readonly cloneUrl: string;
+			readonly beforeSha: string;
+			readonly afterSha: string;
+	  }
 	| {
 			readonly type: "comment";
 			readonly installationId: number;
@@ -90,7 +106,11 @@ const RepoFullNameSchema = z.string().refine((s) => {
 	return parts.length === 2 && Boolean(parts[0]) && Boolean(parts[1]);
 }, "expected owner/repo");
 
-const RepoSchema = z.object({ full_name: RepoFullNameSchema });
+const RepoSchema = z.object({
+	full_name: RepoFullNameSchema,
+	default_branch: z.string().nullable().optional(),
+	clone_url: z.string().nullable().optional(),
+});
 const InstallationEnvelope = z.object({
 	installation: z.object({ id: z.number() }).nullable().optional(),
 });
@@ -108,9 +128,18 @@ const PullRequestPayload = z.object({
 		user: UserSchema,
 		draft: z.boolean().nullable().optional(),
 		merged: z.boolean().nullable().optional(),
+		merge_commit_sha: z.string().nullable().optional(),
 		title: z.string().nullable().optional(),
 		body: z.string().nullable().optional(),
 	}),
+});
+
+const PushPayload = z.object({
+	ref: z.string(),
+	before: z.string(),
+	after: z.string(),
+	deleted: z.boolean().optional(),
+	repository: RepoSchema,
 });
 
 const IssueCommentPayload = z.object({
@@ -268,10 +297,29 @@ export function normalize(
 						type: "closed",
 						snap,
 						merged: Boolean(p.pull_request.merged),
+						...(p.pull_request.merge_commit_sha ? { mergeSha: p.pull_request.merge_commit_sha } : {}),
+						...(p.repository.default_branch ? { defaultBranch: p.repository.default_branch } : {}),
+						...(p.repository.clone_url ? { cloneUrl: p.repository.clone_url } : {}),
 					};
 				default:
 					return { type: "ignore", reason: `pull_request.${p.action}` };
 			}
+		}
+		case "push": {
+			const p = PushPayload.parse(payload);
+			const def = p.repository.default_branch;
+			if (p.deleted || !def || p.ref !== `refs/heads/${def}` || /^0+$/.test(p.after)) {
+				return { type: "ignore", reason: `push:${p.ref}` };
+			}
+			return {
+				type: "push_default",
+				installationId,
+				repo: p.repository.full_name,
+				defaultBranch: def,
+				cloneUrl: p.repository.clone_url ?? `https://github.com/${p.repository.full_name}.git`,
+				beforeSha: p.before,
+				afterSha: p.after,
+			};
 		}
 		case "issue_comment": {
 			const p = IssueCommentPayload.parse(payload);

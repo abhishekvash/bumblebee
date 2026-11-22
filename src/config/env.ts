@@ -6,6 +6,9 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import {
+	ATLAS_AUTO_UPDATE_MODES,
+	ATLAS_DEFAULTS,
+	type AtlasAutoUpdateMode,
 	EMBED_DEFAULTS,
 	LOG_LEVELS,
 	type LogLevel,
@@ -45,6 +48,31 @@ const strictInt = (opts: { min: number; def: number; zeroOff?: boolean }) =>
 	);
 
 const optionalStrictInt = (min: number) => nonEmpty(z.coerce.number().int().min(min).optional());
+
+const strictPort = (def: number) => nonEmpty(z.coerce.number().int().min(1).max(65535).default(def));
+
+const optionalStrictBool = (name: string) =>
+	z
+		.string()
+		.optional()
+		.transform((v, ctx): boolean | undefined => {
+			const s = v?.trim().toLowerCase();
+			if (!s) return undefined;
+			if (BOOL_OFF.has(s)) return false;
+			if (BOOL_ON.has(s)) return true;
+			ctx.addIssue({ code: "custom", message: `${name} must be 1/true/yes/on or 0/false/no/off` });
+			return z.NEVER;
+		});
+
+const AllowedOriginsSchema = z
+	.string()
+	.optional()
+	.transform((v): readonly string[] =>
+		(v ?? "")
+			.split(",")
+			.map((s) => s.trim())
+			.filter(Boolean),
+	);
 
 const BOOL_ON = new Set(["1", "true", "yes", "on"]);
 const BOOL_OFF = new Set(["0", "false", "no", "off"]);
@@ -94,7 +122,7 @@ const DisabledProvidersSchema = z
 
 const EnvSchema = z.object({
 	BB_DATA_DIR: nonEmpty(z.string().default(SERVER_DEFAULTS.dataDir)),
-	BB_PORT: strictInt({ min: 1, def: SERVER_DEFAULTS.port }),
+	BB_PORT: strictPort(SERVER_DEFAULTS.port),
 	BB_HOST: nonEmpty(z.string().default(SERVER_DEFAULTS.host)),
 	BB_LOG_LEVEL: nonEmpty(z.enum(LOG_LEVELS).default(SERVER_DEFAULTS.logLevel)),
 	BB_MAX_REVIEWS: strictInt({ min: 1, def: SERVER_DEFAULTS.maxReviews }),
@@ -154,6 +182,21 @@ const EnvSchema = z.object({
 	BB_CHECK_PARALLEL: strictInt({ min: 1, def: PIPELINE_DEFAULTS.checkParallel }),
 	BB_OCR_CONCURRENCY: optionalStrictInt(1),
 	BB_OCR_TIMEOUT_MIN: optionalStrictInt(0),
+
+	// Atlas + MCP
+	BB_ATLAS_ENABLED: strictBool("BB_ATLAS_ENABLED", false),
+	BB_MCP_ENABLED: optionalStrictBool("BB_MCP_ENABLED"),
+	BB_MCP_HOST: nonEmpty(z.string().default(ATLAS_DEFAULTS.mcpHost)),
+	BB_MCP_PORT: strictPort(ATLAS_DEFAULTS.mcpPort),
+	BB_MCP_ALLOWED_ORIGINS: AllowedOriginsSchema,
+	BB_MCP_ALLOWED_HOSTS: AllowedOriginsSchema,
+	BB_MCP_USER_HEADER: optionalString(),
+	BB_ATLAS_AUTO_UPDATE: nonEmpty(z.enum(ATLAS_AUTO_UPDATE_MODES).default(ATLAS_DEFAULTS.autoUpdate)),
+	BB_ATLAS_DEBOUNCE_MS: strictInt({ min: 0, def: ATLAS_DEFAULTS.debounceMs }),
+	BB_ATLAS_STALE_TOUCHES: strictInt({ min: 1, def: ATLAS_DEFAULTS.staleAfterTouches }),
+	BB_ATLAS_PROVIDER: nonEmpty(ProviderEnum.optional()),
+	BB_ATLAS_MODEL: optionalString(),
+	BB_ATLAS_EFFORT: nonEmpty(ThinkingEnum.default(ATLAS_DEFAULTS.effort)),
 });
 
 export type ToolUserConfig = {
@@ -172,9 +215,25 @@ export type ModelConfig = {
 	readonly designEffort: (typeof THINKING_LEVELS)[number];
 	readonly ocrModel: string;
 	readonly ocrEffort: (typeof THINKING_LEVELS)[number];
+	readonly atlasProvider?: ProviderId;
+	readonly atlasModel?: string;
+	readonly atlasEffort: (typeof THINKING_LEVELS)[number];
 	readonly disabledProviders: readonly ProviderId[];
 	readonly typesafeModel: string;
 	readonly typesafeBaseUrl?: string;
+};
+
+export type AtlasConfig = {
+	readonly enabled: boolean;
+	readonly mcpEnabled: boolean;
+	readonly mcpHost: string;
+	readonly mcpPort: number;
+	readonly allowedOrigins: readonly string[];
+	readonly allowedHosts: readonly string[];
+	readonly userHeader?: string;
+	readonly autoUpdate: AtlasAutoUpdateMode;
+	readonly debounceMs: number;
+	readonly staleTouches: number;
 };
 
 export type EmbedConfig = {
@@ -222,6 +281,7 @@ export type Config = {
 	readonly models: ModelConfig;
 	readonly embed: EmbedConfig;
 	readonly pipeline: PipelineConfig;
+	readonly atlas: AtlasConfig;
 	readonly paths: {
 		readonly db: string;
 		readonly mirrors: string;
@@ -258,6 +318,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 	});
 	const d = parsed.BB_DATA_DIR;
 	const run = join(d, "run");
+	const atlasEnabled = parsed.BB_ATLAS_ENABLED;
+	const mcpEnabled = atlasEnabled && (parsed.BB_MCP_ENABLED ?? true);
+	if (mcpEnabled && parsed.BB_MCP_PORT === parsed.BB_PORT) {
+		throw new Error(`BB_MCP_PORT (${parsed.BB_MCP_PORT}) cannot equal BB_PORT (${parsed.BB_PORT})`);
+	}
 	const secretFiles = [
 		env.GITHUB_PRIVATE_KEY_FILE?.trim(),
 		env.GITHUB_WEBHOOK_SECRET_FILE?.trim(),
@@ -290,6 +355,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 			designEffort: parsed.BB_DESIGN_EFFORT,
 			ocrModel: parsed.BB_OCR_MODEL,
 			ocrEffort: parsed.BB_OCR_EFFORT,
+			...(parsed.BB_ATLAS_PROVIDER ? { atlasProvider: parsed.BB_ATLAS_PROVIDER } : {}),
+			...(parsed.BB_ATLAS_MODEL ? { atlasModel: parsed.BB_ATLAS_MODEL } : {}),
+			atlasEffort: parsed.BB_ATLAS_EFFORT,
 			disabledProviders: parsed.BB_DISABLE_PROVIDERS,
 			typesafeModel: parsed.TYPESAFE_MODEL,
 			...(parsed.TYPESAFE_BASE_URL ? { typesafeBaseUrl: parsed.TYPESAFE_BASE_URL } : {}),
@@ -320,6 +388,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 			codemode: parsed.BB_CODEMODE,
 			debugReport: parsed.BB_DEBUG_REPORT,
 			debounceAll: parsed.BB_DEBOUNCE_ALL,
+		},
+		atlas: {
+			enabled: atlasEnabled,
+			mcpEnabled,
+			mcpHost: parsed.BB_MCP_HOST,
+			mcpPort: parsed.BB_MCP_PORT,
+			allowedOrigins: parsed.BB_MCP_ALLOWED_ORIGINS,
+			allowedHosts: parsed.BB_MCP_ALLOWED_HOSTS.map((h) => h.toLowerCase()),
+			...(parsed.BB_MCP_USER_HEADER ? { userHeader: parsed.BB_MCP_USER_HEADER.toLowerCase() } : {}),
+			autoUpdate: parsed.BB_ATLAS_AUTO_UPDATE,
+			debounceMs: parsed.BB_ATLAS_DEBOUNCE_MS,
+			staleTouches: parsed.BB_ATLAS_STALE_TOUCHES,
 		},
 		paths: {
 			db: join(d, "bumblebee.sqlite"),
@@ -354,6 +434,12 @@ export function cliPaths(env: NodeJS.ProcessEnv = process.env): { adminSocket: s
 	const dataDir = env.BB_DATA_DIR?.trim() || SERVER_DEFAULTS.dataDir;
 	const run = join(dataDir, "run");
 	return { adminSocket: join(run, "admin.sock"), loginSocket: join(run, "login.sock") };
+}
+
+/** Optional default Atlas HTTP base URL for CLI remote commands (`BB_ATLAS_URL`). */
+export function cliAtlasUrl(env: NodeJS.ProcessEnv = process.env): string | undefined {
+	const raw = env.BB_ATLAS_URL?.trim();
+	return raw ? raw : undefined;
 }
 
 /** Import-time logger level; never throws so startup errors still flow through `main.ts`'s catch handler. */
