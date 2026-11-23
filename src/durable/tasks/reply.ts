@@ -11,16 +11,17 @@
 import type { Context } from "@earendil-works/chord/context";
 import { defineTask, type Tx } from "@earendil-works/pi-durable";
 import { untrusted } from "../../agents/prompts.ts";
-import { ensureTaskConversation, reportedTurn } from "../../agents/subagent.ts";
+import { ensureTaskConversation, RetryLater, reportedTurn } from "../../agents/subagent.ts";
 import { bindReviewer, unbindReviewer } from "../../agents/tools.ts";
 import { AtlasQueryService, type RepoCommentFeatureView } from "../../atlas/query.ts";
 import { AtlasStore } from "../../atlas/store.ts";
-import { errorMessage } from "../../core/errors.ts";
+import { errorMessage, isTransientNetworkError, serializeError, toError } from "../../core/errors.ts";
 import { type PrKey, parsePrKey } from "../../core/pr-key.ts";
 import { redactSecrets } from "../../core/redact.ts";
 import { proposeLearning } from "../../github/learnings.ts";
 import { clean, parseFps, runMarker } from "../../review/markers.ts";
 import { services } from "../../runtime.ts";
+import { captureError, withTaskScope } from "../../sentry.ts";
 import { LedgerDoc, type LedgerEntry, type PendingAsk, PrStateDoc, SlotsDoc } from "../docs.ts";
 import { enqueueWaiting, kick } from "../slots.ts";
 import { type AnyRuntime, commitValue } from "../util.ts";
@@ -48,22 +49,52 @@ async function finish(runtime: AnyRuntime, input: ReplyInput, context: Context, 
 	}, context);
 }
 
-export const ReplyTask = defineTask<ReplyInput, Checkpoint, string>({
-	name: "bb.reply",
-	version: 1,
-	initial: () => ({ phase: "act" }),
-	phases: {
-		act: async (task, runtime, context) => {
+const MAX_REPLY_RETRY_WAIT_MS = 15 * 60_000;
+
+function guardedReply(
+	phase: "act" | "done",
+	fn: (task: { input: ReplyInput }, runtime: AnyRuntime, context: Context) => Promise<void>,
+) {
+	return (task: { input: ReplyInput }, runtime: AnyRuntime, context: Context): Promise<void> =>
+		withTaskScope(async () => {
 			try {
-				await act(task, runtime, context);
+				await fn(task, runtime, context);
 			} catch (e: unknown) {
 				if (runtime.signal.aborted) throw e;
+				if (e instanceof RetryLater) {
+					try {
+						services().log.info(
+							{ pr: task.input.pr, phase, retryAt: new Date(e.retryAt).toISOString() },
+							"model busy; reply waits",
+						);
+					} catch {
+						/* no logger */
+					}
+					await runtime.sleepUntil(e.retryAt + 5_000, { phase }, context);
+					return;
+				}
 				const msg = redactSecrets(errorMessage(e));
 				try {
-					services().log.error({ pr: task.input.pr, err: msg }, "reply failed");
+					services().log.error(
+						{ pr: task.input.pr, phase, task: runtime.taskId, err: serializeError(e) },
+						"reply failed",
+					);
 				} catch {
 					/* no logger */
 				}
+				captureError(e, {
+					component: "task.reply",
+					level: isTransientNetworkError(e) ? "warning" : "error",
+					tags: {
+						phase,
+						askKind: task.input.ask.kind,
+					},
+					extra: {
+						pr: task.input.pr,
+						taskId: runtime.taskId,
+					},
+					fingerprint: ["task.reply", phase, toError(e).name],
+				});
 				// never leak activeReplies: end failed in the same commit that removes us
 				await runtime.commit(async (tx: Tx) => {
 					const st = await tx.doc(PrStateDoc, task.input.pr, { installationId: task.input.installationId });
@@ -74,8 +105,16 @@ export const ReplyTask = defineTask<ReplyInput, Checkpoint, string>({
 					};
 				}, context);
 			}
-		},
-		done: (task, runtime, context) => finish(runtime, task.input, context, "done"),
+		});
+}
+
+export const ReplyTask = defineTask<ReplyInput, Checkpoint, string>({
+	name: "bb.reply",
+	version: 1,
+	initial: () => ({ phase: "act" }),
+	phases: {
+		act: guardedReply("act", (task, runtime, context) => act(task, runtime, context)),
+		done: guardedReply("done", (task, runtime, context) => finish(runtime, task.input, context, "done")),
 	},
 	abort: async (task, runtime, context) => {
 		await runtime.commit(async (tx: Tx) => {
@@ -257,12 +296,17 @@ async function act(task: { input: ReplyInput }, runtime: AnyRuntime, context: Co
 	async function converse(co: { mirror: string; worktree: string }): Promise<void> {
 		const pick = await s.admission.pick("reply");
 		if ("unavailable" in pick) {
+			// Only sleep durably for short rate-limit cooldowns; longer stops (auth/billing) answer immediately.
+			if (pick.retryAt !== undefined && pick.retryAt - Date.now() <= MAX_REPLY_RETRY_WAIT_MS) {
+				throw new RetryLater(pick.retryAt, pick.unavailable);
+			}
 			await say("I can't answer right now (no model available). A maintainer can re-ask later.");
 			return finish(runtime, task.input, context, "no model");
 		}
+		// key conversation memo by route so waking on a fallback provider never runs the old model under the new slot
 		const convId = await ensureTaskConversation(
 			runtime,
-			"conv",
+			`conv:${pick.model.provider}/${pick.model.modelId}`,
 			{
 				model: pick.model,
 				thinkingLevel: pick.thinking,

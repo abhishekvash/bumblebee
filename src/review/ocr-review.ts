@@ -395,7 +395,13 @@ export async function ocrPreview(a: {
 	a.signal?.throwIfAborted();
 	if (r.code !== 0)
 		throw new Error(`ocr preview failed (exit ${r.code}): ${r.spawnError ?? tail(r.stderr || r.stdout)}`);
-	const out = parseOcrPreview(JSON.parse(r.stdout));
+	let raw: unknown;
+	try {
+		raw = JSON.parse(r.stdout);
+	} catch {
+		throw new Error(`ocr preview: invalid JSON output: ${tail(r.stderr || r.stdout)}`);
+	}
+	const out = parseOcrPreview(raw);
 	if (!out) throw new Error("ocr preview: no file list");
 	return out;
 }

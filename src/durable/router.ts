@@ -10,8 +10,10 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { Harness, TaskId, Tx } from "@earendil-works/pi-durable";
 import { ATLAS_DEFAULTS } from "../config/constants.ts";
+import { serializeError } from "../core/errors.ts";
 import { isPrKey, type PrKey } from "../core/pr-key.ts";
 import type { BbEvent, PrSnapshot } from "../github/events.ts";
+import { log } from "../log.ts";
 import {
 	AtlasRegistryDoc,
 	AtlasRepoDoc,
@@ -419,7 +421,10 @@ export async function routeAtlas(
 }
 
 export async function applyAborts(harness: Harness, ids: readonly TaskId[], context: Context): Promise<void> {
-	for (const id of ids) await harness.abortTask(id, context).catch(() => undefined);
+	for (const id of ids)
+		await harness.abortTask(id, context).catch((e: unknown) => {
+			log.warn({ taskId: id, err: serializeError(e) }, "abortTask failed");
+		});
 }
 
 /**

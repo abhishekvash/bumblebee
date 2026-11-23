@@ -13,7 +13,7 @@ import { promises as fs } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { ATLAS_DEFAULTS } from "../config/constants.ts";
-import { errorCode } from "../core/errors.ts";
+import { ConflictError, errorCode, NotFoundError, ValidationError } from "../core/errors.ts";
 import { KeyedQueue } from "../core/keyed-queue.ts";
 import { must } from "../core/must.ts";
 import {
@@ -45,12 +45,16 @@ import {
 	toGlossaryEntry,
 } from "./schema.ts";
 
-export class RevisionConflictError extends Error {
+export class RevisionConflictError extends ConflictError {
 	readonly slug: string;
 	readonly expectedRevision: number;
 	readonly actualRevision: number;
 	constructor(slug: string, expectedRevision: number, actualRevision: number) {
-		super(`revision conflict for "${slug}": expected ${expectedRevision}, actual ${actualRevision}`);
+		super(`revision conflict for "${slug}": expected ${expectedRevision}, actual ${actualRevision}`, {
+			slug,
+			expectedRevision,
+			actualRevision,
+		});
 		this.name = "RevisionConflictError";
 		this.slug = slug;
 		this.expectedRevision = expectedRevision;
@@ -58,7 +62,7 @@ export class RevisionConflictError extends Error {
 	}
 }
 
-export class RevertConflictError extends Error {
+export class RevertConflictError extends ConflictError {
 	constructor(message: string) {
 		super(message);
 		this.name = "RevertConflictError";
@@ -454,7 +458,7 @@ export class AtlasStore {
 				: (input.body ?? existing?.body ?? "");
 
 		if (!rawTitle || !rawSummary) {
-			throw new Error(`feature "${slug}" requires title and summary`);
+			throw new ValidationError(`feature "${slug}" requires title and summary`);
 		}
 
 		const kind = keepSharedFromExisting ? existing.kind : (input.kind ?? existing?.kind ?? "product");
@@ -525,7 +529,7 @@ export class AtlasStore {
 	pinNote(slug: string, note: { text: string; author: string }): Promise<{ page: FeaturePage; pin: PinnedNote }> {
 		return this.#queue.run("kb", async () => {
 			const existing = await this.#readFeatureUnlocked(slug);
-			if (!existing) throw new Error(`unknown feature "${slug}"`);
+			if (!existing) throw new NotFoundError(`unknown feature "${slug}"`);
 			const pin: PinnedNote = {
 				id: `pin-${randomUUID().slice(0, 8)}`,
 				text: note.text.trim(),
@@ -558,7 +562,7 @@ export class AtlasStore {
 	unpinNote(slug: string, pinId: string, actor: string): Promise<{ page: FeaturePage; removed: boolean }> {
 		return this.#queue.run("kb", async () => {
 			const existing = await this.#readFeatureUnlocked(slug);
-			if (!existing) throw new Error(`unknown feature "${slug}"`);
+			if (!existing) throw new NotFoundError(`unknown feature "${slug}"`);
 			const filtered = existing.pinned.filter((p) => p.id !== pinId);
 			if (filtered.length === existing.pinned.length) return { page: existing, removed: false };
 			const next = redactFeaturePage({
@@ -583,7 +587,7 @@ export class AtlasStore {
 	applyCorrection(input: CorrectFeatureInput, actor: string): Promise<FeaturePage> {
 		return this.#queue.run("kb", async () => {
 			const existing = await this.#readFeatureUnlocked(input.slug);
-			if (!existing) throw new Error(`unknown feature "${input.slug}"`);
+			if (!existing) throw new NotFoundError(`unknown feature "${input.slug}"`);
 			if (input.expectedRevision !== undefined && !input.force && input.expectedRevision !== existing.revision) {
 				throw new RevisionConflictError(input.slug, input.expectedRevision, existing.revision);
 			}
@@ -594,7 +598,7 @@ export class AtlasStore {
 			const repos: Record<string, RepoSlice> = { ...existing.repos };
 			if (input.repo !== undefined && input.repoNotes !== undefined) {
 				const prevSlice = repos[input.repo];
-				if (!prevSlice) throw new Error(`feature "${input.slug}" has no slice for repo "${input.repo}"`);
+				if (!prevSlice) throw new NotFoundError(`feature "${input.slug}" has no slice for repo "${input.repo}"`);
 				repos[input.repo] = { ...prevSlice, notes: input.repoNotes, notesLocked: true };
 			}
 
@@ -934,7 +938,7 @@ export class AtlasStore {
 			try {
 				raw = await fs.readFile(this.journalPath, "utf8");
 			} catch (e: unknown) {
-				if (errorCode(e) === "ENOENT") throw new Error(`journal entry "${entryId}" not found`);
+				if (errorCode(e) === "ENOENT") throw new NotFoundError(`journal entry "${entryId}" not found`);
 				throw e;
 			}
 			let target: JournalEntry | undefined;
@@ -947,7 +951,7 @@ export class AtlasStore {
 					/* ignore malformed historical line */
 				}
 			}
-			if (!target) throw new Error(`journal entry "${entryId}" not found`);
+			if (!target) throw new NotFoundError(`journal entry "${entryId}" not found`);
 
 			if (target.action === "import_bundle" || target.target === "bundle") {
 				const BundleSnapSchema = z.object({
@@ -1099,7 +1103,7 @@ export class AtlasStore {
 				});
 			}
 
-			throw new Error(`cannot revert unsupported journal target "${target.target}"`);
+			throw new ValidationError(`cannot revert unsupported journal target "${target.target}"`);
 		});
 	}
 }

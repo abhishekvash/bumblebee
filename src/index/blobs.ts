@@ -58,6 +58,9 @@ export async function readBlobs(
 	}
 }
 
+const CAT_FILE_TIMEOUT_MS = 5 * 60_000;
+const MAX_STDERR_CHARS = 4096;
+
 function catFileBatch(mirror: string, oids: readonly string[]): Promise<Buffer> {
 	const host = hostProcessEnv();
 	return new Promise((resolve, reject) => {
@@ -74,15 +77,29 @@ function catFileBatch(mirror: string, oids: readonly string[]): Promise<Buffer> 
 		});
 		const chunks: Buffer[] = [];
 		let err = "";
+		let settled = false;
+		const finish = (fn: () => void) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			fn();
+		};
+		const timer = setTimeout(() => {
+			p.kill();
+			finish(() => reject(new Error(`git cat-file timed out after ${CAT_FILE_TIMEOUT_MS}ms`)));
+		}, CAT_FILE_TIMEOUT_MS);
+		timer.unref();
 		p.stdout.on("data", (c: Buffer) => chunks.push(c));
 		p.stderr.on("data", (c: Buffer) => {
-			err += c.toString();
+			if (err.length < MAX_STDERR_CHARS) err += c.toString().slice(0, MAX_STDERR_CHARS - err.length);
 		});
-		p.on("error", reject);
-		p.on("close", (code) =>
-			code === 0
-				? resolve(Buffer.concat(chunks))
-				: reject(new Error(`git cat-file exited ${code}: ${err.slice(0, 200)}`)),
+		p.on("error", (e) => finish(() => reject(e)));
+		p.on("close", (code, signal) =>
+			finish(() =>
+				code === 0
+					? resolve(Buffer.concat(chunks))
+					: reject(new Error(`git cat-file exited ${code ?? signal ?? "unknown"}: ${err.slice(0, 200)}`)),
+			),
 		);
 		p.stdin.on("error", () => undefined);
 		p.stdin.end(oids.map((o) => `${o}\n`).join(""));

@@ -194,210 +194,213 @@ export async function runChecks(
 		matched,
 	};
 	toolDir(a.scratch);
-	const checkStates: CheckState[] = [];
-	const planCtx = { mirror: a.mirror, headSha: a.head, plan: a.plan };
-	// aux units (generated/lock files) are for a check whose matching files in this PR are all skipped-by-kind
-	const auxPaths = new Set(a.plan.units.filter((u) => u.aux).flatMap((u) => u.paths));
-	const auxFor = (c: CheckDef) => {
-		const m = a.deltaPaths.filter((f) => matchesAny(f, c.paths));
-		return m.length > 0 && m.every((f) => auxPaths.has(f));
-	};
-	for (const check of a.checks) {
-		const deterministic = (!!check.rule || !!check.invalid) && !check.llm;
-		const scope = deterministic && check.blocking ? (a.prPaths ?? a.deltaPaths) : a.deltaPaths;
-		const files = scope.filter((p) => matchesAny(p, check.paths));
-		if (files.length === 0) continue;
-		const fail = (detail: string) => {
-			out.failed.push(`${check.name}: ${detail}`);
-			if (deterministic && check.blocking) out.failedBlocking.push({ name: check.name, detail });
+	try {
+		const checkStates: CheckState[] = [];
+		const planCtx = { mirror: a.mirror, headSha: a.head, plan: a.plan };
+		// aux units (generated/lock files) are for a check whose matching files in this PR are all skipped-by-kind
+		const auxPaths = new Set(a.plan.units.filter((u) => u.aux).flatMap((u) => u.paths));
+		const auxFor = (c: CheckDef) => {
+			const m = a.deltaPaths.filter((f) => matchesAny(f, c.paths));
+			return m.length > 0 && m.every((f) => auxPaths.has(f));
 		};
-		// a configured rule that is missing on base (or `llm: false` without one) must not silently turn into an AI
-		// check, or nothing
-		if (check.invalid || (check.rule && !check.ruleYaml)) {
-			fail(check.invalid ?? `rule file ${check.rule} not found on base`);
-			continue;
-		}
-		const origin = { kind: "check" as const, check: check.name, deterministic };
-		let hits: SgMatch[] = [];
-		if (check.ruleYaml) {
-			const headFiles = await regularFiles(a.worktree, files);
-			const r = await astGrep(check.ruleYaml, a.worktree, headFiles, a.scratch, a.astGrepBin, a.signal);
-			if ("error" in r) {
-				fail(r.error);
+		for (const check of a.checks) {
+			const deterministic = (!!check.rule || !!check.invalid) && !check.llm;
+			const scope = deterministic && check.blocking ? (a.prPaths ?? a.deltaPaths) : a.deltaPaths;
+			const files = scope.filter((p) => matchesAny(p, check.paths));
+			if (files.length === 0) continue;
+			const fail = (detail: string) => {
+				out.failed.push(`${check.name}: ${detail}`);
+				if (deterministic && check.blocking) out.failedBlocking.push({ name: check.name, detail });
+			};
+			// a configured rule that is missing on base (or `llm: false` without one) must not silently turn into an AI
+			// check, or nothing
+			if (check.invalid || (check.rule && !check.ruleYaml)) {
+				fail(check.invalid ?? `rule file ${check.rule} not found on base`);
 				continue;
 			}
-			hits = r;
-			if (!check.llm) {
-				// hits already present at merge-base on the same file are pre-existing: shown nowhere, never blocking
-				const baseKeys = new Map<string, number>();
-				if (a.mergeBase) {
-					const baseRoot = join(a.scratch, `base-${check.name.replace(/[^\w.-]/g, "_")}`);
-					const exported = await exportBase(
-						{ mirror: a.mirror, mergeBase: a.mergeBase, headSha: a.head },
-						headFiles,
-						baseRoot,
-					);
-					const base =
-						"error" in exported
-							? exported
-							: await astGrep(check.ruleYaml, baseRoot, exported.files, a.scratch, a.astGrepBin, a.signal);
-					if ("error" in base) {
-						fail(`baseline: ${base.error}`);
-						continue;
+			const origin = { kind: "check" as const, check: check.name, deterministic };
+			let hits: SgMatch[] = [];
+			if (check.ruleYaml) {
+				const headFiles = await regularFiles(a.worktree, files);
+				const r = await astGrep(check.ruleYaml, a.worktree, headFiles, a.scratch, a.astGrepBin, a.signal);
+				if ("error" in r) {
+					fail(r.error);
+					continue;
+				}
+				hits = r;
+				if (!check.llm) {
+					// hits already present at merge-base on the same file are pre-existing: shown nowhere, never blocking
+					const baseKeys = new Map<string, number>();
+					if (a.mergeBase) {
+						const baseRoot = join(a.scratch, `base-${check.name.replace(/[^\w.-]/g, "_")}`);
+						const exported = await exportBase(
+							{ mirror: a.mirror, mergeBase: a.mergeBase, headSha: a.head },
+							headFiles,
+							baseRoot,
+						);
+						const base =
+							"error" in exported
+								? exported
+								: await astGrep(check.ruleYaml, baseRoot, exported.files, a.scratch, a.astGrepBin, a.signal);
+						if ("error" in base) {
+							fail(`baseline: ${base.error}`);
+							continue;
+						}
+						for (const h of base) baseKeys.set(hitKey(h), (baseKeys.get(hitKey(h)) ?? 0) + 1);
 					}
-					for (const h of base) baseKeys.set(hitKey(h), (baseKeys.get(hitKey(h)) ?? 0) + 1);
-				}
-				const occurrences = new Map<string, number>();
-				for (const h of hits) {
-					const k = hitKey(h);
-					const baseCount = baseKeys.get(k) ?? 0;
-					const preexisting = baseCount > 0;
-					if (preexisting) baseKeys.set(k, baseCount - 1);
-					// identical hits in one file are distinct occurrences (a waiver of one must not cover a new copy);
-					// numbered by the whole line (the anchor), so hits on different lines keep stable fingerprints
-					const lineKey = `${h.ruleId ?? ""}|${h.file}|${h.lines.replace(/\s+/g, " ").trim()}`;
-					const n = (occurrences.get(lineKey) ?? 0) + 1;
-					occurrences.set(lineKey, n);
-					out.findings.push({
-						origin,
-						rule: check.name,
-						path: h.file,
-						startLine: h.range.start.line + 1,
-						endLine: h.range.end.line + 1,
-						severity: check.severity,
-						category: "check",
-						title: h.message ?? `${check.name}`,
-						body: `${check.instructions.split("\n\n")[0]}\n\nMatched by focused check \`${check.name}\` (${check.file}).`,
-						anchorText: n > 1 ? `${h.lines} #${n}` : h.lines,
-						blocking:
-							!preexisting &&
-							POLICIES["ast-grep"].blocks({
-								severity: check.severity,
-								rule: check.name,
-								meta: { blocking: check.blocking },
-							}),
-						meta: { blocking: check.blocking, preexisting },
-					});
-				}
-				out.ran.push(`${check.name} (ast-grep, ${hits.length} hit(s))`);
-				out.ranOrigins.push(`check:${check.name}`);
-				coverage[`check:${check.name}`] = headFiles;
-				continue;
-			}
-			if (hits.length === 0) {
-				out.ran.push(`${check.name} (ast-grep, 0 hits)`);
-				out.ranOrigins.push(`check:${check.name}`);
-				// ast-grep re-read every scanned file: a finding on one that no longer matches can be possibly fixed
-				scanned[`check:${check.name}`] = headFiles;
-				continue;
-			}
-		}
-		if (!a.aiEnabled || a.aiSkip) {
-			out.ran.push(`${check.name} (skipped: ${a.aiSkip ?? "AI disabled"})`);
-			continue;
-		}
-		const st = await checkJobs(planCtx, check, files, hits, auxFor(check));
-		if (check.ruleYaml) scanned[`check:${check.name}`] = st.scanned;
-		matched[`check:${check.name}`] = st.scanned;
-		checkStates.push(st);
-	}
-	// every LLM check job in one pool (admission slots still cap provider concurrency); a failed job gets one more
-	// try in this task before its units count as not read
-	const jobs = checkStates.flatMap((st) => st.jobs.map((job, j) => ({ st, job, j })));
-	const runJob = async ({ st, job, j }: (typeof jobs)[number]) => {
-		const check = st.check;
-		const hitList = job.hits.map(hitLine).join("\n");
-		// PR-controlled excerpts go inside an <untrusted> block; the instruction stays outside it
-		const hitNote = job.hits.length
-			? `\n\nStructural matches to examine (confirm or reject each):\n${untrusted("ast-grep matches", hitList)}`
-			: "";
-		const partNote =
-			st.jobs.length > 1
-				? `\n\nThis check's input is too large for one prompt, so it runs in ${st.jobs.length} parts; this is part ${j + 1}. Examine all of it.`
-				: "";
-		const tier = check.model === "deep" ? ("main" as const) : ("check" as const);
-		const instructions = checkInstructions(check);
-		const input =
-			reviewerInput({ title: a.title, body: a.body, files: job.paths, diff: job.diff }) + hitNote + partNote;
-		const r = await runSubagent(
-			runtime,
-			{
-				// keyed by everything the conversation reads: a rerun that built different jobs never gets this answer
-				key: `check-${check.name}-${createHash("sha256").update(`${tier}\0${instructions}\0${input}`).digest("hex").slice(0, 16)}`,
-				tier,
-				instructions,
-				input,
-				worktree: a.worktree,
-				allowedPaths: new Set(st.files),
-				maxTurns: 20,
-			},
-			context,
-		);
-		job.result =
-			r.status === "done"
-				? {
-						tokens: r.usage.tokens,
-						usd: r.usage.usd,
-						findings: r.findings.map((f): Finding => ({
-							origin: { kind: "check", check: check.name, deterministic: false },
+					const occurrences = new Map<string, number>();
+					for (const h of hits) {
+						const k = hitKey(h);
+						const baseCount = baseKeys.get(k) ?? 0;
+						const preexisting = baseCount > 0;
+						if (preexisting) baseKeys.set(k, baseCount - 1);
+						// identical hits in one file are distinct occurrences (a waiver of one must not cover a new copy);
+						// numbered by the whole line (the anchor), so hits on different lines keep stable fingerprints
+						const lineKey = `${h.ruleId ?? ""}|${h.file}|${h.lines.replace(/\s+/g, " ").trim()}`;
+						const n = (occurrences.get(lineKey) ?? 0) + 1;
+						occurrences.set(lineKey, n);
+						out.findings.push({
+							origin,
 							rule: check.name,
-							path: f.path,
-							startLine: f.startLine,
-							endLine: f.endLine,
+							path: h.file,
+							startLine: h.range.start.line + 1,
+							endLine: h.range.end.line + 1,
 							severity: check.severity,
 							category: "check",
-							title: f.title,
-							body: f.body,
-							...(f.suggestion ? { suggestion: f.suggestion } : {}),
-							blocking: false,
-						})),
+							title: h.message ?? `${check.name}`,
+							body: `${check.instructions.split("\n\n")[0]}\n\nMatched by focused check \`${check.name}\` (${check.file}).`,
+							anchorText: n > 1 ? `${h.lines} #${n}` : h.lines,
+							blocking:
+								!preexisting &&
+								POLICIES["ast-grep"].blocks({
+									severity: check.severity,
+									rule: check.name,
+									meta: { blocking: check.blocking },
+								}),
+							meta: { blocking: check.blocking, preexisting },
+						});
 					}
-				: { failed: st.jobs.length > 1 ? `part ${j + 1}/${st.jobs.length}: ${r.detail}` : r.detail };
-	};
-	const parallel = a.parallel ?? PIPELINE_DEFAULTS.checkParallel;
-	await pool(jobs, parallel, runJob);
-	const retry = jobs.filter((x) => !x.job.result || "failed" in x.job.result);
-	if (retry.length) await pool(retry, parallel, runJob);
-	for (const st of checkStates) {
-		const check = st.check;
-		const reads: Record<number, { done: true } | { failed: string }> = {};
-		const failures: string[] = [];
-		let found = 0;
-		for (const job of st.jobs) {
-			const r = job.result;
-			if (!r || "failed" in r) {
-				const why = r?.failed ?? "did not run";
-				failures.push(why);
-				for (const k of job.units) reads[k] = { failed: why };
+					out.ran.push(`${check.name} (ast-grep, ${hits.length} hit(s))`);
+					out.ranOrigins.push(`check:${check.name}`);
+					coverage[`check:${check.name}`] = headFiles;
+					continue;
+				}
+				if (hits.length === 0) {
+					out.ran.push(`${check.name} (ast-grep, 0 hits)`);
+					out.ranOrigins.push(`check:${check.name}`);
+					// ast-grep re-read every scanned file: a finding on one that no longer matches can be possibly fixed
+					scanned[`check:${check.name}`] = headFiles;
+					continue;
+				}
+			}
+			if (!a.aiEnabled || a.aiSkip) {
+				out.ran.push(`${check.name} (skipped: ${a.aiSkip ?? "AI disabled"})`);
 				continue;
 			}
-			out.tokens += r.tokens;
-			out.usd += r.usd;
-			out.findings.push(...r.findings);
-			found += r.findings.length;
-			for (const k of job.units) {
-				const existing = reads[k];
-				if (!existing || "done" in existing) reads[k] = { done: true };
+			const st = await checkJobs(planCtx, check, files, hits, auxFor(check));
+			if (check.ruleYaml) scanned[`check:${check.name}`] = st.scanned;
+			matched[`check:${check.name}`] = st.scanned;
+			checkStates.push(st);
+		}
+		// every LLM check job in one pool (admission slots still cap provider concurrency); a failed job gets one more
+		// try in this task before its units count as not read
+		const jobs = checkStates.flatMap((st) => st.jobs.map((job, j) => ({ st, job, j })));
+		const runJob = async ({ st, job, j }: (typeof jobs)[number]) => {
+			const check = st.check;
+			const hitList = job.hits.map(hitLine).join("\n");
+			// PR-controlled excerpts go inside an <untrusted> block; the instruction stays outside it
+			const hitNote = job.hits.length
+				? `\n\nStructural matches to examine (confirm or reject each):\n${untrusted("ast-grep matches", hitList)}`
+				: "";
+			const partNote =
+				st.jobs.length > 1
+					? `\n\nThis check's input is too large for one prompt, so it runs in ${st.jobs.length} parts; this is part ${j + 1}. Examine all of it.`
+					: "";
+			const tier = check.model === "deep" ? ("main" as const) : ("check" as const);
+			const instructions = checkInstructions(check);
+			const input =
+				reviewerInput({ title: a.title, body: a.body, files: job.paths, diff: job.diff }) + hitNote + partNote;
+			const r = await runSubagent(
+				runtime,
+				{
+					// keyed by everything the conversation reads: a rerun that built different jobs never gets this answer
+					key: `check-${check.name}-${createHash("sha256").update(`${tier}\0${instructions}\0${input}`).digest("hex").slice(0, 16)}`,
+					tier,
+					instructions,
+					input,
+					worktree: a.worktree,
+					allowedPaths: new Set(st.files),
+					maxTurns: 20,
+				},
+				context,
+			);
+			job.result =
+				r.status === "done"
+					? {
+							tokens: r.usage.tokens,
+							usd: r.usage.usd,
+							findings: r.findings.map((f): Finding => ({
+								origin: { kind: "check", check: check.name, deterministic: false },
+								rule: check.name,
+								path: f.path,
+								startLine: f.startLine,
+								endLine: f.endLine,
+								severity: check.severity,
+								category: "check",
+								title: f.title,
+								body: f.body,
+								...(f.suggestion ? { suggestion: f.suggestion } : {}),
+								blocking: false,
+							})),
+						}
+					: { failed: st.jobs.length > 1 ? `part ${j + 1}/${st.jobs.length}: ${r.detail}` : r.detail };
+		};
+		const parallel = a.parallel ?? PIPELINE_DEFAULTS.checkParallel;
+		await pool(jobs, parallel, runJob);
+		const retry = jobs.filter((x) => !x.job.result || "failed" in x.job.result);
+		if (retry.length) await pool(retry, parallel, runJob);
+		for (const st of checkStates) {
+			const check = st.check;
+			const reads: Record<number, { done: true } | { failed: string }> = {};
+			const failures: string[] = [];
+			let found = 0;
+			for (const job of st.jobs) {
+				const r = job.result;
+				if (!r || "failed" in r) {
+					const why = r?.failed ?? "did not run";
+					failures.push(why);
+					for (const k of job.units) reads[k] = { failed: why };
+					continue;
+				}
+				out.tokens += r.tokens;
+				out.usd += r.usd;
+				out.findings.push(...r.findings);
+				found += r.findings.length;
+				for (const k of job.units) {
+					const existing = reads[k];
+					if (!existing || "done" in existing) reads[k] = { done: true };
+				}
 			}
+			readsByCheck[`check:${check.name}`] = reads;
+			const notes = [
+				st.jobs.length > 1 ? `${st.jobs.length} parts` : "",
+				st.skippedFiles ? `${st.skippedFiles} generated/lock file(s) skipped on purpose` : "",
+				st.unplacedHits ? `${st.unplacedHits} match(es) in generated/lock files not examined` : "",
+			].filter(Boolean);
+			if (failures.length) {
+				// what the finished jobs found still counts; the unread units are named in the coverage line
+				out.status = "partial";
+				incomplete.push(`${check.name}: ${failures.join("; ").slice(0, 300)}`);
+				continue;
+			}
+			out.ran.push(`${check.name} (${found} finding(s)${notes.length ? `, ${notes.join(", ")}` : ""})`);
+			out.ranOrigins.push(`check:${check.name}`);
 		}
-		readsByCheck[`check:${check.name}`] = reads;
-		const notes = [
-			st.jobs.length > 1 ? `${st.jobs.length} parts` : "",
-			st.skippedFiles ? `${st.skippedFiles} generated/lock file(s) skipped on purpose` : "",
-			st.unplacedHits ? `${st.unplacedHits} match(es) in generated/lock files not examined` : "",
-		].filter(Boolean);
-		if (failures.length) {
-			// what the finished jobs found still counts; the unread units are named in the coverage line
-			out.status = "partial";
-			incomplete.push(`${check.name}: ${failures.join("; ").slice(0, 300)}`);
-			continue;
-		}
-		out.ran.push(`${check.name} (${found} finding(s)${notes.length ? `, ${notes.join(", ")}` : ""})`);
-		out.ranOrigins.push(`check:${check.name}`);
+		return out;
+	} finally {
+		// exported base copies and rule files are not needed after the run (including on abort / RetryLater)
+		await removeTree(a.scratch).catch(() => undefined);
 	}
-	// exported base copies and rule files are not needed after the run
-	await removeTree(a.scratch).catch(() => undefined);
-	return out;
 }
 
 /**

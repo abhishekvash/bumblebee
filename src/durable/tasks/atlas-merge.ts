@@ -11,7 +11,7 @@ import { matchesAnyAtlasPath, toGlossaryRef } from "../../atlas/schema.ts";
 import { RevisionConflictError } from "../../atlas/store.ts";
 import { ATLAS_DEFAULTS } from "../../config/constants.ts";
 import { loadBaseConfig, matchesAny } from "../../config/repo-config.ts";
-import { errorMessage } from "../../core/errors.ts";
+import { errorMessage, isTransientNetworkError, serializeError, toError } from "../../core/errors.ts";
 import { must } from "../../core/must.ts";
 import { prKey } from "../../core/pr-key.ts";
 import { redactSecrets } from "../../core/redact.ts";
@@ -21,6 +21,7 @@ import { RetryLater } from "../../models/admission.ts";
 import { isSkippable } from "../../review/areas.ts";
 import { fitDiff } from "../../review/diff-budget.ts";
 import { services } from "../../runtime.ts";
+import { captureError, withTaskScope } from "../../sentry.ts";
 import { AtlasRepoDoc, OverviewDoc, type PendingAtlasPr, SlotsDoc } from "../docs.ts";
 import { type AtlasStartInput, kickAtlas } from "../slots.ts";
 import { type AnyRuntime, commitValue } from "../util.ts";
@@ -197,7 +198,12 @@ async function releaseAtlasTask(
 
 async function loadWork(runtime: AnyRuntime, context: Context): Promise<AtlasWork> {
 	const doc = await runtime.snapshot(AtlasWorkDoc, runtime.taskId, "w", context);
-	return doc ? (JSON.parse(doc.json) as AtlasWork) : { ...EMPTY_ATLAS_WORK };
+	if (!doc) return { ...EMPTY_ATLAS_WORK };
+	try {
+		return JSON.parse(doc.json) as AtlasWork;
+	} catch (e: unknown) {
+		throw new Error(`corrupt AtlasWorkDoc for task ${runtime.taskId}: ${errorMessage(e)}`);
+	}
 }
 
 async function saveWork(
@@ -219,38 +225,52 @@ function guardedAtlas<P extends Phase>(
 	phase: P,
 	fn: (task: { input: AtlasMergeInput }, runtime: AnyRuntime, context: Context) => Promise<void>,
 ) {
-	return async (task: { input: AtlasMergeInput }, runtime: AnyRuntime, context: Context): Promise<void> => {
-		const s = services();
-		if (!s.config.atlas.enabled) {
-			await cleanupWorktree(task.input.repo, runtime.taskId);
-			await releaseAtlasTask(
-				runtime,
-				task.input.repo,
-				{ terminalStatus: "completed", result: "atlas disabled" },
-				context,
-			);
-			return;
-		}
-		try {
-			await fn(task, runtime, context);
-		} catch (e: unknown) {
-			if (runtime.signal.aborted) throw e;
-			if (e instanceof RetryLater) {
-				s.log.info({ repo: task.input.repo, phase, retryAt: new Date(e.retryAt).toISOString() }, "atlas editor waits");
-				await runtime.sleepUntil(e.retryAt + 5_000, { phase }, context);
+	return (task: { input: AtlasMergeInput }, runtime: AnyRuntime, context: Context): Promise<void> =>
+		withTaskScope(async () => {
+			const s = services();
+			if (!s.config.atlas.enabled) {
+				await cleanupWorktree(task.input.repo, runtime.taskId);
+				await releaseAtlasTask(
+					runtime,
+					task.input.repo,
+					{ terminalStatus: "completed", result: "atlas disabled" },
+					context,
+				);
 				return;
 			}
-			const msg = redactSecrets(errorMessage(e));
-			s.log.error({ repo: task.input.repo, phase, err: msg }, "atlas merge phase failed");
-			await cleanupWorktree(task.input.repo, runtime.taskId);
-			await releaseAtlasTask(
-				runtime,
-				task.input.repo,
-				{ terminalStatus: "failed", error: `${phase}: ${msg.slice(0, 500)}` },
-				context,
-			);
-		}
-	};
+			try {
+				await fn(task, runtime, context);
+			} catch (e: unknown) {
+				if (runtime.signal.aborted) throw e;
+				if (e instanceof RetryLater) {
+					s.log.info(
+						{ repo: task.input.repo, phase, retryAt: new Date(e.retryAt).toISOString() },
+						"atlas editor waits",
+					);
+					await runtime.sleepUntil(e.retryAt + 5_000, { phase }, context);
+					return;
+				}
+				const msg = redactSecrets(errorMessage(e));
+				s.log.error(
+					{ repo: task.input.repo, phase, task: runtime.taskId, err: serializeError(e) },
+					"atlas merge phase failed",
+				);
+				captureError(e, {
+					component: "task.atlas-merge",
+					level: isTransientNetworkError(e) ? "warning" : "error",
+					tags: { repo: task.input.repo, phase },
+					extra: { taskId: runtime.taskId },
+					fingerprint: ["task.atlas-merge", phase, toError(e).name],
+				});
+				await cleanupWorktree(task.input.repo, runtime.taskId);
+				await releaseAtlasTask(
+					runtime,
+					task.input.repo,
+					{ terminalStatus: "failed", error: `${phase}: ${msg.slice(0, 500)}` },
+					context,
+				);
+			}
+		});
 }
 
 export const AtlasMergeTask = defineTask<AtlasMergeInput, Checkpoint, string>({

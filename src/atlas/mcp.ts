@@ -8,9 +8,22 @@
  */
 import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import { ATLAS_DEFAULTS } from "../config/constants.ts";
-import { errorMessage, isRecord } from "../core/errors.ts";
+import {
+	AppError,
+	errorMessage,
+	ForbiddenError,
+	isExpectedError,
+	isRecord,
+	NotFoundError,
+	serializeError,
+	ValidationError,
+} from "../core/errors.ts";
+import { redactSecrets } from "../core/redact.ts";
+import { log } from "../log.ts";
+import { captureError } from "../sentry.ts";
 import type { AtlasQueryService } from "./query.ts";
 import {
 	type AtlasBundle,
@@ -133,7 +146,7 @@ function buildTools(deps: AtlasHttpDeps): McpToolDef[] {
 		if (!deps.isRepoOptedOut) return;
 		for (const r of repos) {
 			if (await deps.isRepoOptedOut(r)) {
-				throw new Error(`Repository "${r}" has opted out of Atlas in .bumblebee/config.yml.`);
+				throw new ForbiddenError(`Repository "${r}" has opted out of Atlas in .bumblebee/config.yml.`);
 			}
 		}
 	};
@@ -562,13 +575,19 @@ export function createAtlasHttpApp(deps: AtlasHttpDeps): Hono {
 	};
 
 	app.get("/healthz", async (c) => {
-		const [features, glossary] = await Promise.all([deps.query.list(), deps.query.glossary()]);
-		return c.json({
-			ok: true,
-			features: features.length,
-			glossary: glossary.length,
-			paused: deps.isPaused?.() ?? false,
-		});
+		try {
+			const [features, glossary] = await Promise.all([deps.query.list(), deps.query.glossary()]);
+			return c.json({
+				ok: true,
+				features: features.length,
+				glossary: glossary.length,
+				paused: deps.isPaused?.() ?? false,
+			});
+		} catch (e: unknown) {
+			log.error({ err: serializeError(e) }, "atlas healthz check failed");
+			captureError(e, { component: "atlas.mcp", tags: { route: "/healthz" } });
+			return c.json({ ok: false, error: "storage unavailable", paused: deps.isPaused?.() ?? false }, 503);
+		}
 	});
 
 	app.get("/mcp", (c) => c.text("Method Not Allowed", 405));
@@ -705,7 +724,11 @@ export function createAtlasHttpApp(deps: AtlasHttpDeps): Hono {
 						const out = await tool.run(validated.data, actor);
 						return c.json(rpcResult(id, out));
 					} catch (e: unknown) {
-						return c.json(rpcResult(id, textResult(errorMessage(e), true)));
+						if (!isExpectedError(e)) {
+							log.error({ tool: name, err: serializeError(e) }, "atlas mcp tool failed");
+							captureError(e, { component: "atlas.mcp", tags: { tool: name } });
+						}
+						return c.json(rpcResult(id, textResult(redactSecrets(errorMessage(e)), true)));
 					}
 				}
 
@@ -960,10 +983,47 @@ export function createAtlasHttpApp(deps: AtlasHttpDeps): Hono {
 				if (e instanceof RevertConflictError) {
 					return c.json({ error: e.message }, 409);
 				}
-				return c.json({ error: errorMessage(e) }, 404);
+				if (e instanceof NotFoundError) {
+					return c.json({ error: e.message }, 404);
+				}
+				if (e instanceof ValidationError) {
+					return c.json({ error: e.message }, 400);
+				}
+				throw e;
 			}
 		},
 	);
+
+	app.notFound((c) => c.json({ error: "not found" }, 404));
+
+	app.onError((err, c) => {
+		if (err instanceof HTTPException) return err.getResponse();
+		if (err instanceof AppError) {
+			if (err.reportToSentry) {
+				log.error({ path: c.req.path, method: c.req.method, err: serializeError(err) }, "atlas app error");
+				captureError(err, {
+					component: "atlas.mcp",
+					tags: { method: c.req.method },
+					extra: { route: c.req.path },
+				});
+			}
+			const status =
+				err.status === 400 || err.status === 403 || err.status === 404 || err.status === 409 || err.status === 503
+					? err.status
+					: 500;
+			return c.json({ ...err.details, error: redactSecrets(err.message) }, status);
+		}
+		log.error({ path: c.req.path, method: c.req.method, err: serializeError(err) }, "unhandled atlas http error");
+		const eventId = captureError(err, {
+			component: "atlas.mcp",
+			tags: { method: c.req.method },
+			extra: { route: c.req.path },
+		});
+		if (c.req.path === "/mcp") {
+			return c.json(rpcError(null, -32603, "Internal error", eventId ? { eventId } : undefined), 500);
+		}
+		return c.json({ error: "internal server error", ...(eventId ? { eventId } : {}) }, 500);
+	});
 
 	return app;
 }

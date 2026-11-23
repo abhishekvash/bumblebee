@@ -99,6 +99,19 @@ docker compose exec bumblebee node src/cli.ts status               # confirm pro
   Encrypt backup archives with `age`, `restic`, or `gpg` before transferring them off-host. `/data/ocr-home` is not included (re-run `ocr auth login` after a restore).
 - Upgrades: `git pull && docker compose --profile <profile> up -d --build`. In-flight durable tasks resume from their last checkpoint after restart.
 
+### Monitoring & Sentry (optional)
+Error reporting is disabled when neither `SENTRY_DSN` nor `SENTRY_DSN_FILE` is set. In production, prefer mounting the DSN as a Docker secret (`SENTRY_DSN_FILE=/run/secrets/sentry_dsn`) rather than a plain `.env` variable so only the server process can read it (`selfCheck` verifies `bbtool` cannot read it, and `SENTRY_*` vars are also stripped from Claude Code child processes):
+```sh
+printf '%s\n' "https://<key>@<org>.ingest.sentry.io/<project>" > secrets/sentry-dsn.txt
+sudo chown 10001 secrets/sentry-dsn.txt && sudo chmod 0400 secrets/sentry-dsn.txt
+```
+Uncomment the `SENTRY_DSN_FILE` and `sentry_dsn` entries in `docker-compose.yml` (or set `SENTRY_DSN` in `.env` for local testing). Optional variables:
+- `SENTRY_ENVIRONMENT`: environment tag (defaults to `NODE_ENV` or `development`).
+- `SENTRY_RELEASE`: release identifier (can also be baked at build time via `docker compose build --build-arg SENTRY_RELEASE=$(git rev-parse --short HEAD)`).
+- `SENTRY_ENABLE_LOGS=1`: opt-in forwarding of `warn`/`error`/`fatal` Pino logs to Sentry Logs (off by default; redacted Pino breadcrumbs still attach to error events).
+
+Privacy guarantees: Sentry `dataCollection` disables user PII, cookies, HTTP bodies, query params, AI/MCP payloads, and stack frame locals, incoming HTTP request bodies are never buffered (`maxRequestBodySize: "none"`), request headers are filtered to an allowlist, and all event fields, breadcrumbs, and logs pass through Bumblebee's secret-key and regex redactor (`src/core/redact.ts`). Confirm Sentry is active via `docker compose exec bumblebee node src/cli.ts status` (`sentry.enabled === true`).
+
 ### Review size and cost
 Every PR is split once into a **review plan**: units of at most `BB_PLAN_CHARS` (100,000) characters of diff, grouped
 by import links and directories. OCR, the Opus hunter (one conversation per unit), design review and LLM focused checks

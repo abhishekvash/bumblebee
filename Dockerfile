@@ -106,6 +106,7 @@ COPY --from=deps /app/vendor ./vendor
 COPY package.json tsconfig.json ./
 COPY src ./src
 COPY rules ./rules
+ARG SENTRY_RELEASE=""
 ENV NODE_ENV=production \
     BB_DATA_DIR=/data \
     CLAUDE_CONFIG_DIR=/data/auth/claude \
@@ -113,9 +114,10 @@ ENV NODE_ENV=production \
     DO_NOT_TRACK=1 \
     BB_TOOL_RUNAS=/usr/local/bin/bb-runas \
     BB_TOOL_HOME=/home/bbtool \
-    BB_OCR_HOME=/data/ocr-home
+    BB_OCR_HOME=/data/ocr-home \
+    SENTRY_RELEASE=${SENTRY_RELEASE}
 VOLUME ["/data"]
 USER bumblebee
 EXPOSE 3000
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["node", "src/main.ts"]
+CMD ["node", "--import", "./src/instrument.ts", "src/main.ts"]

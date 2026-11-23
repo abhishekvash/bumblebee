@@ -12,7 +12,10 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { ADMIN_DEFAULTS, PROVIDER_IDS, type ProviderId } from "../config/constants.ts";
-import { errorMessage } from "../core/errors.ts";
+import { errorMessage, isExpectedError, serializeError } from "../core/errors.ts";
+import { redactSecrets } from "../core/redact.ts";
+import { log } from "../log.ts";
+import { captureError } from "../sentry.ts";
 
 const AdminStatusSchema = z.object({
 	paused: z.boolean(),
@@ -38,6 +41,7 @@ const AdminStatusSchema = z.object({
 		.optional(),
 	keys: z.object({ openaiEmbeddings: z.boolean(), typesafe: z.boolean() }).optional(),
 	atlas: z.object({ enabled: z.boolean(), mcpEnabled: z.boolean(), features: z.number() }).optional(),
+	sentry: z.object({ enabled: z.boolean(), environment: z.string(), release: z.string().nullable() }).optional(),
 });
 
 export type AdminStatus = {
@@ -57,6 +61,9 @@ export type AdminStatus = {
 		| undefined;
 	readonly keys?: { readonly openaiEmbeddings: boolean; readonly typesafe: boolean } | undefined;
 	readonly atlas?: { readonly enabled: boolean; readonly mcpEnabled: boolean; readonly features: number } | undefined;
+	readonly sentry?:
+		| { readonly enabled: boolean; readonly environment: string; readonly release: string | null }
+		| undefined;
 };
 
 export type AdminProtocol = {
@@ -200,7 +207,11 @@ export function serveAdmin(path: string, handlers: AdminHandlers): Server {
 		try {
 			return { id: req.id, ok: true, result: await handlers[req.method](undefined) };
 		} catch (error: unknown) {
-			return { id: req.id, ok: false, error: errorMessage(error) };
+			if (!isExpectedError(error)) {
+				log.error({ method: req.method, err: serializeError(error) }, "admin handler failed");
+				captureError(error, { component: "admin.socket", tags: { method: req.method } });
+			}
+			return { id: req.id, ok: false, error: redactSecrets(errorMessage(error)) };
 		}
 	}
 

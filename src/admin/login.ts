@@ -12,7 +12,9 @@ import { dirname } from "node:path";
 import type { AuthEvent, AuthPrompt, MutableModels } from "@earendil-works/pi-ai";
 import { z } from "zod";
 import { ADMIN_DEFAULTS, type ProviderId } from "../config/constants.ts";
-import { errorMessage } from "../core/errors.ts";
+import { errorMessage, isAbortError, serializeError } from "../core/errors.ts";
+import { redactSecrets } from "../core/redact.ts";
+import { log } from "../log.ts";
 import { preparePrivateDir, readLines } from "./socket.ts";
 
 export type LoginEvent =
@@ -171,7 +173,12 @@ export function serveLogin(
 					onLogin?.(provider);
 					send(socket, { type: "done", ok: true });
 				})
-				.catch((e: unknown) => send(socket, { type: "done", ok: false, error: errorMessage(e) }))
+				.catch((e: unknown) => {
+					if (!abort.signal.aborted && !isAbortError(e)) {
+						log.warn({ provider, err: serializeError(e) }, "provider login failed");
+					}
+					send(socket, { type: "done", ok: false, error: redactSecrets(errorMessage(e)) });
+				})
 				.finally(() => socket.end());
 		});
 	});

@@ -197,6 +197,13 @@ const EnvSchema = z.object({
 	BB_ATLAS_PROVIDER: nonEmpty(ProviderEnum.optional()),
 	BB_ATLAS_MODEL: optionalString(),
 	BB_ATLAS_EFFORT: nonEmpty(ThinkingEnum.default(ATLAS_DEFAULTS.effort)),
+
+	// Sentry error reporting (disabled when SENTRY_DSN / SENTRY_DSN_FILE is unset)
+	SENTRY_DSN: optionalString(),
+	SENTRY_ENVIRONMENT: optionalString(),
+	SENTRY_RELEASE: optionalString(),
+	SENTRY_ENABLE_LOGS: strictBool("SENTRY_ENABLE_LOGS", false),
+	SENTRY_DEBUG: strictBool("SENTRY_DEBUG", false),
 });
 
 export type ToolUserConfig = {
@@ -261,6 +268,14 @@ export type PipelineConfig = {
 	readonly debounceAll: boolean;
 };
 
+export type SentryConfig = {
+	readonly dsn?: string;
+	readonly environment: string;
+	readonly release?: string;
+	readonly enableLogs: boolean;
+	readonly debug: boolean;
+};
+
 export type Config = {
 	readonly BB_DATA_DIR: string;
 	readonly BB_PORT: number;
@@ -282,6 +297,7 @@ export type Config = {
 	readonly embed: EmbedConfig;
 	readonly pipeline: PipelineConfig;
 	readonly atlas: AtlasConfig;
+	readonly sentry: SentryConfig;
 	readonly paths: {
 		readonly db: string;
 		readonly mirrors: string;
@@ -315,6 +331,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 		GITHUB_PRIVATE_KEY: readSecret(env, "GITHUB_PRIVATE_KEY"),
 		GITHUB_WEBHOOK_SECRET: readSecret(env, "GITHUB_WEBHOOK_SECRET"),
 		TYPESAFE_API_KEY: readSecret(env, "TYPESAFE_API_KEY"),
+		SENTRY_DSN: readSecret(env, "SENTRY_DSN"),
 	});
 	const d = parsed.BB_DATA_DIR;
 	const run = join(d, "run");
@@ -327,7 +344,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 		env.GITHUB_PRIVATE_KEY_FILE?.trim(),
 		env.GITHUB_WEBHOOK_SECRET_FILE?.trim(),
 		env.TYPESAFE_API_KEY_FILE?.trim(),
+		env.SENTRY_DSN_FILE?.trim(),
 	].filter((f): f is string => Boolean(f));
+	const sentryEnvironment = parsed.SENTRY_ENVIRONMENT ?? (env.NODE_ENV?.trim() || "development");
 
 	return {
 		BB_DATA_DIR: d,
@@ -401,6 +420,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 			debounceMs: parsed.BB_ATLAS_DEBOUNCE_MS,
 			staleTouches: parsed.BB_ATLAS_STALE_TOUCHES,
 		},
+		sentry: {
+			...(parsed.SENTRY_DSN ? { dsn: parsed.SENTRY_DSN } : {}),
+			environment: sentryEnvironment,
+			...(parsed.SENTRY_RELEASE ? { release: parsed.SENTRY_RELEASE } : {}),
+			enableLogs: parsed.SENTRY_ENABLE_LOGS,
+			debug: parsed.SENTRY_DEBUG,
+		},
 		paths: {
 			db: join(d, "bumblebee.sqlite"),
 			mirrors: join(d, "mirrors"),
@@ -453,6 +479,30 @@ export function cliAtlasHeaders(env: NodeJS.ProcessEnv = process.env): Record<st
 export function initialLogLevel(env: NodeJS.ProcessEnv = process.env): LogLevel {
 	const parsed = z.enum(LOG_LEVELS).safeParse(env.BB_LOG_LEVEL?.trim());
 	return parsed.success ? parsed.data : SERVER_DEFAULTS.logLevel;
+}
+
+/**
+ * Import-time Sentry configuration for `src/instrument.ts`. Never throws (an unreadable `SENTRY_DSN_FILE` or invalid
+ * bool is surfaced cleanly by `loadConfig()` inside `main.ts`'s startup error handler).
+ */
+export function initialSentryConfig(env: NodeJS.ProcessEnv = process.env): SentryConfig {
+	let dsn: string | undefined;
+	try {
+		dsn = readSecret(env, "SENTRY_DSN");
+	} catch {
+		dsn = undefined;
+	}
+	const environment = env.SENTRY_ENVIRONMENT?.trim() || env.NODE_ENV?.trim() || "development";
+	const release = env.SENTRY_RELEASE?.trim() || undefined;
+	const enableLogsRaw = env.SENTRY_ENABLE_LOGS?.trim().toLowerCase();
+	const debugRaw = env.SENTRY_DEBUG?.trim().toLowerCase();
+	return {
+		...(dsn ? { dsn } : {}),
+		environment,
+		...(release ? { release } : {}),
+		enableLogs: enableLogsRaw ? BOOL_ON.has(enableLogsRaw) : false,
+		debug: debugRaw ? BOOL_ON.has(debugRaw) : false,
+	};
 }
 
 /** Host PATH/HOME for scrubbed child processes (intentionally kept out of `Config` so test configs don't blank PATH). */

@@ -11,6 +11,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, promises as fs } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { EMBED_DEFAULTS } from "../config/constants.ts";
 import type { EmbedConfig } from "../config/env.ts";
@@ -140,8 +141,13 @@ class VectorCache {
 		const p = this.#p(hash);
 		await fs.mkdir(join(p, ".."), { recursive: true });
 		const tmp = `${p}.${process.pid}.${randomUUID()}.tmp`;
-		await fs.writeFile(tmp, Buffer.from(v.buffer, v.byteOffset, v.byteLength));
-		await fs.rename(tmp, p);
+		try {
+			await fs.writeFile(tmp, Buffer.from(v.buffer, v.byteOffset, v.byteLength));
+			await fs.rename(tmp, p);
+		} catch (e: unknown) {
+			await fs.rm(tmp, { force: true }).catch(() => undefined);
+			throw e;
+		}
 	}
 	/** Evicts the oldest entries beyond `maxBytes`, never one of `keep`. Best-effort. */
 	async prune(maxBytes: number, keep: ReadonlySet<string>): Promise<void> {
@@ -229,17 +235,7 @@ export async function embed(texts: readonly string[], opts: EmbedOptions = {}): 
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-	return new Promise((resolve, reject) => {
-		const t = setTimeout(resolve, ms);
-		signal?.addEventListener(
-			"abort",
-			() => {
-				clearTimeout(t);
-				reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? "aborted")));
-			},
-			{ once: true },
-		);
-	});
+	return delay(ms, undefined, signal ? { signal } : undefined);
 }
 
 /** Exactly one finite `dims`-length vector per input, by index. */
@@ -347,12 +343,24 @@ async function buildSnapshotLocked(
 	await fs.mkdir(dir, { recursive: true });
 	const meta = { sha, model, dims, chunks: chunks.map(({ text: _t, ...c }) => c) };
 	const tag = `${process.pid}.${randomUUID()}.tmp`;
-	await fs.writeFile(join(dir, `${sha}.json.${tag}`), JSON.stringify(meta));
-	await fs.writeFile(join(dir, `${sha}.f32.${tag}`), Buffer.from(matrix.buffer));
-	await fs.rename(join(dir, `${sha}.f32.${tag}`), join(dir, `${sha}.f32`));
-	await fs.rename(join(dir, `${sha}.json.${tag}`), join(dir, `${sha}.json`));
-	await fs.writeFile(join(dir, `current.${tag}`), sha);
-	await fs.rename(join(dir, `current.${tag}`), join(dir, "current"));
+	const tmpJson = join(dir, `${sha}.json.${tag}`);
+	const tmpF32 = join(dir, `${sha}.f32.${tag}`);
+	const tmpCur = join(dir, `current.${tag}`);
+	try {
+		await fs.writeFile(tmpJson, JSON.stringify(meta));
+		await fs.writeFile(tmpF32, Buffer.from(matrix.buffer));
+		await fs.rename(tmpF32, join(dir, `${sha}.f32`));
+		await fs.rename(tmpJson, join(dir, `${sha}.json`));
+		await fs.writeFile(tmpCur, sha);
+		await fs.rename(tmpCur, join(dir, "current"));
+	} catch (e: unknown) {
+		await Promise.all([
+			fs.rm(tmpJson, { force: true }).catch(() => undefined),
+			fs.rm(tmpF32, { force: true }).catch(() => undefined),
+			fs.rm(tmpCur, { force: true }).catch(() => undefined),
+		]);
+		throw e;
+	}
 	// keep the 2 newest snapshots
 	const snaps = (await fs.readdir(dir))
 		.filter((f) => f.endsWith(".json"))
@@ -378,6 +386,7 @@ export async function loadSnapshot(dir: string): Promise<Snapshot | undefined> {
 	for (let attempt = 0; ; attempt++) {
 		if (!existsSync(join(dir, "current"))) return undefined;
 		const sha = (await fs.readFile(join(dir, "current"), "utf8")).trim();
+		if (!sha) return undefined;
 		try {
 			const raw: unknown = JSON.parse(await fs.readFile(join(dir, `${sha}.json`), "utf8"));
 			const meta = SnapshotMetaSchema.parse(raw);

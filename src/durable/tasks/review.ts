@@ -10,7 +10,7 @@ import { defineDocFamily, defineTask, type TaskId, type Tx } from "@earendil-wor
 import { RetryLater, settleAll } from "../../agents/subagent.ts";
 import { FORCE_LABEL } from "../../config/constants.ts";
 import { matchesAny } from "../../config/repo-config.ts";
-import { errorMessage, isRecord } from "../../core/errors.ts";
+import { errorMessage, isRecord, isTransientNetworkError, serializeError, toError } from "../../core/errors.ts";
 import { fingerprint } from "../../core/finding.ts";
 import { must } from "../../core/must.ts";
 import { type PrKey, parsePrKey } from "../../core/pr-key.ts";
@@ -56,6 +56,7 @@ import { type RecheckOutcome, recheckOpenFindings, selectRecheckCandidates } fro
 import { renderCheck, renderComment, renderDescription, renderSummary, type SizeNote } from "../../review/render.ts";
 import { ROOT, services } from "../../runtime.ts";
 import type { ScanResult } from "../../scanners/types.ts";
+import { captureError, withTaskScope } from "../../sentry.ts";
 import {
 	LedgerDoc,
 	type LedgerEntry,
@@ -139,7 +140,12 @@ const WorkDoc = defineDocFamily<{ json: string }, null>({
 
 async function work(runtime: AnyRuntime, context: Context): Promise<Work | undefined> {
 	const d = await runtime.snapshot(WorkDoc, runtime.taskId, "w", context);
-	return d ? (JSON.parse(d.json) as Work) : undefined;
+	if (!d) return undefined;
+	try {
+		return JSON.parse(d.json) as Work;
+	} catch (e: unknown) {
+		throw new Error(`corrupt WorkDoc for task ${runtime.taskId}: ${errorMessage(e)}`);
+	}
 }
 async function requireWork(runtime: AnyRuntime, context: Context): Promise<{ w: Work; prepared: Prepared }> {
 	const w = must(await work(runtime, context), `missing WorkDoc for task ${runtime.taskId}`);
@@ -232,80 +238,116 @@ function guarded<P extends Phase>(
 	phase: P,
 	fn: (task: { input: ReviewInput }, runtime: AnyRuntime, context: Context) => Promise<void>,
 ) {
-	return async (task: { input: ReviewInput }, runtime: AnyRuntime, context: Context): Promise<void> => {
-		try {
-			await fn(task, runtime, context);
-		} catch (e) {
-			if (runtime.signal.aborted) throw e;
-			// Model rate-limited (no cross-model fallback): sleep durably until it is free, then rerun this phase.
-			// The review keeps its slot; work done earlier in the phase is memoized (subagent conversations by key).
-			if (e instanceof RetryLater) {
-				services().log.info(
-					{ pr: task.input.pr, phase, retryAt: new Date(e.retryAt).toISOString() },
-					"model busy; review waits",
-				);
-				await runtime.sleepUntil(e.retryAt + 5_000, { phase }, context);
-				return;
-			}
-			// raw service/subprocess errors can carry credentials (e.g. git argv): redact before logging or storing,
-			// and never publish them; the Check Run gets a fixed message with the phase and task id to correlate
-			const message = redactSecrets(errorMessage(e));
+	return (task: { input: ReviewInput }, runtime: AnyRuntime, context: Context): Promise<void> =>
+		withTaskScope(async () => {
 			try {
-				services().log.error({ pr: task.input.pr, phase, task: runtime.taskId, err: message }, "review phase failed");
-			} catch {
-				/* no logger */
-			}
-			try {
-				const s = services();
-				const w = await work(runtime, context).catch(() => undefined);
-				const { owner, repo, number } = parsePrKey(task.input.pr);
-				const failed = {
-					status: "completed" as const,
-					conclusion: "failure" as const,
-					title: "Bumblebee hit an internal error",
-					summary: `Phase \`${phase}\` failed (task ${runtime.taskId}; details are in the server log).\n\nRe-run the check or comment \`@bumblebee review\`.`,
-				};
-				const gh = s.github(task.input.installationId);
-				const checkRunId = await checkRunIdFor(runtime, task.input, w, context).catch(() => null);
-				if (checkRunId) await gh.updateCheckRun(owner, repo, checkRunId, failed).catch(() => undefined);
-				// failed before its check existed (e.g. in prepare): fail closed with a completed check of its own,
-				// under this run's external_id so a retry of this path finds it instead of adding another
-				else {
-					const ext = checkExternalId(runKeyFor(runtime, task.input), runIdFor(runtime, task.input));
-					if (!(await gh.findCheckRun(owner, repo, task.input.headSha, ext, "Bumblebee").catch(() => undefined)))
-						await gh
-							.createCheckRun(owner, repo, {
-								headSha: task.input.headSha,
-								externalId: ext,
-								name: "Bumblebee",
-								...failed,
-							})
-							.catch(() => undefined);
+				await fn(task, runtime, context);
+			} catch (e: unknown) {
+				if (runtime.signal.aborted) throw e;
+				// Model rate-limited (no cross-model fallback): sleep durably until it is free, then rerun this phase.
+				// The review keeps its slot; work done earlier in the phase is memoized (subagent conversations by key).
+				if (e instanceof RetryLater) {
+					services().log.info(
+						{ pr: task.input.pr, phase, retryAt: new Date(e.retryAt).toISOString() },
+						"model busy; review waits",
+					);
+					await runtime.sleepUntil(e.retryAt + 5_000, { phase }, context);
+					return;
 				}
-				// the worktree path is deterministic: remove it even when `prepared` was never saved
-				const name = `pr${number}-g${task.input.generation}`;
-				await s.workspace
-					.remove(
-						w?.prepared
-							? { mirror: w.prepared.mirror, worktree: w.prepared.worktree }
-							: {
-									mirror: s.workspace.mirrorPath(`${owner}/${repo}`),
-									worktree: s.workspace.worktreePath(`${owner}/${repo}`, name),
-								},
-					)
-					.catch(() => undefined);
-			} catch {
-				/* best effort */
+				// raw service/subprocess errors can carry credentials (e.g. git argv): redact before logging or storing,
+				// and never publish them; the Check Run gets a fixed message with the phase and task id to correlate
+				const message = redactSecrets(errorMessage(e));
+				try {
+					services().log.error(
+						{
+							pr: task.input.pr,
+							phase,
+							task: runtime.taskId,
+							generation: task.input.generation,
+							err: serializeError(e),
+						},
+						"review phase failed",
+					);
+				} catch {
+					/* no logger */
+				}
+				captureError(e, {
+					component: "task.review",
+					level: isTransientNetworkError(e) ? "warning" : "error",
+					tags: { phase },
+					fingerprint: ["task.review", phase, toError(e).name],
+					extra: {
+						pr: task.input.pr,
+						taskId: runtime.taskId,
+						generation: task.input.generation,
+						headSha: task.input.headSha,
+						reason: task.input.reason,
+					},
+				});
+				try {
+					const s = services();
+					const w = await work(runtime, context).catch(() => undefined);
+					const { owner, repo, number } = parsePrKey(task.input.pr);
+					const failed = {
+						status: "completed" as const,
+						conclusion: "failure" as const,
+						title: "Bumblebee hit an internal error",
+						summary: `Phase \`${phase}\` failed (task ${runtime.taskId}; details are in the server log).\n\nRe-run the check or comment \`@bumblebee review\`.`,
+					};
+					const gh = s.github(task.input.installationId);
+					const checkRunId = await checkRunIdFor(runtime, task.input, w, context).catch(() => null);
+					if (checkRunId)
+						await gh.updateCheckRun(owner, repo, checkRunId, failed).catch((err: unknown) => {
+							s.log.warn({ pr: task.input.pr, phase, err: serializeError(err) }, "failed to mark check run failed");
+						});
+					// failed before its check existed (e.g. in prepare): fail closed with a completed check of its own,
+					// under this run's external_id so a retry of this path finds it instead of adding another
+					else {
+						const ext = checkExternalId(runKeyFor(runtime, task.input), runIdFor(runtime, task.input));
+						if (!(await gh.findCheckRun(owner, repo, task.input.headSha, ext, "Bumblebee").catch(() => undefined)))
+							await gh
+								.createCheckRun(owner, repo, {
+									headSha: task.input.headSha,
+									externalId: ext,
+									name: "Bumblebee",
+									...failed,
+								})
+								.catch((err: unknown) => {
+									s.log.warn(
+										{ pr: task.input.pr, phase, err: serializeError(err) },
+										"failed to create failure check run",
+									);
+								});
+					}
+					// the worktree path is deterministic: remove it even when `prepared` was never saved
+					const name = `pr${number}-g${task.input.generation}`;
+					await s.workspace
+						.remove(
+							w?.prepared
+								? { mirror: w.prepared.mirror, worktree: w.prepared.worktree }
+								: {
+										mirror: s.workspace.mirrorPath(`${owner}/${repo}`),
+										worktree: s.workspace.worktreePath(`${owner}/${repo}`, name),
+									},
+						)
+						.catch((err: unknown) => {
+							s.log.warn(
+								{ pr: task.input.pr, phase, err: serializeError(err) },
+								"failed to remove worktree after failure",
+							);
+						});
+				} catch {
+					/* best effort */
+				}
+				await runtime.commit(async (tx: Tx) => {
+					await release(tx, task.input.pr, runtime.taskId);
+					return {
+						status: "terminal",
+						outcome: { status: "failed", error: { message: `${phase}: ${message.slice(0, 1000)}` } },
+					};
+				}, context);
 			}
-			await runtime.commit(async (tx: Tx) => {
-				await release(tx, task.input.pr, runtime.taskId);
-				return {
-					status: "terminal",
-					outcome: { status: "failed", error: { message: `${phase}: ${message.slice(0, 1000)}` } },
-				};
-			}, context);
-		}
-	};
+		});
 }
 
 export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
@@ -313,12 +355,15 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 	version: 1,
 	initial: () => ({ phase: "debounce" }),
 	phases: {
-		debounce: async (task, runtime, context) => {
+		debounce: guarded("debounce", async (task, runtime, context) => {
 			const s = services();
 			const ms = task.input.reason === "push" || s.config.pipeline.debounceAll ? s.settings.debounceMs : 0;
-			if (ms > 0) return runtime.sleepUntil(Date.now() + ms, { phase: "prepare" }, context);
+			if (ms > 0) {
+				await runtime.sleepUntil(Date.now() + ms, { phase: "prepare" }, context);
+				return;
+			}
 			await runtime.commit(() => ({ status: "running", checkpoint: { phase: "prepare" } }), context);
-		},
+		}),
 
 		prepare: guarded("prepare", async (task, runtime, context) => {
 			const s = services();
@@ -1062,10 +1107,23 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 
 	abort: async (task, runtime, context) => {
 		await cancelCheckBestEffort(runtime, task.input, context);
-		await runtime.commit(async (tx: Tx) => {
-			await release(tx, task.input.pr, runtime.taskId);
-			return { status: "terminal", outcome: { status: "aborted", reason: "superseded" } };
-		}, context);
+		try {
+			await runtime.commit(async (tx: Tx) => {
+				await release(tx, task.input.pr, runtime.taskId);
+				return { status: "terminal", outcome: { status: "aborted", reason: "superseded" } };
+			}, context);
+		} catch (e: unknown) {
+			try {
+				services().log.error(
+					{ pr: task.input.pr, task: runtime.taskId, err: serializeError(e) },
+					"review abort commit failed",
+				);
+			} catch {
+				/* no logger */
+			}
+			// Rethrow so pi-durable reports task_faulted once through harness.onReport without double-capturing.
+			throw e;
+		}
 	},
 });
 

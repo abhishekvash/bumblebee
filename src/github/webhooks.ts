@@ -7,7 +7,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import type { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
-import { errorMessage, isRecord } from "../core/errors.ts";
+import { errorMessage, httpStatus, isRecord, serializeError } from "../core/errors.ts";
 import { KeyedQueue } from "../core/keyed-queue.ts";
 import { parsePrKey } from "../core/pr-key.ts";
 import { PrStateDoc } from "../durable/docs.ts";
@@ -120,7 +120,20 @@ export function mountWebhooks(http: Hono, deps: WebhookDeps): void {
 				// a PR the app hasn't seen yet has no head/base: seed its state from GitHub before queueing the review
 				const st = await deps.harness.snapshot(PrStateDoc, event.pr, deps.context);
 				if (!st || st.headSha === "") {
-					const p = await gh.pull(owner, repo, number);
+					let p: Awaited<ReturnType<typeof gh.pull>>;
+					try {
+						p = await gh.pull(owner, repo, number);
+					} catch (err: unknown) {
+						await gh.addReaction(owner, repo, event.commentId, "confused", on).catch(() => undefined);
+						if (httpStatus(err) === 404) {
+							log.info({ pr: event.pr }, "PR not found during review command seed");
+							return c.json({ ok: true, ignored: "PR not found" }, 200);
+						}
+						// GitHub does not auto-retry webhooks; 503 marks the delivery failed for manual redelivery, and
+						// the confused reaction gives the requester an immediate signal.
+						log.warn({ err: serializeError(err), pr: event.pr }, "PR fetch failed during review command seed");
+						return c.json({ error: "pull request lookup failed" }, 503);
+					}
 					// a closed PR the app never saw: nothing to review (the command would allocate a review of nothing)
 					if (p.state !== "open") {
 						await gh.addReaction(owner, repo, event.commentId, "confused", on).catch(() => undefined);
@@ -166,9 +179,9 @@ export function mountWebhooks(http: Hono, deps: WebhookDeps): void {
 			await applyAborts(deps.harness, outcome.abort, deps.context);
 			for (const e of outcome.effects)
 				await runEffect(deps.app, deps.harness, deps.context, e).catch((err: unknown) =>
-					log.warn({ err: errorMessage(err), effect: e.kind }, "effect failed"),
+					log.warn({ err: serializeError(err), effect: e.kind }, "effect failed"),
 				);
-		})();
+		})().catch((err: unknown) => log.warn({ err: serializeError(err) }, "post-commit background work failed"));
 		return c.json({ ok: true }, 202);
 	});
 }

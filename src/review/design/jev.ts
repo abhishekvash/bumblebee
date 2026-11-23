@@ -14,7 +14,7 @@ import type { MutableModels } from "@earendil-works/pi-ai/models";
 import { typesafeProvider } from "@earendil-works/pi-ai/providers/typesafe";
 import { z } from "zod";
 import { MODEL_DEFAULTS } from "../../config/constants.ts";
-import { errorMessage } from "../../core/errors.ts";
+import { errorMessage, isTransientNetworkError } from "../../core/errors.ts";
 import { must } from "../../core/must.ts";
 
 export const JEV_PORT_VERSION = "1";
@@ -113,14 +113,24 @@ export class Jev {
 		const model = this.#models.getModelOfType("classifier", "typesafe", this.#modelName);
 		if (!model) throw new Error(`typesafe classifier model ${this.#modelName} not in catalog`);
 		for (let attempt = 0; ; attempt++) {
-			const r = await this.#models.classify(
-				model,
-				{
-					state: state as never,
-					questions: { ...questions(set), ...override } as never,
-				},
-				this.#apiKey ? { apiKey: this.#apiKey } : {},
-			);
+			let r: Awaited<ReturnType<MutableModels["classify"]>>;
+			try {
+				r = await this.#models.classify(
+					model,
+					{
+						state: state as never,
+						questions: { ...questions(set), ...override } as never,
+					},
+					this.#apiKey ? { apiKey: this.#apiKey } : {},
+				);
+			} catch (e: unknown) {
+				if (attempt < 2 && isTransientNetworkError(e)) {
+					await new Promise((res) => setTimeout(res, 1500 * (attempt + 1)));
+					continue;
+				}
+				this.#log({ set, error: errorMessage(e) });
+				throw e;
+			}
 			if (r.stopReason === "stop") {
 				this.#log({ set, answers: r.answers });
 				return r.answers;

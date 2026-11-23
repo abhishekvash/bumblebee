@@ -8,9 +8,10 @@ import { existsSync, promises as fs, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { hostProcessEnv } from "../config/env.ts";
-import { errorCode, errorMessage, isRecord } from "../core/errors.ts";
+import { errorCode, errorMessage, isRecord, serializeError } from "../core/errors.ts";
 import { KeyedQueue } from "../core/keyed-queue.ts";
 import { redactSecrets } from "../core/redact.ts";
+import { log } from "../log.ts";
 import { removeTree } from "../tooluser.ts";
 
 const run = promisify(execFile);
@@ -60,7 +61,12 @@ export async function git(
 	} catch (e: unknown) {
 		const safe = new Error(redactSecrets(errorMessage(e)));
 		const stderr = isRecord(e) && typeof e.stderr === "string" ? e.stderr : "";
-		Object.assign(safe, { code: errorCode(e), stderr: redactSecrets(stderr) });
+		const signal = isRecord(e) && typeof e.signal === "string" ? e.signal : undefined;
+		Object.assign(safe, {
+			code: errorCode(e),
+			stderr: redactSecrets(stderr),
+			...(signal !== undefined ? { signal } : {}),
+		});
 		throw safe;
 	}
 }
@@ -138,9 +144,13 @@ export class Workspace {
 
 	async remove(checkout: Pick<Checkout, "mirror" | "worktree">): Promise<void> {
 		await git(checkout.mirror, ["worktree", "remove", "--force", checkout.worktree]).catch(() => undefined);
-		await fs.rm(checkout.worktree, { recursive: true, force: true });
-		// per-checkout scratch (scanner reports, exported base files) lives beside it; see review/pipeline scratchFor
-		await removeTree(`${checkout.worktree}.scratch`);
+		// clean worktree and per-checkout scratch independently so a failure in one doesn't orphan the other
+		const results = await Promise.allSettled([
+			fs.rm(checkout.worktree, { recursive: true, force: true }),
+			removeTree(`${checkout.worktree}.scratch`),
+		]);
+		const rejected = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+		if (rejected) throw rejected.reason;
 	}
 
 	/** Remove worktrees older than `maxAgeMs` (nightly prune). */
@@ -150,9 +160,13 @@ export class Workspace {
 			const p = join(this.#worktrees, entry);
 			const st = await fs.stat(p).catch(() => undefined);
 			if (st && now - st.mtimeMs > maxAgeMs) {
-				// scratch and design dirs beside worktrees hold tool-user output
-				await removeTree(p);
-				removed.push(entry);
+				// scratch and design dirs beside worktrees hold tool-user output; isolate per entry so one failure never stalls pruning
+				try {
+					await removeTree(p);
+					removed.push(entry);
+				} catch (e: unknown) {
+					log.warn({ entry, err: serializeError(e) }, "failed to prune old worktree");
+				}
 			}
 		}
 		for (const entry of await fs.readdir(this.#mirrors))

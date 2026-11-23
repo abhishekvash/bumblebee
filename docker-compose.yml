@@ -16,6 +16,8 @@ services:
       CLOUDFLARE_TUNNEL_TOKEN: ""
       GITHUB_PRIVATE_KEY_FILE: /run/secrets/github_private_key
       GITHUB_WEBHOOK_SECRET_FILE: /run/secrets/github_webhook_secret
+      # Optional Sentry DSN via Docker secret (recommended over plain SENTRY_DSN in .env; also uncomment secrets below):
+      # SENTRY_DSN_FILE: /run/secrets/sentry_dsn
     secrets: [github_private_key, github_webhook_secret]
     volumes:
       - bb-data:/data
@@ -60,6 +62,8 @@ secrets:
     file: ./secrets/github-app.private-key.pem
   github_webhook_secret:
     file: ./secrets/github-webhook-secret.txt
+  # sentry_dsn:
+  #   file: ./secrets/sentry-dsn.txt
 
 volumes:
   bb-data:

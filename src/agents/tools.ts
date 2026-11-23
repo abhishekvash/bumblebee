@@ -20,6 +20,7 @@ import {
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
 import { z } from "zod";
 import { errorCode, errorMessage, isRecord } from "../core/errors.ts";
+import { redactSecrets } from "../core/redact.ts";
 import type { AnyRuntime } from "../durable/util.ts";
 import { services } from "../runtime.ts";
 import { asTool, toolEnv } from "../tooluser.ts";
@@ -207,12 +208,35 @@ export const readFileTool = defineTool({
 	execute: async (args, api, context) => {
 		const b = binding(api.conversationId);
 		b.calls++;
-		const p = contain(b.root, args.path);
-		const st = await fs.stat(p);
+		let p: string;
+		try {
+			p = contain(b.root, args.path);
+		} catch (e: unknown) {
+			return text(errorMessage(e));
+		}
+		let st: Awaited<ReturnType<typeof fs.stat>>;
+		try {
+			st = await fs.stat(p);
+		} catch (e: unknown) {
+			const code = errorCode(e);
+			if (code === "ENOENT") return text(`${args.path}: file not found`);
+			if (code === "EACCES") return text(`${args.path}: permission denied`);
+			throw e;
+		}
 		if (st.isDirectory()) return text(`${args.path} is a directory; use list_files`);
 		if (st.size > 2_000_000)
 			return text(`${args.path} is ${st.size} bytes, too large for read_file (max 2 MB); search it with grep instead`);
-		const lines = (await fs.readFile(p, "utf8")).split("\n");
+		let raw: string;
+		try {
+			raw = await fs.readFile(p, "utf8");
+		} catch (e: unknown) {
+			const code = errorCode(e);
+			if (code === "ENOENT") return text(`${args.path}: file not found`);
+			if (code === "EISDIR") return text(`${args.path} is a directory; use list_files`);
+			if (code === "EACCES") return text(`${args.path}: permission denied`);
+			throw e;
+		}
+		const lines = raw.split("\n");
 		const s = Math.max(1, args.startLine ?? 1);
 		let e = Math.min(lines.length, args.endLine ?? s + 599, s + 599);
 		// only lines that fit the output limit are returned, and only those count as read (for evidence checks)
@@ -288,17 +312,33 @@ export const listFilesTool = defineTool({
 	execute: async (args, api) => {
 		const b = binding(api.conversationId);
 		b.calls++;
-		const dir = contain(b.root, args.dir ?? ".");
-		const { stdout } = await run(
-			...asTool("git", ["--no-pager", "ls-files", "-z", "--", relative(b.root, dir) || "."]),
-			{
-				cwd: b.root,
-				maxBuffer: 16 << 20,
-				env: toolEnv(),
-			},
-		);
-		const files = stdout.split("\0").filter(Boolean);
-		return text(files.slice(0, 500).join("\n") + (files.length > 500 ? `\n…(${files.length - 500} more)` : ""));
+		let dir: string;
+		try {
+			dir = contain(b.root, args.dir ?? ".");
+		} catch (e: unknown) {
+			return text(errorMessage(e));
+		}
+		try {
+			const { stdout } = await run(
+				...asTool("git", ["--no-pager", "ls-files", "-z", "--", relative(b.root, dir) || "."]),
+				{
+					cwd: b.root,
+					maxBuffer: 16 << 20,
+					timeout: 30_000,
+					env: toolEnv(),
+				},
+			);
+			const files = stdout.split("\0").filter(Boolean);
+			return text(files.slice(0, 500).join("\n") + (files.length > 500 ? `\n…(${files.length - 500} more)` : ""));
+		} catch (e: unknown) {
+			const code = errorCode(e);
+			const killed = isRecord(e) && e.killed === true;
+			if (!killed && (code === "ENOENT" || code === "EACCES" || typeof code === "number")) {
+				const stderr = isRecord(e) && typeof e.stderr === "string" ? e.stderr : undefined;
+				return text(`list_files failed: ${redactSecrets(stderr ?? errorMessage(e))}`);
+			}
+			throw e;
+		}
 	},
 });
 

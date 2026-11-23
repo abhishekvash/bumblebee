@@ -10,7 +10,7 @@
  * BB_RECONCILE_MS applies after a restart.
  */
 import { defineTask, type Tx } from "@earendil-works/pi-durable";
-import { errorMessage } from "../../core/errors.ts";
+import { serializeError } from "../../core/errors.ts";
 import { services } from "../../runtime.ts";
 
 type Checkpoint = { phase: "sleep" } | { phase: "pass" };
@@ -28,8 +28,8 @@ export const ReconcileTask = defineTask<{ everyMs: number }, Checkpoint, null>({
 			if (hooks) {
 				try {
 					await hooks.pass();
-				} catch (e) {
-					s.log.warn({ err: errorMessage(e) }, "reconcile pass failed");
+				} catch (e: unknown) {
+					s.log.warn({ err: serializeError(e) }, "reconcile pass failed");
 				}
 			}
 			await runtime.commit((_tx: Tx) => ({ status: "running", checkpoint: { phase: "sleep" } }), context);

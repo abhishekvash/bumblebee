@@ -13,7 +13,7 @@
     "format:check": "oxfmt --check src spikes tests",
     "test": "node --test \"tests/**/*.test.ts\"",
     "spike:durable": "node spikes/durable-toy/run.ts",
-    "start": "node src/main.ts",
+    "start": "node --import ./src/instrument.ts src/main.ts",
     "cli": "node src/cli.ts",
     "build:vendor": "tsc -p vendor/pi-claude-code/tsconfig.json && cp vendor/pi-claude-code/src/inert-mcp.mjs vendor/pi-claude-code/dist/",
     "check": "tsc --noEmit && oxlint --type-aware --deny-warnings src spikes tests && oxfmt --check src spikes tests"
@@ -32,6 +32,7 @@
     "@octokit/plugin-paginate-rest": "16.0.0",
     "@octokit/plugin-rest-endpoint-methods": "18.0.0",
     "@octokit/webhooks-methods": "6.0.0",
+    "@sentry/node": "11.16.0",
     "hono": "4.13.19",
     "pino": "10.4.0",
     "yaml": "2.9.1",

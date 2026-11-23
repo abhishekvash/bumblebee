@@ -127,3 +127,10 @@ export const ATLAS_DEFAULTS = {
 	bundleBodyMaxBytes: 10 << 20,
 	maxReviewDeferrals: 5,
 } as const;
+
+export const SENTRY_DEFAULTS = {
+	flushTimeoutMs: 5_000,
+	degradedCooldownMs: 15 * 60_000,
+	reconcileAlertThreshold: 3,
+	maxBreadcrumbs: 30,
+} as const;

@@ -9,6 +9,8 @@
  */
 import type { MutableModels } from "@earendil-works/pi-ai/models";
 import { MODEL_DEFAULTS, type ProviderId } from "../config/constants.ts";
+import { redactSecrets } from "../core/redact.ts";
+import { captureDegraded, clearDegraded } from "../sentry.ts";
 import { DEFAULT_ROLES, type ModelRef, type Role, type RoleSpec } from "./index.ts";
 
 export type FailureKind = "rate_limit" | "billing" | "auth" | "transient" | "other";
@@ -53,6 +55,7 @@ export class RetryLater extends Error {
 	readonly retryAt: number;
 	constructor(retryAt: number, reason: string) {
 		super(`model unavailable until ${new Date(retryAt).toISOString()}: ${reason}`);
+		this.name = "RetryLater";
 		this.retryAt = retryAt;
 	}
 }
@@ -64,6 +67,7 @@ export class RetryLater extends Error {
 export class ProviderCooling extends RetryLater {
 	constructor(provider: ProviderId, retryAt: number, reason: string) {
 		super(retryAt, `${provider} cooling down (${reason})`);
+		this.name = "ProviderCooling";
 	}
 }
 
@@ -193,6 +197,8 @@ export class Admission {
 			s.coolUntil = 0;
 			delete s.reason;
 		}
+		clearDegraded(`provider.auth.${provider}`);
+		clearDegraded(`provider.billing.${provider}`);
 	}
 
 	/** Run `fn` holding a concurrency slot for `provider`. */
@@ -239,7 +245,11 @@ export class Admission {
 	): FailureKind | undefined {
 		// failed calls can have spent tokens too
 		if (outcome.usd && API_KEY_PROVIDERS.has(provider)) this.#spentToday = this.#today() + outcome.usd;
-		if (outcome.ok) return undefined;
+		if (outcome.ok) {
+			clearDegraded(`provider.auth.${provider}`);
+			clearDegraded(`provider.billing.${provider}`);
+			return undefined;
+		}
 		const kind = classifyFailure(outcome.message);
 		const s = this.#st(provider);
 		const now = Date.now();
@@ -252,6 +262,17 @@ export class Admission {
 		if (until > s.coolUntil) {
 			s.coolUntil = until;
 			s.reason = kind;
+			if (kind === "auth" || kind === "billing") {
+				captureDegraded(`provider.${kind}.${provider}`, `model provider ${provider} stopped (${kind})`, {
+					component: "models.admission",
+					level: "error",
+					tags: { provider, failureKind: kind },
+					extra: {
+						coolingUntil: new Date(until).toISOString(),
+						detail: redactSecrets(outcome.message).slice(0, 300),
+					},
+				});
+			}
 		}
 		this.#configured.delete(provider);
 		return kind;

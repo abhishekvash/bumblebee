@@ -10,6 +10,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { SCANNER_DEFAULTS } from "../config/constants.ts";
 import { errorMessage } from "../core/errors.ts";
 import { redactSecrets } from "../core/redact.ts";
+import { captureDegraded, clearDegraded } from "../sentry.ts";
 import { removeTree, toolDir } from "../tooluser.ts";
 import { OPT_IN_SCANNERS } from "./advisory.ts";
 import { betterleaks } from "./betterleaks.ts";
@@ -98,12 +99,29 @@ export async function runScanners(
 				// scratch holds exported source and reports: drop it once this scanner (and its retry) is done
 				await removeTree(scratch).catch(() => undefined);
 			}
-			if (r.completion === "ok") breaker.delete(s.name);
-			else if (isInfraFailure(r)) {
+			if (r.completion === "ok") {
+				breaker.delete(s.name);
+				clearDegraded(`scanner.circuit.${s.name}`);
+			} else if (isInfraFailure(r)) {
 				const cur = breaker.get(s.name) ?? { failures: 0, openUntil: 0 };
 				cur.failures++;
-				if (cur.failures >= SCANNER_DEFAULTS.breakerThreshold)
+				if (cur.failures >= SCANNER_DEFAULTS.breakerThreshold) {
 					cur.openUntil = Date.now() + SCANNER_DEFAULTS.breakerCooldownMs;
+					captureDegraded(
+						`scanner.circuit.${s.name}`,
+						`scanner ${s.name} circuit opened after ${cur.failures} consecutive infrastructure failures`,
+						{
+							component: "scanners.registry",
+							level: s.security ? "error" : "warning",
+							tags: { scanner: s.name, security: s.security },
+							extra: {
+								failures: cur.failures,
+								openUntil: new Date(cur.openUntil).toISOString(),
+								detail: redactSecrets(r.detail ?? "").slice(0, 300),
+							},
+						},
+					);
+				}
 				breaker.set(s.name, cur);
 			}
 			// details are checkpointed and published (summary, Check Run): never carry a credential from tool output

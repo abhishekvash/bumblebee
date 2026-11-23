@@ -156,8 +156,10 @@ function claudeEnvironment(env: Record<string, string | undefined>): Record<stri
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) continue;
     // Windows environment names are case-insensitive, so strip every spelling.
-    const apiKey = process.platform === "win32" ? key.toUpperCase() === "ANTHROPIC_API_KEY" : key === "ANTHROPIC_API_KEY";
-    if (!apiKey) output[key] = value;
+    const upper = process.platform === "win32" ? key.toUpperCase() : key;
+    const apiKey = upper === "ANTHROPIC_API_KEY";
+    const sentryKey = upper.startsWith("SENTRY_");
+    if (!apiKey && !sentryKey) output[key] = value;
   }
   const configDir = envValue(output, "PI_CLAUDE_CODE_CONFIG_DIR");
   if (configDir) output.CLAUDE_CONFIG_DIR = configDir;

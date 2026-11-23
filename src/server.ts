@@ -9,14 +9,16 @@ import type { Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
 import { serveLogin } from "./admin/login.ts";
 import { acquireInstanceLock, serveAdmin } from "./admin/socket.ts";
 import { createAtlasHttpApp } from "./atlas/mcp.ts";
 import { AtlasQueryService } from "./atlas/query.ts";
 import { AtlasStore } from "./atlas/store.ts";
-import { type ProviderId, SERVER_DEFAULTS } from "./config/constants.ts";
+import { type ProviderId, SENTRY_DEFAULTS, SERVER_DEFAULTS } from "./config/constants.ts";
 import { type Config, requireGitHub } from "./config/env.ts";
-import { errorMessage } from "./core/errors.ts";
+import { AppError, errorCode, errorMessage, NotFoundError, serializeError } from "./core/errors.ts";
+import { redactSecrets } from "./core/redact.ts";
 import { AtlasRepoDoc, INBOX_TTL_MS } from "./durable/docs.ts";
 import { openHarness } from "./durable/harness.ts";
 import { type RouteSettings, repair, routeAtlas } from "./durable/router.ts";
@@ -33,6 +35,7 @@ import { ROOT, setServices } from "./runtime.ts";
 import { ADVISORY_SCANNERS } from "./scanners/advisory.ts";
 import { refreshOsvDb } from "./scanners/osv.ts";
 import { binResolver, type ScannerSettings } from "./scanners/registry.ts";
+import { captureDegraded, captureError, clearDegraded, closeSentry, initSentry, sentryStatus } from "./sentry.ts";
 import { prepareDataDir, runasHelper, selfCheck } from "./tooluser.ts";
 
 function scannerSettings(config: Config): ScannerSettings {
@@ -60,8 +63,112 @@ function osvDbStatus(dbDir: string): { ready: boolean; ageHours: number | null; 
 }
 
 const STATUS_PROVIDERS: readonly ProviderId[] = ["openai-codex", "claude-code", "openai", "anthropic"];
+const LISTEN_FATAL_CODES = new Set<string | number>(["EADDRINUSE", "EACCES", "EADDRNOTAVAIL"]);
+
+function safeHttpStatus(status: number): 400 | 403 | 404 | 409 | 500 | 503 {
+	if (status === 400 || status === 403 || status === 404 || status === 409 || status === 503) return status;
+	return 500;
+}
+
+let activeShutdown: ((signal: string, exitCode?: number) => Promise<void>) | undefined;
+let processHandlersBound = false;
+
+function bindProcessHandlers(): void {
+	if (processHandlersBound) return;
+	processHandlersBound = true;
+	process.on("SIGTERM", () => void activeShutdown?.("SIGTERM", 0));
+	process.on("SIGINT", () => void activeShutdown?.("SIGINT", 0));
+	process.on("uncaughtException", (err: unknown) => {
+		log.fatal({ err: serializeError(err) }, "uncaught exception");
+		captureError(err, { component: "process", level: "fatal", tags: { signal: "uncaughtException" }, force: true });
+		void activeShutdown?.("uncaughtException", 1);
+	});
+	process.on("unhandledRejection", (reason: unknown) => {
+		log.fatal({ err: serializeError(reason) }, "unhandled promise rejection");
+		captureError(reason, {
+			component: "process",
+			level: "fatal",
+			tags: { signal: "unhandledRejection" },
+			force: true,
+		});
+		void activeShutdown?.("unhandledRejection", 1);
+	});
+}
 
 export async function startServer(config: Config): Promise<void> {
+	if (config.sentry.dsn && !sentryStatus().enabled) {
+		initSentry(config.sentry);
+		log.warn("sentry initialized after startup (launch with --import ./src/instrument.ts for early pino hooks)");
+	}
+	if (sentryStatus().enabled) {
+		log.info({ sentry: sentryStatus() }, "sentry enabled");
+	}
+
+	let harnessRef: Harness | undefined;
+	let server: ReturnType<typeof serve> | undefined;
+	let mcpServer: ReturnType<typeof serve> | undefined;
+	let admin: ReturnType<typeof serveAdmin> | undefined;
+	let login: ReturnType<typeof serveLogin> | undefined;
+	let stopping = false;
+	let finalExitCode = 0;
+
+	const shutdown = async (signal: string, exitCode = 0) => {
+		finalExitCode = Math.max(finalExitCode, exitCode);
+		// Fatal exits always arm a hard deadline (even if a SIGTERM drain is already running) so a hung
+		// harness.close() or SQLite commit can never leave a zombie container.
+		if (exitCode !== 0) {
+			const hardMs = SERVER_DEFAULTS.shutdownDrainMs + SENTRY_DEFAULTS.flushTimeoutMs + 5_000;
+			setTimeout(() => process.exit(finalExitCode), hardMs).unref();
+		}
+		if (stopping) return;
+		stopping = true;
+		log.info({ signal, exitCode: finalExitCode }, "shutting down");
+		// stop accepting, let in-flight requests finish (bounded), then close storage and flush Sentry
+		const closed = (s: { close(cb: (err?: Error) => void): unknown }) =>
+			new Promise<void>((r) => {
+				s.close(() => r());
+			});
+		const socketsToClose = [server, mcpServer, admin, login].filter((s): s is NonNullable<typeof s> => s !== undefined);
+		if (socketsToClose.length > 0) {
+			const drain = Promise.all(socketsToClose.map(closed));
+			const deadline = new Promise<void>((r) => setTimeout(r, SERVER_DEFAULTS.shutdownDrainMs).unref());
+			await Promise.race([drain, deadline]);
+			if (server instanceof HttpServer) server.closeAllConnections();
+			if (mcpServer instanceof HttpServer) mcpServer.closeAllConnections();
+		}
+		if (harnessRef) {
+			await harnessRef.close(ctx).catch((e: unknown) => log.warn({ err: serializeError(e) }, "harness close failed"));
+		}
+		await closeSentry(SENTRY_DEFAULTS.flushTimeoutMs);
+		process.exit(finalExitCode);
+	};
+
+	const attachServerErrorHandler = (
+		srv: { listening?: boolean; on(event: "error", cb: (err: unknown) => void): unknown },
+		name: string,
+	) => {
+		srv.on("error", (err: unknown) => {
+			const code = errorCode(err);
+			const fatalBind = !srv.listening || (code !== undefined && LISTEN_FATAL_CODES.has(code));
+			if (fatalBind) {
+				log.fatal({ server: name, err: serializeError(err) }, "server failed to bind/listen");
+				captureError(err, {
+					component: "server.socket",
+					level: "fatal",
+					tags: { server: name },
+					force: true,
+				});
+				void shutdown(`listen_failed:${name}`, 1);
+				return;
+			}
+			log.error({ server: name, err: serializeError(err) }, "server socket error");
+			captureError(err, { component: "server.socket", tags: { server: name } });
+		});
+	};
+
+	activeShutdown = shutdown;
+	bindProcessHandlers();
+
 	mkdirSync(config.BB_DATA_DIR, { recursive: true });
 	// one server per data directory: pi-durable has no cross-process locking, and the socket helpers unlink live paths
 	acquireInstanceLock(config.paths.lockDb);
@@ -112,7 +219,6 @@ export async function startServer(config: Config): Promise<void> {
 		atlasEnabled: config.atlas.enabled,
 	};
 	const workspace = new Workspace(config.paths.mirrors, config.paths.worktrees);
-	let harnessRef: Harness | undefined;
 	const isRepoOptedOut = async (repo: string): Promise<boolean> => {
 		if (!harnessRef) return false;
 		const doc = await harnessRef.snapshot(AtlasRepoDoc, repo, ctx).catch(() => undefined);
@@ -134,7 +240,9 @@ export async function startServer(config: Config): Promise<void> {
 		atlasStore,
 		atlasQuery,
 	});
-	const harness = await openHarness(await openNodeSqliteStorage(config.paths.db), models);
+	const harness = await openHarness(await openNodeSqliteStorage(config.paths.db), models, {
+		onFatal: (reason) => void shutdown(reason, 1),
+	});
 	harnessRef = harness;
 
 	// repair before scheduling: free dead slots, re-abort superseded, prune inbox
@@ -155,16 +263,40 @@ export async function startServer(config: Config): Promise<void> {
 		});
 		return osvRefreshing;
 	};
+	let reconcileBadStreak = 0;
 	setReconcileHooks({
 		pass: async () => {
 			// maintenance below runs even when the GitHub listing fails (prune and the OSV refresh need no GitHub)
-			await reconcilePass(harness, app, settings, (e) => runEffect(app, harness, ctx, e), { atlasStore }).catch(
-				(e: unknown) => log.warn({ err: errorMessage(e) }, "reconcile pass failed"),
-			);
+			try {
+				const res = await reconcilePass(harness, app, settings, (e) => runEffect(app, harness, ctx, e), { atlasStore });
+				if (res.failed.length > 0) {
+					reconcileBadStreak++;
+					if (reconcileBadStreak >= SENTRY_DEFAULTS.reconcileAlertThreshold) {
+						captureDegraded("reconcile", `reconcile pass partially failed (${reconcileBadStreak} consecutive passes)`, {
+							component: "github.reconcile",
+							level: "warning",
+							extra: { streak: reconcileBadStreak, failed: res.failed.slice(0, 10) },
+						});
+					}
+				} else {
+					reconcileBadStreak = 0;
+					clearDegraded("reconcile");
+				}
+			} catch (e: unknown) {
+				reconcileBadStreak++;
+				log.warn({ err: serializeError(e), streak: reconcileBadStreak }, "reconcile pass failed");
+				if (reconcileBadStreak >= SENTRY_DEFAULTS.reconcileAlertThreshold) {
+					captureDegraded("reconcile", `reconcile pass failed (${reconcileBadStreak} consecutive passes)`, {
+						component: "github.reconcile",
+						level: "error",
+						extra: { streak: reconcileBadStreak, detail: redactSecrets(errorMessage(e)).slice(0, 300) },
+					});
+				}
+			}
 			// scheduled maintenance: worktrees left by reviews that failed before saving `prepared`, stale OSV DB
 			// (7 days: far longer than any live or sleeping review keeps its worktree)
 			const removed = await workspace.prune(SERVER_DEFAULTS.worktreeMaxAgeMs).catch((e: unknown): string[] => {
-				log.warn({ err: errorMessage(e) }, "worktree prune failed");
+				log.warn({ err: serializeError(e) }, "worktree prune failed");
 				return [];
 			});
 			if (removed.length) log.info({ removed: removed.length }, "pruned old worktrees");
@@ -177,8 +309,18 @@ export async function startServer(config: Config): Promise<void> {
 			})();
 			if (Date.now() - stamp > SERVER_DEFAULTS.osvRefreshAfterMs) {
 				const r = await refreshOsv().catch((e: unknown) => ({ ok: false, detail: errorMessage(e) }));
-				if (r.ok) log.info("osv db refreshed");
-				else log.warn({ detail: r.detail.slice(0, 500) }, "osv db refresh failed");
+				if (r.ok) {
+					log.info("osv db refreshed");
+					clearDegraded("osv.refresh");
+				} else {
+					const detail = redactSecrets(r.detail).slice(0, 500);
+					log.warn({ detail }, "osv db refresh failed");
+					captureDegraded("osv.refresh", "OSV vulnerability database refresh failed", {
+						component: "scanners.osv",
+						level: "error",
+						extra: { detail },
+					});
+				}
 			}
 		},
 		everyMs: () => config.BB_RECONCILE_MS,
@@ -193,7 +335,7 @@ export async function startServer(config: Config): Promise<void> {
 		);
 	}
 
-	const admin = serveAdmin(config.paths.adminSocket, {
+	admin = serveAdmin(config.paths.adminSocket, {
 		status: async () => {
 			const insp = await harness.inspect(ctx);
 			const providers = await Promise.all(
@@ -229,13 +371,16 @@ export async function startServer(config: Config): Promise<void> {
 					mcpEnabled: config.atlas.mcpEnabled,
 					features: atlasFeatures,
 				},
+				sentry: sentryStatus(),
 			};
 		},
 		"refresh-osv": async () => refreshOsv(),
 		reconcile: async () =>
 			reconcilePass(harness, app, settings, (e) => runEffect(app, harness, ctx, e), { atlasStore }),
 	});
-	const login = serveLogin(config.paths.loginSocket, models, LOGIN_PROVIDERS, (p) => admission.authorized(p));
+	attachServerErrorHandler(admin, "admin");
+	login = serveLogin(config.paths.loginSocket, models, LOGIN_PROVIDERS, (p) => admission.authorized(p));
+	attachServerErrorHandler(login, "login");
 
 	const http = new Hono();
 	http.get("/healthz", async (c) => {
@@ -252,9 +397,37 @@ export async function startServer(config: Config): Promise<void> {
 		log,
 		context: ctx,
 	});
-	const server = serve({ fetch: http.fetch, port: config.BB_PORT, hostname: config.BB_HOST }, (info) =>
+	http.notFound((c) => c.json({ error: "not found" }, 404));
+	http.onError((err, c) => {
+		if (err instanceof HTTPException) return err.getResponse();
+		const delivery = c.req.header("x-github-delivery");
+		const event = c.req.header("x-github-event");
+		if (err instanceof AppError) {
+			if (err.reportToSentry) {
+				log.error({ path: c.req.path, method: c.req.method, delivery, event, err: serializeError(err) }, "http error");
+				captureError(err, {
+					component: "http.webhooks",
+					tags: { route: c.req.path, method: c.req.method, delivery, event },
+				});
+			}
+			const status = safeHttpStatus(err.status);
+			return c.json({ error: redactSecrets(err.message) }, status);
+		}
+		log.error(
+			{ path: c.req.path, method: c.req.method, delivery, event, err: serializeError(err) },
+			"unhandled http error",
+		);
+		const eventId = captureError(err, {
+			component: "http.webhooks",
+			tags: { method: c.req.method, event },
+			extra: { route: c.req.path, delivery },
+		});
+		return c.json({ error: "internal server error", ...(eventId ? { eventId } : {}) }, 500);
+	});
+	server = serve({ fetch: http.fetch, port: config.BB_PORT, hostname: config.BB_HOST }, (info) =>
 		log.info({ port: info.port, paused: settings.paused }, "bumblebee listening"),
 	);
+	attachServerErrorHandler(server, "http");
 	// The ingress reuses idle upstream connections (Caddy: `keepalive 60s` in deploy/Caddyfile; cloudflared: 90s by
 	// default). Node must keep them open longer than either, or the proxy can send a webhook POST on a socket Node just
 	// closed and answer GitHub with a 502 (POSTs aren't retried).
@@ -263,7 +436,6 @@ export async function startServer(config: Config): Promise<void> {
 		server.headersTimeout = SERVER_DEFAULTS.headersTimeoutMs;
 	}
 
-	let mcpServer: ReturnType<typeof serve> | undefined;
 	if (config.atlas.mcpEnabled) {
 		const atlasApp = createAtlasHttpApp({
 			store: atlasStore,
@@ -303,7 +475,7 @@ export async function startServer(config: Config): Promise<void> {
 					}
 				}
 				if (!canonicalRepo || !installationId) {
-					throw new Error(`Repository "${repo}" is not installed on this Bumblebee instance.`);
+					throw new NotFoundError(`Repository "${repo}" is not installed on this Bumblebee instance.`);
 				}
 				const res = await routeAtlas(
 					harness,
@@ -329,35 +501,10 @@ export async function startServer(config: Config): Promise<void> {
 		mcpServer = serve({ fetch: atlasApp.fetch, port: config.atlas.mcpPort, hostname: config.atlas.mcpHost }, (info) =>
 			log.info({ host: config.atlas.mcpHost, port: info.port }, "atlas mcp listening"),
 		);
+		attachServerErrorHandler(mcpServer, "atlas-mcp");
 		if (mcpServer instanceof HttpServer) {
 			mcpServer.keepAliveTimeout = SERVER_DEFAULTS.keepAliveTimeoutMs;
 			mcpServer.headersTimeout = SERVER_DEFAULTS.headersTimeoutMs;
 		}
 	}
-
-	let stopping = false;
-	const shutdown = async (signal: string) => {
-		if (stopping) return;
-		stopping = true;
-		log.info({ signal }, "shutting down");
-		// stop accepting, let in-flight requests finish (bounded), then close storage
-		const closed = (s: { close(cb: (err?: Error) => void): unknown }) =>
-			new Promise<void>((r) => {
-				s.close(() => r());
-			});
-		const drain = Promise.all([
-			closed(server),
-			...(mcpServer ? [closed(mcpServer)] : []),
-			closed(admin),
-			closed(login),
-		]);
-		const deadline = new Promise<void>((r) => setTimeout(r, SERVER_DEFAULTS.shutdownDrainMs).unref());
-		await Promise.race([drain, deadline]);
-		if (server instanceof HttpServer) server.closeAllConnections();
-		if (mcpServer instanceof HttpServer) mcpServer.closeAllConnections();
-		await harness.close(ctx).catch((e: unknown) => log.warn({ err: errorMessage(e) }, "harness close failed"));
-		process.exit(0);
-	};
-	process.on("SIGTERM", () => void shutdown("SIGTERM"));
-	process.on("SIGINT", () => void shutdown("SIGINT"));
 }

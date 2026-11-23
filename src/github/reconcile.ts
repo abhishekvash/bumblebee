@@ -5,8 +5,9 @@
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import type { Harness, TaskId } from "@earendil-works/pi-durable";
 import type { AtlasStore } from "../atlas/store.ts";
-import { errorMessage } from "../core/errors.ts";
+import { errorMessage, serializeError } from "../core/errors.ts";
 import { isPrKey, type PrKey, parsePrKey, prKey } from "../core/pr-key.ts";
+import { redactSecrets } from "../core/redact.ts";
 import { AtlasRegistryDoc, AtlasRepoDoc, CatalogDoc, INBOX_TTL_MS, PrStateDoc } from "../durable/docs.ts";
 import { applyAborts, type Effect, type RouteSettings, repair, route, routeAtlas } from "../durable/router.ts";
 import { log } from "../log.ts";
@@ -43,14 +44,14 @@ export async function reconcilePass(
 		await applyAborts(harness, out.abort, ctx);
 		for (const e of out.effects)
 			await onEffect?.(e).catch((err: unknown) =>
-				log.warn({ err: errorMessage(err), effect: e.kind }, "effect failed"),
+				log.warn({ err: serializeError(err), effect: e.kind }, "effect failed"),
 			);
 	};
 	const installations = await app.installations();
 	for (const inst of installations) {
 		const port: GitHubPort = app.installation(inst.id);
 		const repos = await app.installationRepos(inst.id).catch((e: unknown) => {
-			failed.push(`installation ${inst.id}: ${errorMessage(e).slice(0, 200)}`);
+			failed.push(`installation ${inst.id}: ${redactSecrets(errorMessage(e)).slice(0, 200)}`);
 			return undefined;
 		});
 		if (!repos) continue;
@@ -58,7 +59,7 @@ export async function reconcilePass(
 			// a webhook that lands after this point is newer than the listing: route() then skips the PR
 			const listedAt = Date.now();
 			const pulls = await port.listOpenPulls(r.owner, r.repo).catch((e: unknown) => {
-				failed.push(`${r.owner}/${r.repo}: ${errorMessage(e).slice(0, 200)}`);
+				failed.push(`${r.owner}/${r.repo}: ${redactSecrets(errorMessage(e)).slice(0, 200)}`);
 				return undefined;
 			});
 			if (!pulls) continue;
@@ -66,54 +67,58 @@ export async function reconcilePass(
 			for (const p of pulls) {
 				const key = prKey(r.owner, r.repo, p.number);
 				open.add(key);
-				const st = await harness.snapshot(PrStateDoc, key, ctx);
-				const baseChanged = Boolean(st) && (st?.baseRef !== p.baseRef || st?.baseSha !== p.baseSha);
-				const metaChanged = Boolean(st) && (st?.title !== p.title || st?.body !== p.body);
-				if (st && st.headSha === p.headSha && !st.closed && st.draft === p.draft && !baseChanged && !metaChanged)
-					continue;
-				const snap: PrSnapshot = {
-					installationId: inst.id,
-					pr: key,
-					owner: r.owner,
-					repo: r.repo,
-					number: p.number,
-					headSha: p.headSha,
-					baseSha: p.baseSha,
-					baseRef: p.baseRef,
-					author: p.author,
-					authorIsBot: isBotUser({ login: p.author, type: p.authorType }),
-					draft: p.draft,
-					title: p.title,
-					body: p.body,
-				};
-				// choose the action from the transition we missed
-				const action = p.draft
-					? "draft"
-					: !st
-						? "opened"
-						: st.closed
-							? "reopened"
-							: st.draft
-								? "ready"
-								: baseChanged
-									? "base_changed" // a full review: the base moved, whether or not the head did too
-									: st.headSha !== p.headSha
-										? "push"
-										: "edited_meta";
-				// the delivery id names the observed transition FROM the durable state revision we saw, so a later
-				// repeat of the same target state (re-close, back to draft at the same sha) is not swallowed by the inbox
-				const from = st ? `${st.epoch}.${st.generation}.${st.updatedAt}` : "new";
-				const out = await route(
-					harness,
-					`reconcile:${key}:${from}:${action}:${p.headSha}:${p.baseSha}`,
-					{ type: "pr", action, snap },
-					settings,
-					ctx,
-					undefined,
-					{ ifNotUpdatedSince: listedAt },
-				);
-				await after(out);
-				if (!out.duplicate) synced++;
+				try {
+					const st = await harness.snapshot(PrStateDoc, key, ctx);
+					const baseChanged = Boolean(st) && (st?.baseRef !== p.baseRef || st?.baseSha !== p.baseSha);
+					const metaChanged = Boolean(st) && (st?.title !== p.title || st?.body !== p.body);
+					if (st && st.headSha === p.headSha && !st.closed && st.draft === p.draft && !baseChanged && !metaChanged)
+						continue;
+					const snap: PrSnapshot = {
+						installationId: inst.id,
+						pr: key,
+						owner: r.owner,
+						repo: r.repo,
+						number: p.number,
+						headSha: p.headSha,
+						baseSha: p.baseSha,
+						baseRef: p.baseRef,
+						author: p.author,
+						authorIsBot: isBotUser({ login: p.author, type: p.authorType }),
+						draft: p.draft,
+						title: p.title,
+						body: p.body,
+					};
+					// choose the action from the transition we missed
+					const action = p.draft
+						? "draft"
+						: !st
+							? "opened"
+							: st.closed
+								? "reopened"
+								: st.draft
+									? "ready"
+									: baseChanged
+										? "base_changed" // a full review: the base moved, whether or not the head did too
+										: st.headSha !== p.headSha
+											? "push"
+											: "edited_meta";
+					// the delivery id names the observed transition FROM the durable state revision we saw, so a later
+					// repeat of the same target state (re-close, back to draft at the same sha) is not swallowed by the inbox
+					const from = st ? `${st.epoch}.${st.generation}.${st.updatedAt}` : "new";
+					const out = await route(
+						harness,
+						`reconcile:${key}:${from}:${action}:${p.headSha}:${p.baseSha}`,
+						{ type: "pr", action, snap },
+						settings,
+						ctx,
+						undefined,
+						{ ifNotUpdatedSince: listedAt },
+					);
+					await after(out);
+					if (!out.duplicate) synced++;
+				} catch (e: unknown) {
+					failed.push(`${key}: ${redactSecrets(errorMessage(e)).slice(0, 200)}`);
+				}
 			}
 			// PRs we think are open but GitHub doesn't list → fetch and close
 			for (const key of openByRepo.get(`${r.owner}/${r.repo}`) ?? []) {
@@ -122,41 +127,45 @@ export async function reconcilePass(
 				const fetchedAt = Date.now();
 				const p = await port.pull(r.owner, r.repo, number).catch(() => undefined);
 				if (p?.state !== "closed") continue;
-				const st = await harness.snapshot(PrStateDoc, key, ctx);
-				if (st?.closed) continue; // already closed here (a webhook got there first)
-				const snap: PrSnapshot = {
-					installationId: inst.id,
-					pr: key,
-					owner: r.owner,
-					repo: r.repo,
-					number,
-					headSha: p.headSha,
-					baseSha: p.baseSha,
-					baseRef: p.baseRef,
-					author: p.author,
-					authorIsBot: false,
-					draft: p.draft,
-					title: p.title,
-					body: p.body,
-				};
-				const out = await route(
-					harness,
-					`reconcile:${key}:${st ? `${st.epoch}.${st.generation}.${st.updatedAt}` : "new"}:closed`,
-					{
-						type: "closed",
-						snap,
-						merged: p.merged,
-						...(p.mergeSha ? { mergeSha: p.mergeSha } : {}),
-						...(p.defaultBranch ? { defaultBranch: p.defaultBranch } : {}),
-						...(p.cloneUrl ? { cloneUrl: p.cloneUrl } : {}),
-					},
-					settings,
-					ctx,
-					undefined,
-					{ ifNotUpdatedSince: fetchedAt },
-				);
-				await after(out);
-				if (!out.duplicate) synced++;
+				try {
+					const st = await harness.snapshot(PrStateDoc, key, ctx);
+					if (st?.closed) continue; // already closed here (a webhook got there first)
+					const snap: PrSnapshot = {
+						installationId: inst.id,
+						pr: key,
+						owner: r.owner,
+						repo: r.repo,
+						number,
+						headSha: p.headSha,
+						baseSha: p.baseSha,
+						baseRef: p.baseRef,
+						author: p.author,
+						authorIsBot: false,
+						draft: p.draft,
+						title: p.title,
+						body: p.body,
+					};
+					const out = await route(
+						harness,
+						`reconcile:${key}:${st ? `${st.epoch}.${st.generation}.${st.updatedAt}` : "new"}:closed`,
+						{
+							type: "closed",
+							snap,
+							merged: p.merged,
+							...(p.mergeSha ? { mergeSha: p.mergeSha } : {}),
+							...(p.defaultBranch ? { defaultBranch: p.defaultBranch } : {}),
+							...(p.cloneUrl ? { cloneUrl: p.cloneUrl } : {}),
+						},
+						settings,
+						ctx,
+						undefined,
+						{ ifNotUpdatedSince: fetchedAt },
+					);
+					await after(out);
+					if (!out.duplicate) synced++;
+				} catch (e: unknown) {
+					failed.push(`${key} (close): ${redactSecrets(errorMessage(e)).slice(0, 200)}`);
+				}
 			}
 			if (settings.atlasEnabled && r.defaultBranch) {
 				const fullName = `${r.owner}/${r.repo}`;

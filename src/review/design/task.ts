@@ -140,7 +140,7 @@ const searchTool = defineTool({
 						queryHits.map(async (h) => ({
 							...h,
 							via: "ck",
-							text: await blobRange(b.mirror, snap.sha, h.file, h.start, h.end),
+							text: await blobRange(b.mirror, snap.sha, h.file, h.start, h.end).catch(() => ""),
 						})),
 					);
 				}
@@ -155,6 +155,7 @@ const searchTool = defineTool({
 				const { stdout } = await run(...asTool("rg", ["--no-config", "-n", "-F", "--max-count", "5", "-e", l, "."]), {
 					cwd: b.worktree,
 					maxBuffer: 8 << 20,
+					timeout: 30_000,
 					env: toolEnv(),
 				});
 				lit.push(`"${l}":\n${stdout.split("\n").slice(0, 8).join("\n")}`);
@@ -193,8 +194,12 @@ const screenTool = defineTool({
 		const b = requireDesignBinding(api.conversationId);
 		if (b.hits.size === 0) {
 			const raw = await fs.readFile(join(b.scratch, "hits.json"), "utf8").catch(() => "{}");
-			const parsed = HitsMapSchema.safeParse(JSON.parse(raw));
-			if (parsed.success) for (const [id, hs] of Object.entries(parsed.data)) b.hits.set(id, hs);
+			try {
+				const parsed = HitsMapSchema.safeParse(JSON.parse(raw));
+				if (parsed.success) for (const [id, hs] of Object.entries(parsed.data)) b.hits.set(id, hs);
+			} catch {
+				/* corrupt scratch hits.json: treat as empty */
+			}
 		}
 		const hits = b.hits.get(args.id);
 		if (!hits)

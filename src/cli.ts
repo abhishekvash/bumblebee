@@ -58,12 +58,19 @@ async function fetchJson(
 ): Promise<{ status: number; body: unknown }> {
 	const headers = new Headers({ ...cliAtlasHeaders(), ...init.headers });
 	if (init.body && !headers.has("content-type")) headers.set("content-type", "application/json");
-	const res = await fetch(url, {
-		...(init.method !== undefined ? { method: init.method } : {}),
-		...(init.body !== undefined ? { body: init.body } : {}),
-		headers,
-		signal: AbortSignal.timeout(30_000),
-	});
+	let res: Response;
+	try {
+		res = await fetch(url, {
+			...(init.method !== undefined ? { method: init.method } : {}),
+			...(init.body !== undefined ? { body: init.body } : {}),
+			headers,
+			signal: AbortSignal.timeout(30_000),
+		});
+	} catch (e: unknown) {
+		const isTimeout = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
+		const detail = isTimeout ? "timed out after 30s" : redactSecrets(errorMessage(e));
+		throw new Error(`request to ${url} failed (${detail})`);
+	}
 	const text = await res.text();
 	let body: unknown = text;
 	try {
