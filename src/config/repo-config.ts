@@ -62,6 +62,8 @@ const DescriptionConfigSchema = z.object({
 
 const ConfidenceConfigSchema = z.object({
 	show: z.boolean().default(true),
+	/** Approve the PR when Merge Confidence is 5/5 and every auto-approval condition holds. Opt-in. */
+	autoApprove: z.boolean().default(false),
 });
 
 const RepoConfigSchema = z.object({
@@ -104,6 +106,7 @@ export type RepoConfig = {
 	};
 	readonly confidence: {
 		readonly show: boolean;
+		readonly autoApprove: boolean;
 	};
 };
 
@@ -127,6 +130,7 @@ function toRepoConfig(raw: z.infer<typeof RepoConfigSchema>): RepoConfig {
 		},
 		confidence: {
 			show: raw.confidence?.show ?? true,
+			autoApprove: raw.confidence?.autoApprove ?? false,
 		},
 	};
 }
@@ -317,6 +321,8 @@ function salvage(yaml: unknown): RepoConfig {
 		...config,
 		ai: "ai" in kept ? config.ai : false,
 		atlas: "atlas" in kept ? config.atlas : false,
+		// a broken file may have dropped humanPaths/exclude: never approve on a partly-read policy
+		confidence: { ...config.confidence, autoApprove: false },
 	};
 }
 

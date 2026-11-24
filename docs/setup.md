@@ -184,12 +184,23 @@ description:
   respectCodeowners: true  # reads .github/CODEOWNERS, CODEOWNERS, or docs/CODEOWNERS from base/default branch
 confidence:
   show: true               # show the deterministic 1–5 Merge Confidence score in the PR description & summary
+  autoApprove: false       # opt-in: approve the PR at 5/5 when every auto-approval condition holds (see below)
 ```
 
 **PR overview & Merge Confidence (1–5):**
 - Bumblebee writes only between `<!-- bb:description:start -->` and `<!-- bb:description:end -->`, leaving author-written text outside the markers untouched. GitHub's `PATCH /pulls/{number}` endpoint has no conditional `If-Match`/ETag check, so Bumblebee re-reads the live PR body immediately before patching and skips no-op updates, though a concurrent manual edit in the brief window between that read and write could still race.
 - For stacked PRs, config and `CODEOWNERS` are read from the repo's default branch (not the parent PR's branch) for trust-boundary safety.
 - Confidence bands are deterministic: `5/5` (nothing open above low + full coverage), `4/5` (medium issues open), `3/5` (high open, or capped at `3/5` when not fully AI-reviewed), `2/5` (open critical or ≥2 highs), `1/5` (merge gate failed or severe multi-critical/high issues). Open findings touched or resolved on later pushes are rechecked by Opus automatically.
+
+**Auto-approval (`confidence.autoApprove`, off by default):** Bumblebee submits an APPROVE review on the head commit only when all of these hold:
+- Merge Confidence is `5/5`, the merge gate is `success` (not neutral/paused), and AI review coverage is full.
+- No human-review trigger is unmet: built-in policy paths and `humanPaths` always block it (even with `description.humanReview: false`). A `CODEOWNERS` trigger is met once an individually listed owner with write access (not the author, not a team or email) has approved the same head commit.
+- The PR is open, not a draft, from a branch in the same repository (not a fork), and authored by a non-bot user with write access.
+- Every file the PR touches was AI-reviewed: any generated, lock, build, or `exclude`d file anywhere in the PR blocks auto-approval (checked over the whole PR, also on incremental pushes; a rename counts as touching both paths).
+- Every focused check completed, the base-branch config loaded without errors (a broken config always turns auto-approval off), and no reviewer has an outstanding "changes requested" review.
+- A writer's waiver of a blocking finding counts as cleared, so a waived PR can still be auto-approved.
+
+A new review starts by withdrawing any Bumblebee approval of an earlier commit, a failed review withdraws it, and disabling Bumblebee for the repo withdraws it. On every later review where any condition fails (including a lower score, a new push, or the repo turning the option off), Bumblebee dismisses its own standing approval. Approval is re-checked against the live head right before it is submitted. A "no findings" result is AI output over PR content the author controls, so treat auto-approval as a convenience for low-risk repos, not a substitute for required human review. Also enable **Dismiss stale pull request approvals when new commits are pushed** in branch protection, so an approval never outlives its commit if a later review fails before publishing. Before relying on it, confirm on a test repo that the App's approval counts toward your required reviews and that the App can dismiss its own reviews with `Pull requests: write`.
 
 Scope: general lint and type checking belong to the repo's own CI, not to Bumblebee. Bumblebee only runs analysis
 whose findings need triage and noise control: secrets, vulnerable dependencies, curated security rules (blocking),

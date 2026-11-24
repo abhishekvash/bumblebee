@@ -21,7 +21,7 @@ import {
 	stripDescriptionBlock,
 	SUMMARY_MARKER,
 } from "../review/markers.ts";
-import type { CheckConclusion, GitHubPort, ReviewComment } from "./client.ts";
+import type { CheckConclusion, GitHubPort, PullInfo, ReviewComment } from "./client.ts";
 
 type Commit = <T>(change: (tx: Tx) => T | Promise<T>, context: Context) => Promise<T>;
 type Snapshot = (key: string) => Promise<Readonly<Outbox> | undefined>;
@@ -245,6 +245,81 @@ export class Publisher {
 	}
 
 	/**
+	 * Make Bumblebee's own approval match `approve`: approve `headSha` once (no-op when this head is already approved),
+	 * or dismiss every standing Bumblebee approval (`onlyStale`: only those on another commit). Check-then-act, and
+	 * an approval this run already posted (found by its run marker, in any state) is never posted again after a crash,
+	 * so a maintainer's dismissal of it sticks.
+	 */
+	async syncApproval(
+		approve: boolean,
+		headSha: string,
+		body: string,
+		opts: { expectedBaseRef?: string; onlyStale?: boolean } = {},
+	): Promise<{
+		action: "approved" | "already_approved" | "head_moved" | "dismissed" | "none" | "unsupported";
+		dismissed: number;
+	}> {
+		body = redactSecrets(body).slice(0, 1000);
+		const marker = runMarker(this.#runId);
+		const kind = approve ? "approve" : opts.onlyStale ? "stale" : "withdraw";
+		return this.#intent(
+			`approval.${kind}.${headSha}`,
+			async () => {
+				if (!approve) return undefined; // withdrawal re-runs: it is check-then-act
+				const ours = (await this.#gh.listReviews(this.#owner, this.#repo, this.#number)).some(
+					(r) => isBot(r.user, this.#botLogin) && r.body.includes(marker),
+				);
+				return ours ? { action: "approved" as const, dismissed: 0 } : undefined;
+			},
+			async () => {
+				if (!approve) {
+					const dismissed = await withdrawApprovals(this.#gh, this.#owner, this.#repo, this.#number, {
+						botLogin: this.#botLogin,
+						message: body,
+						fence: () => this.#fence(),
+						...(opts.onlyStale ? { keepCommit: headSha } : {}),
+					});
+					return dismissed === null
+						? { action: "unsupported" as const, dismissed: 0 }
+						: { action: dismissed > 0 ? ("dismissed" as const) : ("none" as const), dismissed };
+				}
+				const mine = (await this.#gh.listReviews(this.#owner, this.#repo, this.#number)).filter(
+					(r) => isBot(r.user, this.#botLogin) && r.state === "APPROVED",
+				);
+				if (mine.some((r) => r.commitId === headSha)) return { action: "already_approved" as const, dismissed: 0 };
+				if (!this.#gh.approvePull) return { action: "unsupported" as const, dismissed: 0 };
+				// a push (or retarget) since the decision: approving the old commit would still count under branch protection
+				const moved = (live: PullInfo) =>
+					live.headSha !== headSha ||
+					live.state !== "open" ||
+					live.draft ||
+					live.fork !== false ||
+					(opts.expectedBaseRef !== undefined && live.baseRef !== opts.expectedBaseRef);
+				if (moved(await this.#gh.pull(this.#owner, this.#repo, this.#number)))
+					return { action: "head_moved" as const, dismissed: 0 };
+				this.#fence();
+				const { id } = await this.#gh.approvePull(this.#owner, this.#repo, this.#number, {
+					commitId: headSha,
+					body: `${body}\n${marker}`,
+				});
+				// GitHub accepts an approval of a commit that is no longer the head, and a push that raced the call won't
+				// dismiss it (it predates the approval): undo it
+				if (moved(await this.#gh.pull(this.#owner, this.#repo, this.#number)) && this.#gh.dismissReview) {
+					await this.#gh.dismissReview(
+						this.#owner,
+						this.#repo,
+						this.#number,
+						id,
+						"Bumblebee withdrew this approval: the PR changed while it was being submitted.",
+					);
+					return { action: "head_moved" as const, dismissed: 1 };
+				}
+				return { action: "approved" as const, dismissed: 0 };
+			},
+		);
+	}
+
+	/**
 	 * Post inline comments in chunks of ≤50 per review. A 422 (unresolvable anchor) rejects a whole review, so the
 	 * chunk is bisected: good comments post, bad ones are returned for the summary. Reconciles by fp marker.
 	 */
@@ -419,4 +494,40 @@ function isAnchorError(e: unknown): boolean {
 	const dataMsg = typeof data?.message === "string" ? data.message : "";
 	const text = `${errorMessage(e)} ${dataMsg} ${JSON.stringify(data?.errors ?? "")}`;
 	return /\b(line|start_line|path|position|hunk|side|diff)\b/i.test(text);
+}
+
+const isBot = (user: string, botLogin: string) => user.toLowerCase() === botLogin.toLowerCase();
+
+/**
+ * Dismiss Bumblebee's standing approvals (all, or all but those on `keepCommit`). Returns how many were dismissed, or
+ * `null` when the port can't dismiss. A 422 counts as done only when the review really is no longer an approval.
+ * Shared by the publisher and failure paths that have no outbox.
+ */
+export async function withdrawApprovals(
+	gh: GitHubPort,
+	owner: string,
+	repo: string,
+	number: number,
+	a: { botLogin: string; message: string; fence?: () => void; keepCommit?: string },
+): Promise<number | null> {
+	const standing = async () =>
+		(await gh.listReviews(owner, repo, number)).filter(
+			(r) => isBot(r.user, a.botLogin) && r.state === "APPROVED" && r.commitId !== a.keepCommit,
+		);
+	const mine = await standing();
+	if (mine.length === 0) return 0;
+	if (!gh.dismissReview) return null;
+	const message = redactSecrets(a.message).slice(0, 1000);
+	let dismissed = 0;
+	for (const r of mine) {
+		a.fence?.();
+		try {
+			await gh.dismissReview(owner, repo, number, r.id, message);
+			dismissed++;
+		} catch (e: unknown) {
+			if (httpStatus(e) !== 422) throw e;
+			if ((await standing()).some((x) => x.id === r.id)) throw e; // a 422 that left the approval standing
+		}
+	}
+	return dismissed;
 }

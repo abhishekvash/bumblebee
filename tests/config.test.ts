@@ -127,6 +127,7 @@ describe("config/repo-config", () => {
 		assert.equal(loaded.config.scanners.opengrep, false);
 		assert.equal(loaded.config.description.enabled, true);
 		assert.equal(loaded.config.confidence.show, true);
+		assert.equal(loaded.config.confidence.autoApprove, false);
 		assert.ok(loaded.configErrors.some((e) => e.includes("unknownTopKey")));
 		assert.ok(loaded.configErrors.some((e) => e.includes("madeUpScanner")));
 	});
@@ -181,7 +182,7 @@ describe("config/repo-config", () => {
 			// M-A: typo/invalid subfield inside `description` must not clobber explicit `enabled: false` via salvage
 			await fs.writeFile(
 				path.join(tmp, ".bumblebee", "config.yml"),
-				'description:\n  enabled: false\n  humanPaths: "**/auth/**"\n',
+				'description:\n  enabled: false\n  humanPaths: "**/auth/**"\nconfidence:\n  autoApprove: true\n',
 			);
 			await git(["add", ".bumblebee/config.yml"]);
 			await git(["commit", "-q", "-m", "partially invalid description config"]);
@@ -190,6 +191,7 @@ describe("config/repo-config", () => {
 			const salvagedLoaded = await loadBaseConfig(tmp, sha3.trim());
 			assert.equal(salvagedLoaded.config.description.enabled, false);
 			assert.equal(salvagedLoaded.config.atlas, false, "salvaged config must fail closed on atlas");
+			assert.equal(salvagedLoaded.config.confidence.autoApprove, false, "salvaged config must fail closed on approval");
 			assert.ok(salvagedLoaded.configErrors.some((e) => e.includes("description.humanPaths")));
 
 			// Explicit atlas: false opts repo out

@@ -52,6 +52,17 @@ export type PullInfo = {
 	defaultBranch?: string;
 	/** The PR's current label names (absent when the source doesn't report them). */
 	labels?: string[];
+	/** The head branch lives in another repository (or its repository was deleted). Absent when unknown. */
+	fork?: boolean;
+};
+
+/** One submitted review: GitHub's `state` and the commit it was submitted against. */
+export type ReviewInfo = {
+	id: number;
+	body: string;
+	user: string;
+	state?: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | "DISMISSED" | "PENDING";
+	commitId?: string | null;
 };
 
 export type Thread = {
@@ -82,7 +93,16 @@ export interface GitHubPort {
 		repo: string,
 		number: number,
 	): Promise<{ id: number; body: string; user: string; inReplyTo: number | null; path: string; line: number | null }[]>;
-	listReviews(owner: string, repo: string, number: number): Promise<{ id: number; body: string; user: string }[]>;
+	listReviews(owner: string, repo: string, number: number): Promise<ReviewInfo[]>;
+	/** Submit an APPROVE review on `commitId`. Optional: ports without it never auto-approve. */
+	approvePull?(
+		owner: string,
+		repo: string,
+		number: number,
+		args: { commitId: string; body: string },
+	): Promise<{ id: number }>;
+	/** Dismiss a review (used to withdraw Bumblebee's own approval). */
+	dismissReview?(owner: string, repo: string, number: number, reviewId: number, message: string): Promise<void>;
 	replyToComment(owner: string, repo: string, number: number, commentId: number, body: string): Promise<{ id: number }>;
 	listIssueComments(owner: string, repo: string, number: number): Promise<{ id: number; body: string; user: string }[]>;
 	createIssueComment(owner: string, repo: string, number: number, body: string): Promise<{ id: number }>;
@@ -130,6 +150,14 @@ export interface GitHubPort {
 		name: string,
 	): Promise<{ id: number; status: string } | undefined>;
 }
+
+const REVIEW_STATES: ReadonlySet<string> = new Set([
+	"APPROVED",
+	"CHANGES_REQUESTED",
+	"COMMENTED",
+	"DISMISSED",
+	"PENDING",
+]);
 
 const VALID_PERMS: ReadonlySet<string> = new Set<RepoPermission>([
 	"admin",
@@ -234,7 +262,29 @@ export class OctokitPort implements GitHubPort {
 			pull_number: number,
 			per_page: 100,
 		});
-		return all.map((r) => ({ id: Number(r.id), body: r.body ?? "", user: r.user?.login ?? "" }));
+		return all.map((r): ReviewInfo => ({
+			id: Number(r.id),
+			body: r.body ?? "",
+			user: r.user?.login ?? "",
+			...(REVIEW_STATES.has(r.state) ? { state: r.state as NonNullable<ReviewInfo["state"]> } : {}),
+			commitId: r.commit_id ?? null,
+		}));
+	}
+
+	async approvePull(owner: string, repo: string, number: number, args: { commitId: string; body: string }) {
+		const { data } = await this.#octo.rest.pulls.createReview({
+			owner,
+			repo,
+			pull_number: number,
+			commit_id: args.commitId,
+			event: "APPROVE",
+			body: args.body,
+		});
+		return { id: Number(data.id) };
+	}
+
+	async dismissReview(owner: string, repo: string, number: number, reviewId: number, message: string) {
+		await this.#octo.rest.pulls.dismissReview({ owner, repo, pull_number: number, review_id: reviewId, message });
 	}
 
 	async replyToComment(owner: string, repo: string, number: number, commentId: number, body: string) {
@@ -406,11 +456,11 @@ export type OctokitPullLike = {
 	readonly merged_at?: string | null;
 	readonly merge_commit_sha?: string | null;
 	readonly draft?: boolean;
-	readonly head: { readonly sha: string; readonly ref: string };
+	readonly head: { readonly sha: string; readonly ref: string; readonly repo?: { readonly full_name: string } | null };
 	readonly base: {
 		readonly sha: string;
 		readonly ref: string;
-		readonly repo: { readonly clone_url: string; readonly default_branch?: string };
+		readonly repo: { readonly clone_url: string; readonly default_branch?: string; readonly full_name?: string };
 	};
 	readonly user?: { readonly login?: string; readonly type?: string } | null;
 	readonly title?: string | null;
@@ -439,6 +489,10 @@ export function toPull(p: OctokitPullLike): PullInfo {
 			? {
 					labels: p.labels.map((l) => l.name).filter((n): n is string => typeof n === "string"),
 				}
+			: {}),
+		// a deleted head repository (`head.repo: null`) counts as a fork: its origin can't be shown to be the base repo
+		...(p.base.repo.full_name !== undefined && p.head.repo !== undefined
+			? { fork: p.head.repo === null || p.head.repo.full_name !== p.base.repo.full_name }
 			: {}),
 	};
 }

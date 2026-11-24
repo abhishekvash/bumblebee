@@ -10,7 +10,7 @@ Bumblebee combines deterministic security scanners with a multi-stage AI review 
 
 - **Multi-stage AI review funnel** — Parallel reviewers (Multi model reviews precision review, codebase design review, per-repo focused checks) feed an evidence-backed Opus verifier and consolidator. Incremental pushes review only changed deltas and automatically recheck open findings.
 - **Fail-closed security gate** — Blocks merges on new secrets (`betterleaks`), new high/critical or malicious dependency vulnerabilities (`osv-scanner` offline DB), curated high-precision security rules (`opengrep`), and repo-defined blocking `ast-grep` rules. Advisory workflow security (`zizmor`) and opt-in `actionlint` run alongside.
-- **PR overview & Merge Confidence (1–5)** — Maintains a bounded overview block inside the PR description (optional Mermaid diagram, `CODEOWNERS` and high-risk path callouts) and a deterministic 1–5 Merge Confidence score.
+- **PR overview & Merge Confidence (1–5)** — Maintains a bounded overview block inside the PR description (optional Mermaid diagram, `CODEOWNERS` and high-risk path callouts) and a deterministic 1–5 Merge Confidence score, with opt-in auto-approval at 5/5.
 - **Interactive PR workflow** — Responds to `@bumblebee` commands and replies in review threads, supports false-positive suppression, non-author waivers, and proposes accepted lessons via a rolling `bumblebee/learnings` PR.
 - **Privilege-separated & crash-resilient** — Everything that touches PR content runs as an unprivileged `bbtool` user isolated from secrets and state; every review phase checkpoints to SQLite via `pi-durable`.
 - **Atlas (optional, off by default)** — Cross-repo living product map (`features/*.md` + `glossary.yml`) updated on default-branch merges and served to coding agents over a Streamable HTTP MCP server (`:8008/mcp`).
@@ -56,6 +56,7 @@ flowchart TD
 
 - **Base-branch policy** — `.bumblebee/`, `CODEOWNERS`, and scanner configs are always read from the target branch tip (or default branch for stacked PRs), never the PR head.
 - **Isolated tool user (`bbtool`)** — Scanners, OCR, `ast-grep`, `rg`, and `jev.py` run as uid `10002` via the setuid helper `/usr/local/bin/bb-runas`. Startup fails closed if `bbtool` can read secrets, auth tokens, SQLite, or the GitHub App key.
+- **Auto-approval is opt-in** — `confidence.autoApprove` (base-branch config) approves only 5/5, fully-covered, same-repo PRs by writers with no unmet human-review triggers, and withdraws the approval when a later review falls short. The score is AI output over author-controlled content, so keep humans as required reviewers on sensitive repos.
 - **No bypasses on secrets** — `exclude` globs skip AI review and other scanners for vendored/generated code, but `betterleaks` always scans the full commit range.
 - **Network separation** — Public ingress exposes only `POST /webhooks` on port `3000`. `/healthz`, Unix admin sockets, and Atlas MCP (`:8008`, intended for Tailscale Serve or Cloudflare Access) stay off public ingress.
 

@@ -24,6 +24,11 @@ export async function changedPathsOf(mirror: string, from: string, to: string): 
 	const out = await git(mirror, ["diff", "--no-ext-diff", "-z", "--name-status", "-M", `${from}..${to}`]);
 	return namesFromNameStatusZ(out);
 }
+/** Every path the PR touches, including the old path of a rename or copy (moving a protected file is touching it). */
+export async function touchedPathsOf(mirror: string, from: string, to: string): Promise<string[]> {
+	const out = await git(mirror, ["diff", "--no-ext-diff", "-z", "--name-only", "--no-renames", `${from}..${to}`]);
+	return [...new Set(out.split("\0").filter(Boolean))];
+}
 export function namesFromNameStatusZ(out: string): string[] {
 	const parts = out.split("\0");
 	const paths: string[] = [];

@@ -17,14 +17,20 @@ import { type PrKey, parsePrKey } from "../../core/pr-key.ts";
 import { redactSecrets } from "../../core/redact.ts";
 import { isAncestor, prDiff, showFile } from "../../git/workspace.ts";
 import { AnchorMap, toReviewComment } from "../../github/diff.ts";
-import { checkExternalId, outboxKey, Publisher } from "../../github/outbox.ts";
+import { checkExternalId, outboxKey, Publisher, withdrawApprovals } from "../../github/outbox.ts";
 import { graphFor } from "../../index/imports.ts";
 import { limitTask, unlimitTask } from "../../models/task-limit.ts";
 import { type Aggregated, aggregate, type CommentGroup } from "../../review/aggregate.ts";
-import { fileWeights } from "../../review/areas.ts";
+import { type ApprovalDecision, decideApproval } from "../../review/approval.ts";
+import { fileWeights, generatedByHeader, isSkippable } from "../../review/areas.ts";
 import type { ChecksOutcome } from "../../review/checks.ts";
-import { parseCodeowners } from "../../review/codeowners.ts";
-import { type ConfidenceCoverage, deterministicHumanReview, scoreConfidence } from "../../review/confidence.ts";
+import { type CodeownerRule, parseCodeowners } from "../../review/codeowners.ts";
+import {
+	type ConfidenceCoverage,
+	type ConfidenceResult,
+	deterministicHumanReview,
+	scoreConfidence,
+} from "../../review/confidence.ts";
 import { type Coverage, planCoverage } from "../../review/coverage.ts";
 import { chooseDescribeMode, type DescribeOutcome, describeBranch, pruneOverviewPaths } from "../../review/describe.ts";
 import { type DesignOutcome, runDesignCheck } from "../../review/design/task.ts";
@@ -50,6 +56,7 @@ import {
 	runChecks,
 	scan,
 	scratchFor,
+	touchedPathsOf,
 } from "../../review/pipeline.ts";
 import { estimate, planSettings } from "../../review/plan.ts";
 import { type RecheckOutcome, recheckOpenFindings, selectRecheckCandidates } from "../../review/recheck.ts";
@@ -319,6 +326,16 @@ function guarded<P extends Phase>(
 									);
 								});
 					}
+					// a failed review vouches for nothing: withdraw any standing Bumblebee approval (best effort)
+					await withdrawApprovals(gh, owner, repo, number, {
+						botLogin: s.botLogin,
+						message: `Bumblebee withdrew its auto-approval: the review of \`${task.input.headSha.slice(0, 7)}\` failed.`,
+					}).catch((err: unknown) => {
+						s.log.error(
+							{ pr: task.input.pr, phase, err: serializeError(err) },
+							"auto-approval withdrawal failed after review failure: a Bumblebee approval may still stand",
+						);
+					});
 					// the worktree path is deterministic: remove it even when `prepared` was never saved
 					const name = `pr${number}-g${task.input.generation}`;
 					await s.workspace
@@ -414,6 +431,15 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 						`Bumblebee is reviewing \`${input.headSha.slice(0, 7)}\`.`,
 					)
 				: null;
+			// an approval of an earlier commit (or of this one, when Bumblebee is now disabled here) must not stand through
+			// a review that may take a while: withdraw it now, and approve again at publish if this head qualifies
+			await syncApprovalSafely(pub, s.log, runtime.signal, input, {
+				approve: false,
+				onlyStale: prepared.base.config.enabled,
+				body: prepared.base.config.enabled
+					? `Bumblebee withdrew its auto-approval: new commits (\`${input.headSha.slice(0, 7)}\`) are under review.`
+					: "Bumblebee withdrew its auto-approval: Bumblebee is disabled for this repository.",
+			});
 			if (!prepared.base.config.enabled) {
 				try {
 					await pub.upsertDescription("", `disabled.${input.generation}`, { expectedHeadSha: input.headSha });
@@ -901,6 +927,22 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				codeownerRules,
 			});
 
+			const autoApproveOn = p.base.config.confidence.autoApprove;
+			const approval = await autoApproval(gh, s.log, runtime.signal, {
+				owner,
+				repo,
+				number,
+				enabled: autoApproveOn,
+				gate,
+				confidence,
+				prepared: p,
+				codeownerRules,
+				failedChecks: w.checks?.failed ?? [],
+				headSha: input.headSha,
+				authorIsBot: !!st?.authorIsBot,
+				botLogin: s.botLogin,
+			});
+
 			const reviewedShas = [...(st?.lastReviewedSha ? [st.lastReviewedSha] : []), input.headSha];
 			const tokens = (w.ai?.tokens ?? 0) + (w.checks?.tokens ?? 0);
 			const usd = (w.ai?.usd ?? 0) + (w.checks?.usd ?? 0);
@@ -950,6 +992,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				...(fsum ? { funnel: fsum } : {}),
 				confidence,
 				showConfidence: p.base.config.confidence.show,
+				...(autoApproveOn ? { autoApprove: approval } : {}),
 				humanTriggers,
 				...(w.recheck
 					? {
@@ -1054,6 +1097,17 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					"PR description update failed (non-blocking)",
 				);
 			}
+
+			// Auto-approval AFTER the Check Run and description, non-fatal like the description. Runs even when the repo
+			// has it off, so turning it off (or any later ineligible run) withdraws a standing Bumblebee approval.
+			if (!(await superseded(runtime, input, context)))
+				await syncApprovalSafely(pub, s.log, runtime.signal, input, {
+					approve: approval.approve,
+					expectedBaseRef: input.baseRef,
+					body: approval.approve
+						? `Auto-approved by Bumblebee: Merge Confidence 5/5 on \`${input.headSha.slice(0, 7)}\` with full AI review coverage, a passing merge gate, and no unmet human-review triggers.`
+						: `Bumblebee withdrew its auto-approval at \`${input.headSha.slice(0, 7)}\`: ${approval.reasons.join("; ")}.`,
+				});
 
 			await runtime.commit(async (tx: Tx) => {
 				// merge into the CURRENT ledger: a waiver/suppression recorded by a reply while we were publishing
@@ -1255,6 +1309,119 @@ function astGrepBin(): string {
 }
 
 const WRITE_PERMS = new Set(["admin", "maintain", "write"]);
+
+/**
+ * Decide auto-approval from fresh GitHub state (PR head/draft/fork, author permission, current reviews) and the whole
+ * PR's paths (an incremental review only plans the delta; rename sources count as touched). Any read failure decides
+ * "don't approve", so the caller withdraws rather than approves on missing data.
+ */
+async function autoApproval(
+	gh: ReturnType<ReturnType<typeof services>["github"]>,
+	log: ReturnType<typeof services>["log"],
+	signal: AbortSignal,
+	a: {
+		owner: string;
+		repo: string;
+		number: number;
+		enabled: boolean;
+		gate: GateResult;
+		confidence: ConfidenceResult;
+		prepared: Prepared;
+		codeownerRules: readonly CodeownerRule[];
+		failedChecks: readonly string[];
+		headSha: string;
+		authorIsBot: boolean;
+		botLogin: string;
+	},
+): Promise<ApprovalDecision> {
+	if (!a.enabled) return { approve: false, reasons: ["auto-approval is off for this repo"] };
+	try {
+		const p = a.prepared;
+		const cfg = p.base.config;
+		const touched = await touchedPathsOf(p.mirror, p.mergeBase, a.headSha);
+		const generated = await generatedByHeader(p.mirror, a.headSha, await fileWeights(p.mirror, p.mergeBase, a.headSha));
+		const unreviewedPaths = [
+			...new Set([
+				...p.plan.skipped,
+				...p.plan.excluded,
+				...touched.filter((f) => isSkippable(f, (x) => matchesAny(x, cfg.exclude)) || generated.has(f)),
+			]),
+		];
+		const humanTriggers = deterministicHumanReview({
+			changedPaths: touched,
+			coverage: a.confidence.coverage,
+			humanPaths: cfg.description.humanPaths,
+			respectCodeowners: cfg.description.respectCodeowners,
+			codeownerRules: a.codeownerRules,
+		});
+		const [pull, reviews] = await Promise.all([
+			gh.pull(a.owner, a.repo, a.number),
+			gh.listReviews(a.owner, a.repo, a.number),
+		]);
+		const reviewers = [...new Set(reviews.filter((r) => r.state === "APPROVED").map((r) => r.user.toLowerCase()))];
+		const [perm, ...reviewerPerms] = await Promise.all([
+			pull.author ? gh.permission(a.owner, a.repo, pull.author) : Promise.resolve("none" as const),
+			...reviewers.map((u) => gh.permission(a.owner, a.repo, u).catch(() => "none" as const)),
+		]);
+		return decideApproval({
+			enabled: true,
+			gate: a.gate,
+			confidence: a.confidence,
+			humanTriggers,
+			unreviewedPaths,
+			failedChecks: a.failedChecks,
+			configErrors: p.base.configErrors,
+			pull,
+			headSha: a.headSha,
+			authorIsBot: a.authorIsBot,
+			authorCanWrite: WRITE_PERMS.has(perm),
+			botLogin: a.botLogin,
+			reviews,
+			reviewerWriters: new Set(reviewers.filter((_, i) => WRITE_PERMS.has(reviewerPerms[i] ?? "none"))),
+		});
+	} catch (e: unknown) {
+		if (signal.aborted) throw e;
+		log.warn({ err: redactSecrets(errorMessage(e)) }, "auto-approval: couldn't read PR state");
+		return { approve: false, reasons: ["couldn't read PR state from GitHub"] };
+	}
+}
+
+/**
+ * Sync Bumblebee's approval without failing the review: a failed approval is a warning, but a failed WITHDRAWAL leaves
+ * an approval standing on a PR that no longer qualifies, so it is logged as an error and reported to Sentry.
+ */
+async function syncApprovalSafely(
+	pub: Publisher,
+	log: ReturnType<typeof services>["log"],
+	signal: AbortSignal,
+	input: ReviewInput,
+	a: { approve: boolean; body: string; onlyStale?: boolean; expectedBaseRef?: string },
+): Promise<void> {
+	const loud = (detail: unknown) => {
+		const msg = "auto-approval withdrawal failed: a Bumblebee approval may still stand";
+		log.error({ pr: input.pr, headSha: input.headSha, err: redactSecrets(errorMessage(detail)) }, msg);
+		captureError(toError(detail), {
+			component: "task.review",
+			level: "error",
+			tags: { phase: "approval" },
+			extra: { pr: input.pr },
+		});
+	};
+	try {
+		const r = await pub.syncApproval(a.approve, input.headSha, a.body, {
+			...(a.onlyStale ? { onlyStale: true } : {}),
+			...(a.expectedBaseRef !== undefined ? { expectedBaseRef: a.expectedBaseRef } : {}),
+		});
+		if (r.action === "unsupported" && !a.approve) loud("the GitHub port can't dismiss reviews");
+		else if (r.action !== "none" && r.action !== "already_approved")
+			log.info({ pr: input.pr, headSha: input.headSha, ...r }, "auto-approval synced");
+	} catch (e: unknown) {
+		if (signal.aborted) throw e;
+		if (a.approve)
+			log.warn({ pr: input.pr, err: redactSecrets(errorMessage(e)) }, "auto-approval failed (non-blocking)");
+		else loud(e);
+	}
+}
 async function resolveWriters(
 	gh: ReturnType<ReturnType<typeof services>["github"]>,
 	owner: string,

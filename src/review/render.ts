@@ -9,6 +9,7 @@ import type { LedgerEntry, StoredOverview } from "../durable/docs.ts";
 import { POLICY_VERSION } from "../scanners/policy.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import type { CommentGroup } from "./aggregate.ts";
+import type { ApprovalDecision } from "./approval.ts";
 import type { ConfidenceBand, ConfidenceResult, HumanReviewTrigger } from "./confidence.ts";
 import type { GateResult } from "./gate.ts";
 import {
@@ -173,6 +174,8 @@ export type SummaryInput = {
 	funnel?: FunnelSummary;
 	confidence?: ConfidenceResult;
 	showConfidence?: boolean;
+	/** Present only when the repo enabled `confidence.autoApprove`. */
+	autoApprove?: ApprovalDecision;
 	humanTriggers?: readonly HumanReviewTrigger[];
 	recheck?: { checked: number; fixed: number; stillOpen: number; status?: string; detail?: string };
 	describe?: { status: string; mode?: string; detail?: string };
@@ -427,6 +430,13 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	if (s.confidence && s.showConfidence !== false) {
 		head.push(
 			`**Merge confidence: ${CONF_ICON[s.confidence.band]} ${s.confidence.band}/5** — ${clean(s.confidence.headline)}. ${clean(s.confidence.reason)}`,
+		);
+	}
+	if (s.autoApprove) {
+		head.push(
+			s.autoApprove.approve
+				? "**Auto-approval: ✅ eligible** — 5/5 with full coverage, a passing gate, and no unmet human-review triggers."
+				: `**Auto-approval: not eligible** — ${clean(s.autoApprove.reasons.join("; "))}.`,
 		);
 	}
 	head.push(`<sub>head \`${s.headSha.slice(0, 7)}\` · policy \`${POLICY_VERSION}\`</sub>`);

@@ -293,6 +293,8 @@ export type HumanReviewTrigger = {
 	readonly label: string;
 	readonly paths: readonly string[];
 	readonly detail?: string;
+	/** `codeowners` triggers only: the raw owners (`@user`, `@org/team`, or email) of these paths. */
+	readonly owners?: readonly string[];
 };
 
 /**
@@ -352,6 +354,7 @@ export function deterministicHumanReview(input: {
 				// Wrap owners in backticks so PR body edits never notify or ping users/teams.
 				label: `Code owners (${owners.map((o) => `\`${o}\``).join(", ")})`,
 				paths,
+				owners,
 			});
 		}
 	}

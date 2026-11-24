@@ -13,7 +13,7 @@ import { LedgerDoc, OverviewDoc, PrStateDoc, SlotsDoc } from "../src/durable/doc
 import { openHarness } from "../src/durable/harness.ts";
 import { route } from "../src/durable/router.ts";
 import { Workspace } from "../src/git/workspace.ts";
-import type { GitHubPort, PullInfo } from "../src/github/client.ts";
+import type { GitHubPort, PullInfo, ReviewInfo } from "../src/github/client.ts";
 import { buildRoles } from "../src/models/index.ts";
 import { setServices } from "../src/runtime.ts";
 
@@ -212,6 +212,198 @@ describe("ReviewTask end-to-end publish lifecycle (fake GitHubPort)", () => {
 			// Ledger doc exists with no findings
 			const ledger = await h.snapshot(LedgerDoc, PR, ctx);
 			assert.deepEqual(ledger?.entries, {});
+		},
+	);
+
+	it(
+		"auto-approval opt-in: an ineligible run dismisses a standing Bumblebee approval and reports why",
+		{
+			timeout: 30_000,
+		},
+		async () => {
+			const root = mkdtempSync(join(tmpdir(), "bb-pub-approve-"));
+			const repoDir = join(root, "origin");
+			const dataDir = join(root, "data");
+			const toolsDir = join(root, "bin");
+			mkdirSync(toolsDir, { recursive: true });
+			// Deterministic stub betterleaks (writes empty JSON report, exits 0); osv/opengrep don't apply to a .txt PR.
+			const stubBetterleaks = join(toolsDir, "betterleaks");
+			writeFileSync(
+				stubBetterleaks,
+				'#!/bin/sh\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = "--report-path" ]; then printf "[]" > "$2"; break; fi\n  shift\ndone\nexit 0\n',
+			);
+			chmodSync(stubBetterleaks, 0o755);
+			const git = (...args: string[]) =>
+				execFileSync("git", ["-C", repoDir, ...args], {
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "ignore"],
+					env: {
+						...process.env,
+						GIT_AUTHOR_NAME: "Test",
+						GIT_AUTHOR_EMAIL: "test@example.com",
+						GIT_COMMITTER_NAME: "Test",
+						GIT_COMMITTER_EMAIL: "test@example.com",
+					},
+				}).trim();
+
+			execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "ignore" });
+			writeFileSync(join(repoDir, "README.md"), "# demo\n");
+			mkdirSync(join(repoDir, ".bumblebee"));
+			writeFileSync(join(repoDir, ".bumblebee", "config.yml"), "confidence:\n  autoApprove: true\n");
+			git("add", ".");
+			git("commit", "-m", "init");
+			const baseSha = git("rev-parse", "HEAD");
+
+			git("checkout", "-b", "feat");
+			writeFileSync(join(repoDir, "notes.txt"), "hello world\n");
+			git("add", ".");
+			git("commit", "-m", "add notes");
+			const headSha = git("rev-parse", "HEAD");
+			git("update-ref", "refs/pull/1/head", headSha);
+			git("checkout", "main");
+
+			const createdChecks: unknown[] = [];
+			const updatedChecks: { conclusion?: string; title?: string }[] = [];
+			const summaries: string[] = [];
+			const pullBodies: string[] = [];
+			let pullBody = "Just a text file";
+			let nextId = 100;
+			const approved: string[] = [];
+			const dismissed: number[] = [];
+			const reviews: ReviewInfo[] = [
+				{ id: 7, body: "", user: "bumblebee[bot]", state: "APPROVED", commitId: "an-older-head" },
+				{ id: 8, body: "", user: "carol", state: "APPROVED", commitId: "an-older-head" },
+			];
+
+			const pull: PullInfo = {
+				number: 1,
+				state: "open",
+				merged: false,
+				draft: false,
+				headSha,
+				headRef: "feat",
+				baseSha,
+				baseRef: "main",
+				author: "dependabot[bot]",
+				authorType: "Bot",
+				title: "Add notes",
+				body: pullBody,
+				cloneUrl: repoDir,
+				defaultBranch: "main",
+			};
+
+			const gh: GitHubPort = {
+				token: async () => "",
+				pull: async () => ({ ...pull, body: pullBody }),
+				listOpenPulls: async () => [{ ...pull, body: pullBody }],
+				permission: async () => "write",
+				createReview: async () => ({ id: nextId++ }),
+				listReviewComments: async () => [],
+				listReviews: async () => reviews,
+				approvePull: async (_o, _r, _n, a) => {
+					approved.push(a.commitId);
+					return { id: nextId++ };
+				},
+				dismissReview: async (_o, _r, _n, id) => {
+					dismissed.push(id);
+					const r = reviews.find((x) => x.id === id);
+					if (r) r.state = "DISMISSED";
+				},
+				replyToComment: async () => ({ id: nextId++ }),
+				listIssueComments: async () => summaries.map((body, i) => ({ id: 500 + i, body, user: "bumblebee[bot]" })),
+				createIssueComment: async (_o, _r, _n, body) => {
+					summaries.push(body);
+					return { id: 500 + summaries.length - 1 };
+				},
+				updateIssueComment: async (_o, _r, id, body) => {
+					summaries[id - 500] = body;
+				},
+				updatePullBody: async (_o, _r, _n, body) => {
+					pullBodies.push(body);
+					pullBody = body;
+				},
+				addReaction: async () => undefined,
+				reviewThreads: async () => [],
+				resolveThread: async () => true,
+				createCheckRun: async (_o, _r, a) => {
+					createdChecks.push(a);
+					return { id: nextId++ };
+				},
+				updateCheckRun: async (_o, _r, _id, a) => {
+					updatedChecks.push(a);
+				},
+				findCheckRun: async () => undefined,
+			};
+
+			const config = loadConfig({ BB_DATA_DIR: dataDir, BB_DEBOUNCE_MS: "0" });
+			const settings = { maxReviews: 1, paused: false, debounceMs: 0 };
+			const silentLog = pino({ level: "silent" });
+			setServices({
+				config,
+				log: silentLog,
+				models: createModels(),
+				roles: buildRoles(config.models),
+				admission: {} as never,
+				workspace: new Workspace(config.paths.mirrors, config.paths.worktrees),
+				scanners: {
+					toolsDir,
+					osvDbDir: join(dataDir, "osv-db"),
+					osvMaxDbAgeMs: 48 * 3600_000,
+					opengrepRules: [],
+					extra: [],
+				},
+				github: () => gh,
+				botLogin: "bumblebee[bot]",
+				settings,
+			});
+
+			const h = await openHarness(new MemoryStorage(), createModels());
+			after(async () => {
+				await h.close(ctx);
+				rmSync(root, { recursive: true, force: true });
+			});
+			h.resume();
+
+			const PR = "acme/demo#1";
+			await route(
+				h,
+				"pub-open-1",
+				{
+					type: "pr",
+					action: "opened",
+					snap: {
+						installationId: 7,
+						pr: PR,
+						owner: "acme",
+						repo: "demo",
+						number: 1,
+						headSha,
+						baseSha,
+						baseRef: "main",
+						author: "dependabot[bot]",
+						authorIsBot: true,
+						draft: false,
+						title: "Add notes",
+						body: "Just a text file",
+					},
+				},
+				settings,
+				ctx,
+			);
+
+			const taskId = (await h.snapshot(PrStateDoc, PR, ctx))?.active?.taskId;
+			assert.ok(taskId, "review task should have started");
+			const settled = await h.waitForTask(taskId, ctx);
+			assert.equal(settled.state.outcome?.status, "completed");
+			assert.deepEqual(settled.state.outcome.result, { conclusion: "success", posted: 0 });
+
+			// a bot-authored, not fully AI-reviewed PR is not eligible: nothing approved, only our approval withdrawn
+			assert.deepEqual(approved, []);
+			assert.deepEqual(dismissed, [7]);
+			assert.equal(summaries.length, 1);
+			assert.match(summaries[0]!, /Auto-approval: not eligible/);
+			assert.match(summaries[0]!, /PR author is a bot/);
+			assert.match(summaries[0]!, /coverage is incomplete/);
 		},
 	);
 
