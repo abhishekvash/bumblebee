@@ -66,13 +66,15 @@ docker compose exec bumblebee node src/cli.ts refresh-osv          # downloads ~
 docker compose exec bumblebee node src/cli.ts status               # confirm providers, osvDb.ready === true, and ocr.homeInitialized / apiKeyConfigured
 ```
 - OCR keeps its own config, login and sessions in `/data/ocr-home` (it runs as `bbtool`, so it can't use the
-  server's credentials). Either log in with ChatGPT (above), or use the API route: put an `openai-responses` provider in `/data/ocr-home/.opencodereview/config.json` and set
-  `OPENAI_RESPONSES_API_KEY` in `.env`. OCR then runs 2 groups at a time (per-minute token limits). The tool user
+  server's credentials). Either log in with ChatGPT (above), or use the API route: set `OPENAI_RESPONSES_API_KEY` in `.env`. With that key
+  set, Bumblebee runs OCR on its built-in `openai-responses` provider (`--provider openai-responses`), whatever OCR's
+  own config says; without it, OCR uses its own login. OCR then runs 2 groups at a time (per-minute token limits). The tool user
   necessarily sees that key, since OCR makes the calls. (`status` reports `ocr.homeInitialized` / `ocr.configPresent` / `ocr.apiKeyConfigured`; run `docker compose exec -u bbtool bumblebee env -i HOME=/data/ocr-home PATH=/usr/local/bin:/usr/bin:/bin ocr auth status` to verify the ChatGPT login directly.)
 - `OPENAI_API_KEY` (`.env`): the design check's similarity index (text-embedding-3-large @1024; ~$1 for a 1.7k-file repo) and a paid fallback.
   Put it in its own OpenAI project with a monthly budget cap.
 - `TYPESAFE_API_KEY` (`.env`): Jev classifier for the design check (triage + screening).
 - `ANTHROPIC_API_KEY` (optional): paid Claude fallback when the Claude Code subscription is rate-limited.
+- `BB_ANTHROPIC_MODE` / `BB_OPENAI_MODE` (`auto` | `subscription` | `api`, default `auto`): how each vendor is reached. `subscription` never touches a paid key; `api` uses only the key (and fails at startup without it); `auto` is the login with the key as fallback. See README "Vendor modes".
 - Use **dedicated bot seats** for subscriptions where possible.
 - Once `status` looks good, flip `BB_PAUSED=0` in `.env` and apply it:
   ```sh
@@ -230,4 +232,7 @@ and zizmor for workflow security. actionlint (workflow lint) is off unless a rep
 ```sh
 pnpm install && pnpm build:vendor
 pnpm check && pnpm test
+node src/cli.ts review --no-ai   # review this branch locally (see README "Reviewing a branch locally")
 ```
+- Local reviews keep their state in `~/.local/share/bumblebee` (override with `BB_DATA_DIR`), never `/data`. With no
+  server running, `login <provider>` and `refresh-osv` act on that directory.

@@ -1,5 +1,5 @@
 import pino from "pino";
-import { initialLogLevel } from "./config/env.ts";
+import { initialLogLevel, logToStderr } from "./config/env.ts";
 import { isRecord, serializeError } from "./core/errors.ts";
 import { deepRedactRecord, redactSecrets } from "./core/redact.ts";
 import { addSentryBreadcrumb, isSentryEnabled } from "./sentry.ts";
@@ -16,7 +16,7 @@ function pinoLevelToSentry(level: number): "debug" | "info" | "warning" | "error
  * Secret-bearing keys are redacted from every log line, and credential-shaped text inside string fields (e.g. an
  * `execFile` error message that repeats git's `Authorization:` argument) is redacted too.
  */
-export const log = pino({
+const options: pino.LoggerOptions = {
 	level: initialLogLevel(),
 	redact: {
 		paths: ["*.token", "*.apiKey", "*.access", "*.refresh", "*.privateKey", "*.authorization", "headers.authorization"],
@@ -54,6 +54,19 @@ export const log = pino({
 		},
 	},
 	base: { svc: "bumblebee" },
-});
+};
+
+/** Where stderr log lines go: stderr itself, unless a live status line needs to step aside (`setLogWriter`). */
+let writeLog = (line: string): void => {
+	process.stderr.write(line);
+};
+
+/** Route stderr log lines through `w` (a terminal's live status line clears itself around them). */
+export function setLogWriter(w: (line: string) => void): void {
+	writeLog = w;
+}
+
+/** Commands that print a report on stdout (`bumblebee review`) set BB_LOG_STDERR=1 before anything imports this. */
+export const log = logToStderr() ? pino(options, { write: (line: string) => writeLog(line) }) : pino(options);
 
 export type Log = typeof log;

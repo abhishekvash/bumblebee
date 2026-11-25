@@ -23,7 +23,14 @@ Read this first when picking the work up again. Ops: `docs/setup.md`, `docs/scan
 - `review/` — planning (`plan.ts`, `areas.ts`, `diff-budget.ts`, `interfaces.ts`, `coverage.ts`), review stages (`pipeline.ts`, `funnel.ts`, `ocr-review.ts`, `hunt.ts`, `verify.ts`, `consolidate.ts`, `evidence.ts`, `checks.ts`, `design/`), pure judgment (`gate.ts`, `aggregate.ts`, `ledger.ts`), and Markdown rendering (`markers.ts`, `suggestion.ts`, `render.ts`).
 - `durable/` — `pi-durable` document schemas (`docs.ts`), shared `AnyRuntime`/`commitValue` (`util.ts`), leaf slot/queue table (`slots.ts`), harness factory (`harness.ts`), event router (`router.ts`), and tasks (`tasks/{review,reply,reply-tools,reconcile}.ts`).
 - `admin/` — Unix socket admin & OAuth login protocols.
-- Top-level: `main.ts`, `server.ts`, `cli.ts` (`status`, `refresh-osv`, `login`), `runtime.ts`, `log.ts`, `tooluser.ts`.
+- `local/` — local branch review with nothing GitHub-related (`review.ts`: `reviewLocal`, the `bb.localReview` task; `preflight.ts`; `render.ts`).
+- Top-level: `main.ts`, `server.ts`, `cli.ts` (`review`, `status`, `refresh-osv`, `login`), `cli-preamble.ts`, `runtime.ts`, `log.ts`, `tooluser.ts`.
+- Shared by the GitHub task and the local CLI: `review/stages.ts` (`runStages`: the AI funnel's orchestration and size
+  policy), `review/assess.ts` (`assess(...).settle(...)`: gate, placed findings, ledger, Merge Confidence),
+  `review/pipeline.ts` `prepare({ source })` (a PR or a local branch), `durable/unavailable.ts` (what every task does
+  when a model is rate-limited: wait, or stop and say until when; a PR review requeues itself via `bb.review.requeue`,
+  gated by `PrState.requeue`'s token), `durable/carry.ts` (what a stopped review hands its re-review: stages, finished
+  subagent runs by content-hashed key, OCR's result; only for the same head, delta, config and scope).
 
 ## Pipeline: the funnel (`src/review/funnel.ts`)
 Stage 1, in parallel:

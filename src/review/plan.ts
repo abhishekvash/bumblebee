@@ -97,14 +97,28 @@ export type ReviewPlan = {
  */
 export function estimate(units: number, slots = 2): Estimate {
 	if (units <= 0) return { opus: 0, minutes: 0, usd: 0 };
+	const { chunks, input, groups, steps } = estimateParts(units, slots);
+	const passes = groups <= 1 ? 1 : groups + 1;
+	const minutes = steps[1] + steps[2] + steps[3];
+	const usd = units * 1.4 + chunks * 0.35 + (input / 100_000) * 0.35 + (groups <= 1 ? 0 : 1);
+	return { opus: units + chunks + passes, minutes: Math.round(minutes), usd: Math.round(usd) };
+}
+
+/** Minutes per funnel step (1 find, 2 verify, 3 consolidate) of `estimate`: the prior of the live ETA. */
+export function estimateSteps(units: number, slots = 2): Record<1 | 2 | 3, number> {
+	return units <= 0 ? { 1: 0, 2: 0, 3: 0 } : estimateParts(units, slots).steps;
+}
+
+function estimateParts(units: number, slots: number) {
 	const chunks = Math.ceil((39 * units) / 8);
 	const input = 72 * units * 1000;
 	const groups = Math.ceil(input / CONSOLIDATE_CHARS);
-	const passes = groups <= 1 ? 1 : groups + 1;
-	const consolidateMin = groups <= 1 ? 5 : Math.ceil(groups / slots) * 5 + 5;
-	const minutes = Math.ceil(units / slots) * 8 + Math.ceil(chunks / slots) * 1.9 + consolidateMin;
-	const usd = units * 1.4 + chunks * 0.35 + (input / 100_000) * 0.35 + (groups <= 1 ? 0 : 1);
-	return { opus: units + chunks + passes, minutes: Math.round(minutes), usd: Math.round(usd) };
+	const steps = {
+		1: Math.ceil(units / slots) * 8,
+		2: Math.ceil(chunks / slots) * 1.9,
+		3: groups <= 1 ? 5 : Math.ceil(groups / slots) * 5 + 5,
+	};
+	return { chunks, input, groups, steps };
 }
 
 /** Diff of one area: its paths and the old paths of its renames, so a moved file is a small rename section. */

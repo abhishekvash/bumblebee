@@ -1,20 +1,26 @@
 /**
- * bumblebee CLI. Talks to the running server over unix sockets (admin/login) or HTTP (Atlas MCP/sync),
- * never opening the SQLite storage itself.
+ * bumblebee CLI. Talks to the running server over unix sockets (admin/login) or HTTP (Atlas MCP/sync), never opening
+ * the server's SQLite storage. `review` runs a local review in this process (src/local/review.ts), on in-memory
+ * storage and the local data dir; `login` and `refresh-osv` run here too when no server is listening.
  *
+ *   bumblebee review [--base <ref>] [--head <ref>] [--repo <path>] [--no-ai] [--force] [--wait]
+ *                    [--format text|md|json] [--out <file>]
  *   bumblebee status
  *   bumblebee refresh-osv
  *   bumblebee reconcile
  *   bumblebee login <provider>
  *   bumblebee atlas <validate|push|pull|list|show|refresh|log|revert>
  */
+import "./cli-preamble.ts";
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { runLogin } from "./admin/login.ts";
+import { loginDirect, type LoginEvent, type LoginPrompt, runLogin } from "./admin/login.ts";
 import { callAdmin } from "./admin/socket.ts";
 import { readLocalBundle, writeLocalBundle } from "./atlas/bundle.ts";
 import { AtlasBundleSchema, type JournalEntry, toAtlasBundle } from "./atlas/schema.ts";
-import { ADMIN_DEFAULTS } from "./config/constants.ts";
-import { cliAtlasHeaders, cliAtlasUrl, cliPaths } from "./config/env.ts";
+import { ADMIN_DEFAULTS, LOGIN_PROVIDERS } from "./config/constants.ts";
+import { cliAtlasHeaders, cliAtlasUrl, cliPaths, loadLocalConfig } from "./config/env.ts";
 import { errorMessage, isRecord } from "./core/errors.ts";
 import { redactSecrets } from "./core/redact.ts";
 
@@ -248,6 +254,100 @@ async function runAtlasCommand(atlasArgs: readonly string[]): Promise<void> {
 	}
 }
 
+const REVIEW_USAGE =
+	"usage: bumblebee review [--base <ref>] [--head <ref>] [--repo <path>] [--no-ai] [--force] [--wait] [--format text|md|json] [--out <file>]";
+
+/**
+ * Exit codes: 0 the gate passed, 1 it failed (blocking findings or incomplete scanners), 2 the review couldn't
+ * finish (setup missing, a model rate-limited, cancelled).
+ */
+async function runReviewCommand(list: readonly string[]): Promise<void> {
+	let rest = [...list];
+	const flag = (name: string) => {
+		const r = takeFlag(rest, name);
+		rest = r.rest;
+		return r.value;
+	};
+	const bool = (name: string) => {
+		const r = hasBoolFlag(rest, name);
+		rest = r.rest;
+		return r.present;
+	};
+	const base = flag("--base");
+	const head = flag("--head");
+	const repo = flag("--repo") ?? ".";
+	const formatFlag = flag("--format");
+	const format = formatFlag ?? "text";
+	const outFile = flag("--out");
+	const noAi = bool("--no-ai");
+	const force = bool("--force");
+	const wait = bool("--wait");
+	if (rest.length || (format !== "text" && format !== "md" && format !== "json")) {
+		console.error(REVIEW_USAGE);
+		process.exitCode = 2;
+		return;
+	}
+	// loaded here, not at the top: the review pulls in the whole pipeline, which other commands don't need
+	const { reviewLocal } = await import("./local/review.ts");
+	const { renderLocal } = await import("./local/render.ts");
+	const { terminalStatus } = await import("./local/progress-view.ts");
+	const { setLogWriter } = await import("./log.ts");
+	const status = terminalStatus(process.stderr, { prefix: "🐝 " });
+	// warnings go above the live status line, not through it
+	setLogWriter((line) => status.raw(line));
+	const out = await reviewLocal({
+		repo,
+		...(head ? { head } : {}),
+		...(base ? { base } : {}),
+		ai: !noAi,
+		force,
+		wait,
+		onProgress: (line) => status.line(line),
+		onSnapshot: (snap) => status.progress(snap),
+	}).finally(() => status.close());
+	switch (out.kind) {
+		case "blocked":
+			for (const p of out.problems) console.error(`${p.level}: ${p.what}\n  fix: ${p.fix}`);
+			process.exitCode = 2;
+			return;
+		case "cancelled":
+			console.error("cancelled");
+			process.exitCode = 2;
+			return;
+		case "running":
+			console.error(`this review (same repository, commits and options) is already running in process ${out.pid}`);
+			process.exitCode = 2;
+			return;
+		case "failed":
+			console.error(`the review failed: ${out.message}`);
+			process.exitCode = 2;
+			return;
+		case "disabled":
+			console.error("Bumblebee is disabled for this repository (`enabled: false` in the base's .bumblebee/config.yml)");
+			process.exitCode = 0;
+			return;
+		case "unavailable":
+			console.error(
+				out.gaveUp
+					? `${out.note}. Gave up after waiting; run it again later.`
+					: `${out.note}. Run it again then, or with --wait to wait for it.`,
+			);
+			process.exitCode = 2;
+			return;
+		case "done": {
+			const text = renderLocal(out.report, format);
+			if (outFile) {
+				// with no --format, the file gets markdown and the terminal the text report; otherwise the file gets it as asked
+				writeFileSync(outFile, formatFlag ? text : renderLocal(out.report, "md"));
+				console.error(`report written to ${outFile}`);
+				if (!formatFlag) process.stdout.write(text);
+			} else process.stdout.write(text);
+			process.exitCode = out.report.gate.conclusion === "failure" ? 1 : 0;
+			return;
+		}
+	}
+}
+
 async function main(): Promise<void> {
 	const sockets = cliPaths();
 	switch (command) {
@@ -256,9 +356,33 @@ async function main(): Promise<void> {
 			return;
 		}
 		case "refresh-osv": {
+			if (!existsSync(sockets.adminSocket)) {
+				// no server here: refresh the local data dir's database (what `review` uses)
+				const { refreshOsvDb } = await import("./scanners/osv.ts");
+				const { binResolver } = await import("./scanners/registry.ts");
+				const config = loadLocalConfig();
+				console.error(`no server running; refreshing ${config.paths.osvDb} (~260 MB)…`);
+				const r = await refreshOsvDb(
+					binResolver(config.toolsDir)("osv-scanner"),
+					config.paths.osvDb,
+					join(import.meta.dirname, "..", "rules", "osv-probe"),
+				);
+				console.log(r.detail);
+				process.exitCode = r.ok ? 0 : 1;
+				return;
+			}
 			const r = await callAdmin(sockets.adminSocket, "refresh-osv", undefined, ADMIN_DEFAULTS.osvRefreshCallTimeoutMs);
 			console.log(r.detail);
 			process.exitCode = r.ok ? 0 : 1;
+			return;
+		}
+		case "review": {
+			try {
+				await runReviewCommand(args);
+			} catch (e: unknown) {
+				console.error(`the review failed: ${redactSecrets(errorMessage(e))}`);
+				process.exitCode = 2;
+			}
 			return;
 		}
 		case "reconcile": {
@@ -271,31 +395,43 @@ async function main(): Promise<void> {
 			const provider = args[0];
 			if (!provider) throw new Error("usage: bumblebee login <provider>   (e.g. openai-codex)");
 			const rl = createInterface({ input: process.stdin, output: process.stdout });
+			const io = {
+				print: (e: LoginEvent) => {
+					switch (e.type) {
+						case "auth_url":
+							console.log(`\nOpen this URL to sign in:\n  ${e.url}\n${e.instructions ?? ""}`);
+							break;
+						case "device_code":
+							console.log(`\nGo to ${e.verificationUri} and enter code: ${e.userCode}\n`);
+							break;
+						case "message":
+							console.log(e.text);
+							break;
+					}
+				},
+				ask: async (p: LoginPrompt) => {
+					if (p.type === "select") {
+						for (const [i, o] of p.options.entries()) console.log(`  ${i + 1}. ${o.label}`);
+						const n = Number(await rl.question(`${p.message} [1-${p.options.length}]: `));
+						const chosen = p.options[n - 1] ?? p.options[0];
+						return chosen?.id ?? "";
+					}
+					return rl.question(`${p.message} `);
+				},
+			};
 			try {
-				await runLogin(sockets.loginSocket, provider, {
-					print: (e) => {
-						switch (e.type) {
-							case "auth_url":
-								console.log(`\nOpen this URL to sign in:\n  ${e.url}\n${e.instructions ?? ""}`);
-								break;
-							case "device_code":
-								console.log(`\nGo to ${e.verificationUri} and enter code: ${e.userCode}\n`);
-								break;
-							case "message":
-								console.log(e.text);
-								break;
-						}
-					},
-					ask: async (p) => {
-						if (p.type === "select") {
-							for (const [i, o] of p.options.entries()) console.log(`  ${i + 1}. ${o.label}`);
-							const n = Number(await rl.question(`${p.message} [1-${p.options.length}]: `));
-							const chosen = p.options[n - 1] ?? p.options[0];
-							return chosen?.id ?? "";
-						}
-						return rl.question(`${p.message} `);
-					},
-				});
+				if (existsSync(sockets.loginSocket)) await runLogin(sockets.loginSocket, provider, io);
+				else {
+					// no server here: log in for local reviews (the local data dir's credential store)
+					const known = LOGIN_PROVIDERS.find((x) => x === provider);
+					if (!known) throw new Error(`login not supported for ${provider} (try: ${LOGIN_PROVIDERS.join(", ")})`);
+					const { createBumblebeeModels } = await import("./models/index.ts");
+					const config = loadLocalConfig();
+					const { mkdirSync } = await import("node:fs");
+					mkdirSync(config.paths.auth, { recursive: true, mode: 0o700 });
+					console.error(`no server running; logging in for local reviews (${config.paths.credentials})`);
+					await loginDirect(await createBumblebeeModels(config), known, io);
+				}
 				console.log(`✓ logged in to ${provider}`);
 			} finally {
 				rl.close();
@@ -307,11 +443,11 @@ async function main(): Promise<void> {
 			return;
 		}
 		case undefined:
-			console.log("usage: bumblebee <status|refresh-osv|reconcile|login <provider>|atlas ...>");
+			console.log("usage: bumblebee <review|status|refresh-osv|reconcile|login <provider>|atlas ...>");
 			process.exitCode = 0;
 			return;
 		default:
-			console.log("usage: bumblebee <status|refresh-osv|reconcile|login <provider>|atlas ...>");
+			console.log("usage: bumblebee <review|status|refresh-osv|reconcile|login <provider>|atlas ...>");
 			process.exitCode = 1;
 	}
 }

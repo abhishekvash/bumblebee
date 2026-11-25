@@ -24,6 +24,7 @@ import { services } from "../../runtime.ts";
 import { captureError, withTaskScope } from "../../sentry.ts";
 import { LedgerDoc, type LedgerEntry, type PendingAsk, PrStateDoc, SlotsDoc } from "../docs.ts";
 import { enqueueWaiting, kick } from "../slots.ts";
+import { waitOut } from "../unavailable.ts";
 import { type AnyRuntime, commitValue } from "../util.ts";
 import {
 	dropReplySink,
@@ -61,18 +62,8 @@ function guardedReply(
 				await fn(task, runtime, context);
 			} catch (e: unknown) {
 				if (runtime.signal.aborted) throw e;
-				if (e instanceof RetryLater) {
-					try {
-						services().log.info(
-							{ pr: task.input.pr, phase, retryAt: new Date(e.retryAt).toISOString() },
-							"model busy; reply waits",
-						);
-					} catch {
-						/* no logger */
-					}
-					await runtime.sleepUntil(e.retryAt + 5_000, { phase }, context);
-					return;
-				}
+				// only short cooldowns reach here (converse answers at once for longer ones): wait them out
+				if (e instanceof RetryLater) return waitOut(runtime, e, phase, { pr: task.input.pr, task: "reply" }, context);
 				const msg = redactSecrets(errorMessage(e));
 				try {
 					services().log.error(
@@ -298,7 +289,7 @@ async function act(task: { input: ReplyInput }, runtime: AnyRuntime, context: Co
 		if ("unavailable" in pick) {
 			// Only sleep durably for short rate-limit cooldowns; longer stops (auth/billing) answer immediately.
 			if (pick.retryAt !== undefined && pick.retryAt - Date.now() <= MAX_REPLY_RETRY_WAIT_MS) {
-				throw new RetryLater(pick.retryAt, pick.unavailable);
+				throw new RetryLater(pick.retryAt, pick.unavailable, pick.model ? { model: pick.model } : {});
 			}
 			await say("I can't answer right now (no model available). A maintainer can re-ask later.");
 			return finish(runtime, task.input, context, "no model");

@@ -181,6 +181,11 @@ function splitFrontmatter(text: string): { data: unknown; body: string } {
 	return { data: parseYaml(front) ?? {}, body };
 }
 
+/** The configuration of a repository without `.bumblebee/config.yml`. */
+export function defaultRepoConfig(): RepoConfig {
+	return toRepoConfig(RepoConfigSchema.parse({}));
+}
+
 export async function loadBaseConfig(mirror: string, baseSha: string): Promise<BaseConfig> {
 	const errors: string[] = [];
 	const read = (path: string) => showFile(mirror, baseSha, path);

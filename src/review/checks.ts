@@ -22,6 +22,7 @@ import { POLICIES } from "../scanners/policy.ts";
 import { exec } from "../scanners/types.ts";
 import { removeTree, toolDir } from "../tooluser.ts";
 import { homeUnit, packUnits, type ReviewPlan } from "./plan.ts";
+import { progressPlan } from "./progress.ts";
 import { checkInstructions, reviewerInput } from "./prompts.ts";
 
 export type ChecksOutcome = {
@@ -305,6 +306,7 @@ export async function runChecks(
 		// every LLM check job in one pool (admission slots still cap provider concurrency); a failed job gets one more
 		// try in this task before its units count as not read
 		const jobs = checkStates.flatMap((st) => st.jobs.map((job, j) => ({ st, job, j })));
+		progressPlan(jobs.length);
 		const runJob = async ({ st, job, j }: (typeof jobs)[number]) => {
 			const check = st.check;
 			const hitList = job.hits.map(hitLine).join("\n");

@@ -29,6 +29,7 @@ import { must } from "../core/must.ts";
 import type { AnyRuntime } from "../durable/util.ts";
 import { services } from "../runtime.ts";
 import { CONSOLIDATE_CHARS } from "./plan.ts";
+import { progressPlan } from "./progress.ts";
 import { digest } from "./verify.ts";
 
 const RawGroupSchema = z.object({
@@ -228,6 +229,8 @@ export async function consolidate(
 		items.map((f, i) => ({ area: a.areaOf?.(f.path) ?? "", size: describe(f, i + 1).length + 2 })),
 		budget,
 	);
+	// one pass, or one per group (the merge passes across groups are added when they run)
+	progressPlan(groups.length <= 1 ? 1 : groups.length, `${items.length} findings`);
 	const out =
 		groups.length <= 1
 			? await consolidatePass(ctx, items, fps, `${a.key}-${digest(fps)}`)
@@ -320,7 +323,7 @@ async function consolidateGrouped(
 	const results: ConsolidateOutcome[] = [];
 	const itemAt = (i: number) => must(items[i], `missing finding at ${i}`);
 	const fpAt = (i: number) => must(fps[i], `missing fingerprint at ${i}`);
-	await pool(groups, 2, async (g, gi) => {
+	await pool(groups, services().admission.width("consolidate"), async (g, gi) => {
 		const gFps = g.map(fpAt);
 		results[gi] = await consolidatePass(ctx, g.map(itemAt), gFps, `${key}-g-${digest(gFps)}`);
 	});
@@ -363,6 +366,7 @@ async function consolidateGrouped(
 		});
 		const sizes = candItems.map((f, i) => ({ area: "", size: describe(f, i + 1).length + 2 }));
 		const chunks = consolidationGroups(sizes, budget);
+		progressPlan(chunks.length);
 		if (chunks.length > 1) out.detail = "consolidated by area (no global ranking)";
 		for (const chunk of chunks) {
 			const cFps = chunk.map((i) => must(cands[i], `missing candidate ${i}`));

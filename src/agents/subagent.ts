@@ -12,10 +12,12 @@ import { type ConversationId, configure, UsageDoc } from "@earendil-works/pi-dur
 import { z } from "zod";
 import { PROVIDER_IDS, type ProviderId } from "../config/constants.ts";
 import { errorMessage, isRecord } from "../core/errors.ts";
+import { carriedSubagent, remember } from "../durable/carry.ts";
 import { type AnyRuntime, commitValue } from "../durable/util.ts";
-import { ProviderCooling, RetryLater } from "../models/admission.ts";
+import { IN_PROCESS_WAIT_MS, ProviderCooling, RetryLater } from "../models/admission.ts";
 import type { ModelRef, Role } from "../models/index.ts";
 import { withTaskLimit } from "../models/task-limit.ts";
+import { type JobHandle, type JobSource, progressJob, progressWait } from "../review/progress.ts";
 import { services } from "../runtime.ts";
 import { CODEMODE_HINT, CODEMODE_MODEL_TOOLS, codemodeEnabled, REVIEWER_CODEMODE } from "./codemode.ts";
 import {
@@ -42,6 +44,8 @@ export type SubagentSpec = {
 	readonly maxTurns?: number;
 	/** Tool extension (default ReviewerTools). Its read tools must be read_file/grep/list_files for code mode. */
 	readonly extension?: Extension;
+	/** How many findings a finished run reported, when its tools don't use report_findings (live progress only). */
+	readonly found?: (r: SubagentDone) => number;
 };
 
 export type SubagentDone = {
@@ -104,10 +108,34 @@ export function parseSubagentDone(raw: unknown): SubagentDone | undefined {
 
 /** Attempts per subagent run (model picks, including retries after a failure). */
 const MAX_ATTEMPTS = 4;
+/** Times a run may find its provider's circuit opened while it queued, without that counting as an attempt. */
+const MAX_COOLING_WAITS = 12;
 
 export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, context: Context): Promise<SubagentResult> {
+	// live progress (src/review/progress.ts): one job per key, settled however the run ends; a run that throws (a
+	// durable wait for a model, a cancel) ends the phase, so it's left as it was
+	const job = progressJob(spec.key);
+	let source: JobSource = "ran";
+	const r = await runOnce(runtime, spec, context, job, (s) => {
+		source = s;
+	});
+	job.settle(
+		r.status,
+		r.status === "done" ? { source, usd: r.usage.usd, findings: spec.found?.(r) ?? r.findings.length } : { source },
+	);
+	return r;
+}
+
+async function runOnce(
+	runtime: AnyRuntime,
+	spec: SubagentSpec,
+	context: Context,
+	job: JobHandle,
+	reusedFrom: (s: JobSource) => void,
+): Promise<SubagentResult> {
 	const { admission, log } = services();
 	const tried = new Set<ProviderId>();
+	let cooled = 0;
 	const used = new Set<ProviderId>();
 	let lastError = "";
 	// A transient failure (5xx, reset, timeout) retries the SAME provider once after a short backoff, so one blip doesn't
@@ -137,12 +165,23 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 	// no admission pick (it could be cooling down now), no slot, no second charge to the daily budget
 	const doneKey = `sub:${spec.key}:result`;
 	const finished = parseSubagentDone(await runtime.memo(doneKey, context));
-	if (finished) return finished;
+	if (finished) {
+		reusedFrom("replayed");
+		return finished;
+	}
 	const done = async (r: SubagentDone): Promise<SubagentDone> => {
 		const json = JSON.parse(JSON.stringify(r)) as JsonObject;
 		await runtime.memo(doneKey, json, context);
+		// a review that has to stop for a model hands its finished runs to its re-review (src/durable/carry.ts)
+		await remember(runtime, spec.key, json, context);
 		return r;
 	};
+	// the same run, finished by the rate-limited review this one replaces: reuse it
+	const carried = parseSubagentDone(carriedSubagent(runtime.taskId, spec.key));
+	if (carried) {
+		reusedFrom("carried");
+		return done(carried);
+	}
 	for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
 		const pick = await admission.pick(spec.tier, tried);
 		if ("unavailable" in pick) {
@@ -150,14 +189,20 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 			// long ones end the phase with a durable sleep (RetryLater → the task sleeps until retryAt and reruns).
 			if (pick.retryAt !== undefined) {
 				const wait = pick.retryAt - Date.now();
-				if (wait <= 120_000) {
+				if (wait <= IN_PROCESS_WAIT_MS) {
 					// abortable: a superseded review must not sleep on and then start another attempt
-					await sleep(Math.max(1000, wait), undefined, { signal: runtime.signal });
+					job.waiting();
+					const resume = progressWait(pick.unavailable, pick.retryAt);
+					try {
+						await sleep(Math.max(1000, wait), undefined, { signal: runtime.signal });
+					} finally {
+						resume();
+					}
 					tried.clear();
 					attempt--;
 					continue;
 				}
-				throw new RetryLater(pick.retryAt, pick.unavailable);
+				throw new RetryLater(pick.retryAt, pick.unavailable, pick.model ? { model: pick.model } : {});
 			}
 			return {
 				status: "unavailable",
@@ -189,6 +234,7 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 			context,
 		);
 		const binding = bindReviewer(conversationId, spec.worktree, spec.allowedPaths);
+		binding.onRead = job.activity;
 		// a rerun that reuses a finished request doesn't run the tools again: restore what they recorded
 		const requestId = `${spec.key}:${tag}:${route}`;
 		await restoreBinding(runtime, conversationId, binding, requestId, context);
@@ -199,6 +245,7 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 				admission.with(
 					model.provider,
 					async () => {
+						job.running();
 						const conv = await runtime.conversation(conversationId, context);
 						if (!conv) throw new Error(`subagent conversation ${conversationId} missing`);
 						const sub = await conv.submit({ type: "input", content: spec.input, requestId }, context);
@@ -265,6 +312,8 @@ export async function runSubagent(runtime: AnyRuntime, spec: SubagentSpec, conte
 			// reports the cooldown when nothing else is usable)
 			if (e instanceof ProviderCooling) {
 				tried.delete(model.provider);
+				// the model never ran: not an attempt (bounded, so a provider that keeps cooling can't loop forever)
+				if (cooled++ < MAX_COOLING_WAITS) attempt--;
 				continue;
 			}
 			const kind = admission.report(model.provider, { ok: false, message: msg });

@@ -17,7 +17,13 @@ import { createModels, type MutableModels } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
-import { ATLAS_DEFAULTS, LOGIN_PROVIDERS, MODEL_DEFAULTS, type ProviderId } from "../config/constants.ts";
+import {
+	ATLAS_DEFAULTS,
+	LOGIN_PROVIDERS,
+	MODEL_DEFAULTS,
+	type ProviderId,
+	type VendorMode,
+} from "../config/constants.ts";
 import type { Config, ModelConfig } from "../config/env.ts";
 import { FileCredentialStore } from "./credential-store.ts";
 
@@ -52,14 +58,24 @@ export function buildRoles(cfg?: Partial<ModelConfig>): Record<Role, RoleSpec> {
 	const ocrEffort = cfg?.ocrEffort ?? MODEL_DEFAULTS.ocrEffort;
 	const atlasEffort = cfg?.atlasEffort ?? ATLAS_DEFAULTS.effort;
 
-	const opus: readonly [ModelRef, ...ModelRef[]] = [
-		{ provider: "claude-code", modelId: opusModel },
-		{ provider: "anthropic", modelId: opusModel },
-	];
-	const sol: readonly [ModelRef, ...ModelRef[]] = [
-		{ provider: "openai-codex", modelId: solModel },
-		{ provider: "openai", modelId: solModel },
-	];
+	// each vendor's mode picks its route: the login, the API key, or the login with the key as fallback
+	const chainFor = (
+		mode: VendorMode,
+		login: ProviderId,
+		api: ProviderId,
+		modelId: string,
+	): readonly [ModelRef, ...ModelRef[]] =>
+		mode === "subscription"
+			? [{ provider: login, modelId }]
+			: mode === "api"
+				? [{ provider: api, modelId }]
+				: [
+						{ provider: login, modelId },
+						{ provider: api, modelId },
+					];
+	const anthropicMode = cfg?.anthropicMode ?? "auto";
+	const opus = chainFor(anthropicMode, "claude-code", "anthropic", opusModel);
+	const sol = chainFor(cfg?.openaiMode ?? "auto", "openai-codex", "openai", solModel);
 	// Atlas editor defaults to subscription-only Opus so background merge updates never drain paid review API credit.
 	const atlasChain: readonly [ModelRef, ...ModelRef[]] = cfg?.atlasProvider
 		? [
@@ -70,7 +86,7 @@ export function buildRoles(cfg?: Partial<ModelConfig>): Record<Role, RoleSpec> {
 						(cfg.atlasProvider === "openai-codex" || cfg.atlasProvider === "openai" ? solModel : opusModel),
 				},
 			]
-		: [{ provider: "claude-code", modelId: cfg?.atlasModel ?? opusModel }];
+		: [{ provider: anthropicMode === "api" ? "anthropic" : "claude-code", modelId: cfg?.atlasModel ?? opusModel }];
 
 	return {
 		main: { chain: opus, thinking: "medium", label: "Opus · main review" },

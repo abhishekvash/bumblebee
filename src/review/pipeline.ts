@@ -2,7 +2,9 @@
  * The review pipeline, as phase functions the durable `bb.review` task calls in order. Each phase's output is
  * checkpointed by the task (task-scoped doc), so a restart resumes at the next phase without redoing work.
  */
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { promises as fs } from "node:fs";
+import { basename, join } from "node:path";
 import { type BaseConfig, loadBaseConfig, matchesAny } from "../config/repo-config.ts";
 import { errorMessage } from "../core/errors.ts";
 import type { Finding } from "../core/finding.ts";
@@ -69,58 +71,194 @@ export type Prepared = {
 	defaultSha: string;
 };
 
+/**
+ * Where the code under review comes from. `prepare` turns it into a checkout and a trusted config commit; callers
+ * never deal with refspecs, worktree names or which branch policy is read from.
+ *
+ *   pr:    a GitHub pull request (head fetched from `refs/pull/<n>/head`; policy from the target branch's tip, or
+ *          the default branch's for a stacked PR);
+ *   local: a branch of a repository on this machine (`head` and `base` are any commit: `HEAD`, `feat`,
+ *          `origin/main`, `HEAD~2`); policy from `base`, which the branch under review can't change.
+ */
+export type ReviewSource =
+	| {
+			kind: "pr";
+			/** owner/repo */
+			repo: string;
+			cloneUrl: string;
+			token?: string;
+			number: number;
+			generation: number;
+			headSha: string;
+			baseSha: string;
+			baseRef: string;
+			/** Default branch of the repo; when the PR targets another branch (a stacked PR), config is read from here. */
+			defaultBranch?: string;
+	  }
+	| {
+			kind: "local";
+			/** The repository's working directory (or any path inside it). */
+			path: string;
+			/** Commit expressions: `HEAD`, a branch, `origin/main`, `HEAD~2`, a sha. */
+			head: string;
+			base: string;
+			/**
+			 * Names the run's worktree and refs. OCR resumes a session by worktree path, so a stopped review's next run
+			 * reuses it (src/local/run.ts), and only one process runs a review at a time; a new review gets a new one.
+			 */
+			run: string;
+	  };
+
 export type PrepareInput = {
-	fullName: string;
-	cloneUrl: string;
-	prNumber: number;
-	headSha: string;
-	baseSha: string;
-	baseRef: string;
-	/** Default branch of the repo; when the PR targets another branch (a stacked PR), config is read from here. */
-	defaultBranch?: string;
-	generation: number;
+	source: ReviewSource;
 	lastReviewedSha: string | null;
 	full: boolean;
 	/** Paths no reviewer read in the last review (PrState.unreadPaths). */
 	unreadPaths?: readonly string[];
-	token?: string;
 	workspace: Workspace;
 	atlasDir: string;
 	planSettings?: PlanSettings;
 };
 
-export async function prepare(i: PrepareInput): Promise<Prepared> {
-	const { workspace } = i;
-	const stacked = !!i.defaultBranch && i.defaultBranch !== i.baseRef;
-	// config must come from a branch the PR author can't change: without the default branch that can't be checked
-	if (!i.defaultBranch)
-		throw new Error("the repository's default branch is unknown; can't pick a trusted config commit");
-	await workspace
-		.fetch(i.fullName, i.cloneUrl, i.token, [
-			`+refs/pull/${i.prNumber}/head:refs/bb/pr/${i.prNumber}`,
-			`+refs/heads/${i.baseRef}:refs/bb/base/${i.baseRef}`,
-			...(stacked ? [`+refs/heads/${i.defaultBranch}:refs/bb/base/${i.defaultBranch}`] : []),
-		])
-		.catch((e: unknown) => {
-			// git's error repeats its argv, which carries the auth header: never let it reach logs or task errors
+/** A source, fetched into its mirror: what the rest of `prepare` reviews. */
+type Located = {
+	repo: string;
+	headSha: string;
+	baseSha: string;
+	worktreeName: string;
+	/** The ref holding the trusted config commit. */
+	policyRef: string;
+	policyName: string;
+	stackedOn?: string;
+};
+
+/** Fetch `source` into its mirror (git's error repeats its argv, which carries the auth header: always redacted). */
+async function locate(source: ReviewSource, workspace: Workspace): Promise<Located> {
+	const fetch = (repo: string, url: string, token: string | undefined, refs: string[]) =>
+		workspace.fetch(repo, url, token, refs).catch((e: unknown) => {
 			throw new Error(redactSecrets(errorMessage(e)));
 		});
-	const co = await workspace.checkout(i.fullName, `pr${i.prNumber}-g${i.generation}`, i.headSha, i.baseSha);
-	const changedPaths = await changedPathsOf(co.mirror, co.mergeBase, i.headSha);
+	if (source.kind === "pr") {
+		const stacked = !!source.defaultBranch && source.defaultBranch !== source.baseRef;
+		// config must come from a branch the PR author can't change: without the default branch that can't be checked
+		if (!source.defaultBranch)
+			throw new Error("the repository's default branch is unknown; can't pick a trusted config commit");
+		await fetch(source.repo, source.cloneUrl, source.token, [
+			`+refs/pull/${source.number}/head:refs/bb/pr/${source.number}`,
+			`+refs/heads/${source.baseRef}:refs/bb/base/${source.baseRef}`,
+			...(stacked ? [`+refs/heads/${source.defaultBranch}:refs/bb/base/${source.defaultBranch}`] : []),
+		]);
+		// For a stacked PR the target is the parent PR's branch (unmerged, same author): read config from the default
+		// branch instead
+		const policyName = stacked ? source.defaultBranch : source.baseRef;
+		return {
+			repo: source.repo,
+			headSha: source.headSha,
+			baseSha: source.baseSha,
+			worktreeName: `pr${source.number}-g${source.generation}`,
+			policyRef: `refs/bb/base/${policyName}`,
+			policyName,
+			...(stacked ? { stackedOn: source.baseRef } : {}),
+		};
+	}
+	const top = (await git(source.path, ["rev-parse", "--show-toplevel"]).catch(() => "")).trim();
+	if (!top) throw new Error(`${source.path} is not inside a git repository`);
+	const headSha = await localCommit(top, source.head, "head");
+	const baseSha = await localCommit(top, source.base, "base");
+	const names = localNames(await fs.realpath(top), headSha, source.run);
+	// a fetch names refs, not commits (a repository won't serve an arbitrary one): bring its branches, remote-tracking
+	// branches and HEAD, then pin the two commits under refs of this run's own (a concurrent run has its own)
+	const mirror = await fetch(names.repo, top, undefined, [
+		"+HEAD:refs/bb/local/fetched/HEAD",
+		"+refs/heads/*:refs/bb/local/fetched/heads/*",
+		"+refs/remotes/*:refs/bb/local/fetched/remotes/*",
+	]);
+	for (const [ref, sha, what] of [
+		[names.headRef, headSha, source.head],
+		[names.baseRef, baseSha, source.base],
+	] as const) {
+		await git(mirror, ["cat-file", "-e", `${sha}^{commit}`]).catch(() => {
+			throw new Error(
+				`\`${what}\` (${sha.slice(0, 7)}) isn't on any branch of ${top}: put it on one, or pass a branch`,
+			);
+		});
+		await git(mirror, ["update-ref", ref, sha]);
+	}
+	return {
+		repo: names.repo,
+		headSha,
+		baseSha,
+		worktreeName: names.worktree,
+		policyRef: names.baseRef,
+		policyName: source.base,
+	};
+}
+
+/** Any commit expression (`HEAD`, `feat`, `origin/main`, `HEAD~2`, a sha) as a commit of the repository at `top`. */
+export async function localCommit(top: string, name: string, what = "commit"): Promise<string> {
+	const sha = (
+		await git(top, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${name}^{commit}`]).catch(() => "")
+	).trim();
+	if (!sha) throw new Error(`${what} \`${name}\` is not a commit of ${top}`);
+	return sha;
+}
+
+/** A local run's names in Bumblebee's mirror: its repo id, its worktree, and the refs pinning its two commits. */
+function localNames(realTop: string, headSha: string, run: string) {
+	const repo = localRepoId(realTop);
+	return {
+		repo,
+		worktree: `local-${headSha.slice(0, 8)}-${run}`,
+		headRef: `refs/bb/local/run/${run}/head`,
+		baseRef: `refs/bb/local/run/${run}/base`,
+	};
+}
+
+/** Remove what `prepare` made for a local run (its worktree and pinned refs), however the run ended. */
+export async function releaseLocal(
+	workspace: Workspace,
+	source: Extract<ReviewSource, { kind: "local" }>,
+	headSha: string,
+): Promise<void> {
+	const top = (await git(source.path, ["rev-parse", "--show-toplevel"]).catch(() => "")).trim();
+	if (!top) return;
+	const names = localNames(await fs.realpath(top), headSha, source.run);
+	const mirror = workspace.mirrorPath(names.repo);
+	await workspace
+		.remove({ mirror, worktree: workspace.worktreePath(names.repo, names.worktree) })
+		.catch(() => undefined);
+	for (const ref of [names.headRef, names.baseRef]) await git(mirror, ["update-ref", "-d", ref]).catch(() => undefined);
+}
+
+/**
+ * Stable id for a local repository: `local/<name>-<hash of its path>`. One slash, like owner/repo: the import graph
+ * and design index key their caches by `repo.replace("/", "__")`.
+ */
+export function localRepoId(realPath: string): string {
+	const name = basename(realPath).replace(/[^\w.-]+/g, "-") || "repo";
+	return `local/${name}-${createHash("sha256").update(realPath).digest("hex").slice(0, 8)}`;
+}
+
+export async function prepare(i: PrepareInput): Promise<Prepared> {
+	const { workspace } = i;
+	const at = await locate(i.source, workspace);
+	const co = await workspace.checkout(at.repo, at.worktreeName, at.headSha, at.baseSha);
+	const changedPaths = await changedPathsOf(co.mirror, co.mergeBase, at.headSha);
 	let incremental = false;
 	let deltaFrom = co.mergeBase;
 	let deltaPaths = changedPaths;
 	let revertedPaths: string[] = [];
-	if (!i.full && i.lastReviewedSha && i.lastReviewedSha !== i.headSha) {
+	if (!i.full && i.lastReviewedSha && i.lastReviewedSha !== at.headSha) {
 		// a merge in the range (the author merged the base branch in, "Update branch") brings upstream commits into
 		// lastReviewed..head: an incremental review would review code the author didn't write. Review in full instead.
-		const ancestor = await isAncestor(co.mirror, i.lastReviewedSha, i.headSha);
+		const ancestor = await isAncestor(co.mirror, i.lastReviewedSha, at.headSha);
 		const merged =
 			ancestor &&
-			(await git(co.mirror, ["rev-list", "--merges", "--max-count=1", `${i.lastReviewedSha}..${i.headSha}`])).trim() !==
-				"";
+			(
+				await git(co.mirror, ["rev-list", "--merges", "--max-count=1", `${i.lastReviewedSha}..${at.headSha}`])
+			).trim() !== "";
 		if (ancestor && !merged) {
-			const delta = await changedPathsOf(co.mirror, i.lastReviewedSha, i.headSha);
+			const delta = await changedPathsOf(co.mirror, i.lastReviewedSha, at.headSha);
 			// fall back to full when the delta is most of the PR
 			if (delta.length > 0 && delta.length <= Math.max(1, changedPaths.length * 0.5)) {
 				incremental = true;
@@ -132,24 +270,22 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 			}
 		}
 	}
-	// Config (policy: checks, scanner config, exclude, ai) comes from a commit the PR author can't change in this PR:
-	// the CURRENT tip of the target branch, so a check added after the PR branched applies to it too. The merge base
-	// is only for diffs and baselines. For a stacked PR the target is the parent PR's branch (unmerged, same author), so
-	// read config from the default branch instead. If the branch can't be resolved, fail: never fall back to a ref the
-	// PR author controls.
-	const policyBranch = stacked ? i.defaultBranch : i.baseRef;
+	// Config (policy: checks, scanner config, exclude, ai) comes from a commit the author can't change in this
+	// review: the CURRENT tip of the target branch, so a check added after the branch was cut applies to it too. The
+	// merge base is only for diffs and baselines. If the branch can't be resolved, fail: never fall back to a ref the
+	// author controls.
 	const configSha = (
-		await git(co.mirror, ["rev-parse", "--verify", `refs/bb/base/${policyBranch}^{commit}`]).catch(() => {
-			throw new Error(`can't resolve ${policyBranch} to read trusted config`);
+		await git(co.mirror, ["rev-parse", "--verify", `${at.policyRef}^{commit}`]).catch(() => {
+			throw new Error(`can't resolve ${at.policyName} to read trusted config`);
 		})
 	).trim();
 	const base = await loadBaseConfig(co.mirror, configSha);
 	// the whole PR's diff (anchors for inline comments) leaves out huge generated, lock or excluded files: no reviewer
 	// reads them, and a few of them could overflow git's output buffer and fail the review on size alone
-	const bigNonCode = hugeNonCode(await fileWeights(co.mirror, co.mergeBase, i.headSha), (p) =>
+	const bigNonCode = hugeNonCode(await fileWeights(co.mirror, co.mergeBase, at.headSha), (p) =>
 		matchesAny(p, base.config.exclude),
 	);
-	const diff = await prDiff(co.mirror, co.mergeBase, i.headSha, [], bigNonCode);
+	const diff = await prDiff(co.mirror, co.mergeBase, at.headSha, [], bigNonCode);
 	// paths no reviewer read last time are reviewed whole (from the merge base), also when this push touches them again:
 	// their earlier changes were never read. A full review reads everything anyway
 	const carried = incremental ? [...new Set(i.unreadPaths ?? [])].filter((p) => changedPaths.includes(p)) : [];
@@ -157,7 +293,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		mirror: co.mirror,
 		mergeBase: co.mergeBase,
 		from: deltaFrom,
-		head: i.headSha,
+		head: at.headSha,
 		deltaPaths,
 		carried,
 		exclude: base.config.exclude,
@@ -165,16 +301,16 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		wholeDiffChars: diff.length,
 		bigNonCode,
 		// the import graph is built at head (new files link too); a full-repo parse costs ~30s on a monorepo
-		graph: () => graphFor(co.mirror, i.headSha, i.fullName, i.atlasDir),
+		graph: () => graphFor(co.mirror, at.headSha, at.repo, i.atlasDir),
 		...(i.planSettings ? { settings: i.planSettings } : {}),
 	});
 	return {
-		repo: i.fullName,
+		repo: at.repo,
 		worktree: co.worktree,
 		mirror: co.mirror,
 		mergeBase: co.mergeBase,
-		headSha: i.headSha,
-		baseSha: i.baseSha,
+		headSha: at.headSha,
+		baseSha: at.baseSha,
 		changedPaths,
 		deltaPaths: [...new Set([...deltaPaths, ...carried])],
 		...(carried.length ? { carriedPaths: carried } : {}),
@@ -184,7 +320,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		diff,
 		base,
 		plan,
-		...(stacked ? { stackedOn: i.baseRef } : {}),
+		...(at.stackedOn ? { stackedOn: at.stackedOn } : {}),
 		defaultSha: configSha,
 	};
 }

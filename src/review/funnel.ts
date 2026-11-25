@@ -7,12 +7,14 @@
  * refuted with checked quotes → filtered, listed with the quote. Security and blocking findings bypass stage 2.
  */
 import type { Context } from "@earendil-works/chord/context";
+import { calculateCost } from "@earendil-works/pi-ai/models";
 import type { JsonObject } from "@earendil-works/pi-durable";
 import { MODEL_DEFAULTS, PIPELINE_DEFAULTS } from "../config/constants.ts";
 import { matchesAny } from "../config/repo-config.ts";
 import { errorMessage } from "../core/errors.ts";
 import { type Finding, fingerprint, SEVERITY_RANK, type Severity } from "../core/finding.ts";
 import { must } from "../core/must.ts";
+import { carriedOcr } from "../durable/carry.ts";
 import type { AnyRuntime } from "../durable/util.ts";
 import { commitMessages, prDiff } from "../git/workspace.ts";
 import { AnchorMap } from "../github/diff.ts";
@@ -20,15 +22,25 @@ import { graphFor } from "../index/imports.ts";
 import { RetryLater } from "../models/admission.ts";
 import { DEFAULT_ROLES } from "../models/index.ts";
 import { services } from "../runtime.ts";
+import { binResolver } from "../scanners/registry.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import type { ChecksOutcome } from "./checks.ts";
 import { applyConsolidation, type ConsolidateOutcome, consolidate } from "./consolidate.ts";
 import { type HuntOutcome, type HuntUnit, hunt } from "./hunt.ts";
 import { interfaceSlices } from "./interfaces.ts";
-import { type OcrEnvOptions, type OcrPreview, type OcrReviewOutcome, ocrPreview, ocrReview } from "./ocr-review.ts";
+import {
+	ocrFilesDone,
+	type OcrEnvOptions,
+	type OcrPreview,
+	type OcrReviewOutcome,
+	ocrPreview,
+	ocrReview,
+	ocrUsage,
+} from "./ocr-review.ts";
 import type { AiOutcome, Prepared } from "./pipeline.ts";
 import { scratchFor } from "./pipeline.ts";
 import { unitDiff } from "./plan.ts";
+import { progressCached, progressFiles, progressJob } from "./progress.ts";
 import { type FunnelRow, type FunnelSummary, sourceLabel } from "./render.ts";
 import { type VerifyOutcome, verifyClaims } from "./verify.ts";
 
@@ -55,15 +67,29 @@ export function ocrTimeoutMin(units: number, override?: number): number {
 	);
 }
 
-/** Native OCR review of the delta. Memoized per task, so a rerun after a crash doesn't pay for it twice. */
-export async function ocrStage(runtime: AnyRuntime, p: Prepared, context: Context): Promise<OcrReviewOutcome> {
+/** Where a task keeps OCR's result for `p`'s delta. */
+export const ocrMemoKey = (p: Prepared) => `ocr:${p.deltaFrom.slice(0, 12)}..${p.headSha.slice(0, 12)}`;
+
+/**
+ * Native OCR review of the delta. Memoized per task, so a rerun after a crash doesn't pay for it twice.
+ * A usage limit stops the stage with `RetryLater` (the caller decides: wait, or stop and come back) unless
+ * `acceptPartial` is set (the review's last try): then it goes on with what OCR produced, marked as such.
+ */
+export async function ocrStage(
+	runtime: AnyRuntime,
+	p: Prepared,
+	context: Context,
+	opts: { acceptPartial?: boolean } = {},
+): Promise<OcrReviewOutcome> {
 	const s = services();
 	const ocrEnvOpts: OcrEnvOptions = {
 		...(s.config.pipeline.ocrHome ? { home: s.config.pipeline.ocrHome } : {}),
 		...(s.config.pipeline.ocrApiKey ? { apiKey: s.config.pipeline.ocrApiKey } : {}),
 		extraHeaders: s.config.pipeline.ocrExtraHeaders,
 	};
-	const key = `ocr:${p.deltaFrom.slice(0, 12)}..${p.headSha.slice(0, 12)}`;
+	// the tools dir first (a pinned or stub binary), then PATH
+	const ocrBin = binResolver(s.scanners.toolsDir)("ocr");
+	const key = ocrMemoKey(p);
 	// OCR is told to skip excluded paths; a comment on one anyway is dropped (stored results stay raw)
 	const exclude = p.base.config.exclude;
 	const kept = (r: OcrReviewOutcome): OcrReviewOutcome =>
@@ -75,7 +101,8 @@ export async function ocrStage(runtime: AnyRuntime, p: Prepared, context: Contex
 	if (!preview)
 		try {
 			preview = await ocrPreview({
-				bin: "ocr",
+				bin: ocrBin,
+				...(s.roles.ocr.chain[0] ? { model: s.roles.ocr.chain[0].modelId } : {}),
 				worktree: p.worktree,
 				from: p.deltaFrom,
 				to: p.headSha,
@@ -95,11 +122,35 @@ export async function ocrStage(runtime: AnyRuntime, p: Prepared, context: Contex
 		...(preview ? { preview } : {}),
 		...(previewError ? { previewError } : {}),
 	});
+	const job = progressJob("ocr");
+	const reused = (r: OcrReviewOutcome, source: "replayed" | "carried") => {
+		progressCached();
+		job.settle(r.status === "failed" ? "failed" : "done", { source, findings: r.findings.length });
+		return r;
+	};
 	const memo = (await runtime.memo(key, context)) as OcrReviewOutcome | undefined;
-	if (memo) return kept(withPreview(memo));
+	if (memo) return reused(kept(withPreview(memo)), "replayed");
+	// OCR's result from the rate-limited review this one replaces (src/durable/carry.ts)
+	const carried = carriedOcr(runtime.taskId);
+	if (carried) {
+		await runtime.memo(key, carried, context);
+		return reused(kept(withPreview(carried as unknown as OcrReviewOutcome)), "carried");
+	}
 	const ocrPrimary = must(s.roles.ocr.chain[0], "ocr role chain is empty");
+	// live progress: OCR reports nothing until it ends, but its session list counts finished files
+	job.running();
+	const expected = preview ? Object.values(preview).filter((f) => f.willReview).length : undefined;
+	const poll = setInterval(() => {
+		void ocrFilesDone(ocrBin, p.worktree, p.deltaFrom, p.headSha, ocrPrimary.modelId, runtime.signal, ocrEnvOpts)
+			.then((n) => {
+				if (n !== undefined) progressFiles(expected ? Math.min(n, expected) : n, expected);
+			})
+			.catch(() => undefined);
+	}, 20_000);
+	poll.unref();
+	const startedAt = Date.now();
 	const r = await ocrReview({
-		bin: "ocr",
+		bin: ocrBin,
 		worktree: p.worktree,
 		from: p.deltaFrom,
 		to: p.headSha,
@@ -113,17 +164,30 @@ export async function ocrStage(runtime: AnyRuntime, p: Prepared, context: Contex
 		scratch: scratchFor(p.worktree, "ocr"),
 		...(p.base.config.background ? { background: p.base.config.background } : {}),
 		signal: runtime.signal,
-	});
-	if (r.quota) {
-		// usage limit: wait for the model and rerun (resuming OCR's session) instead of trusting a partial pass; after
-		// ocrQuotaRetries waits, go on with what it produced
-		for (let n = 0; n < PIPELINE_DEFAULTS.ocrQuotaRetries; n++) {
-			const k = `${key}:quota:${n}`;
-			if (await runtime.memo(k, context)) continue;
-			await runtime.memo(k, true, context);
-			throw new RetryLater(Date.now() + PIPELINE_DEFAULTS.ocrQuotaWaitMs, r.detail ?? "OCR usage limit reached");
-		}
-	}
+	}).finally(() => clearInterval(poll));
+	// OCR's calls at list price, like every other stage's (on the ChatGPT login too): its usage, priced from the catalog
+	const usage = await ocrUsage(ocrBin, p.worktree, p.deltaFrom, p.headSha, startedAt, ocrEnvOpts).catch(
+		() => undefined,
+	);
+	const priced = usage && s.models.getModel(ocrPrimary.provider, ocrPrimary.modelId);
+	if (usage && priced)
+		r.usd = calculateCost(priced, {
+			input: usage.input,
+			output: usage.output,
+			cacheRead: usage.cacheRead,
+			cacheWrite: 0,
+			totalTokens: usage.input + usage.cacheRead + usage.output,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		}).total;
+	if (!r.quota || opts.acceptPartial)
+		job.settle(r.status === "failed" ? "failed" : "done", { findings: r.findings.length });
+	// usage limit: stop and come back (a rerun resumes OCR's session) instead of trusting a partial pass. OCR gives no
+	// reset time, so the retry time is a guess
+	if (r.quota && !opts.acceptPartial)
+		throw new RetryLater(Date.now() + PIPELINE_DEFAULTS.ocrQuotaWaitMs, r.detail ?? "OCR usage limit reached", {
+			model: `ocr/${ocrPrimary.modelId}`,
+			estimated: true,
+		});
 	// pilot logging: the envelope's keys and coverage counts confirm OCR's output shape (no comment text)
 	s.log.info(
 		{
@@ -146,7 +210,9 @@ export async function ocrStage(runtime: AnyRuntime, p: Prepared, context: Contex
 		},
 		"ocr envelope",
 	);
-	if (r.status !== "failed" && !r.quota) await runtime.memo(key, JSON.parse(JSON.stringify(r)) as JsonObject, context);
+	// a result cut short by a momentary rate limit isn't kept (nor handed to another run): the session resumes cheaply
+	if (r.status !== "failed" && !r.quota && !r.throttledOut)
+		await runtime.memo(key, JSON.parse(JSON.stringify(r)) as JsonObject, context);
 	return kept(withPreview(r));
 }
 
@@ -451,7 +517,7 @@ export function funnelOutcome(
 		findings: ocr?.findings ?? [],
 		reviewers: (ok(ocr?.status) ? 1 : 0) + (ok(h?.status) ? 1 : 0) + (ok(v?.status) ? 1 : 0),
 		tokens: (ocr?.tokens ?? 0) + (v?.tokens ?? 0) + (h?.tokens ?? 0),
-		usd: (v?.usd ?? 0) + (h?.usd ?? 0),
+		usd: (ocr?.usd ?? 0) + (v?.usd ?? 0) + (h?.usd ?? 0),
 		models: [`ocr/${ocrModelId}`, ...new Set([v?.model, h?.model].filter((x): x is string => !!x))],
 		fallbackUsed: false,
 		// only a complete pass re-reviewed every delta path; a partial one must not mark absent findings possibly fixed

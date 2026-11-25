@@ -24,6 +24,7 @@ import { services } from "../../runtime.ts";
 import { captureError, withTaskScope } from "../../sentry.ts";
 import { AtlasRepoDoc, OverviewDoc, type PendingAtlasPr, SlotsDoc } from "../docs.ts";
 import { type AtlasStartInput, kickAtlas } from "../slots.ts";
+import { waitOut } from "../unavailable.ts";
 import { type AnyRuntime, commitValue } from "../util.ts";
 
 export type AtlasMergeInput = AtlasStartInput;
@@ -242,14 +243,9 @@ function guardedAtlas<P extends Phase>(
 				await fn(task, runtime, context);
 			} catch (e: unknown) {
 				if (runtime.signal.aborted) throw e;
-				if (e instanceof RetryLater) {
-					s.log.info(
-						{ repo: task.input.repo, phase, retryAt: new Date(e.retryAt).toISOString() },
-						"atlas editor waits",
-					);
-					await runtime.sleepUntil(e.retryAt + 5_000, { phase }, context);
-					return;
-				}
+				// background work nobody waits on: wait the model out
+				if (e instanceof RetryLater)
+					return waitOut(runtime, e, phase, { repo: task.input.repo, task: "atlas-merge" }, context);
 				const msg = redactSecrets(errorMessage(e));
 				s.log.error(
 					{ repo: task.input.repo, phase, task: runtime.taskId, err: serializeError(e) },

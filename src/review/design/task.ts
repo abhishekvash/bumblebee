@@ -13,30 +13,40 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { Context } from "@earendil-works/chord/context";
-import { type ConversationId, defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { type ConversationId, defineExtension, defineTool, type JsonObject } from "@earendil-works/pi-durable";
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
 import { z } from "zod";
 import { codemodeEnabled, REVIEWER_CODEMODE } from "../../agents/codemode.ts";
 import { untrusted } from "../../agents/prompts.ts";
-import { ensureTaskConversation, pool, RetryLater, reportedTurn } from "../../agents/subagent.ts";
+import { conversationUsage, ensureTaskConversation, pool, RetryLater, reportedTurn } from "../../agents/subagent.ts";
 import { bindReviewer, grepTool, listFilesTool, readFileTool, unbindReviewer } from "../../agents/tools.ts";
-import { errorMessage } from "../../core/errors.ts";
+import { errorMessage, isRecord } from "../../core/errors.ts";
 import type { Finding } from "../../core/finding.ts";
 import { must } from "../../core/must.ts";
+import { carriedSubagent, remember } from "../../durable/carry.ts";
 import type { AnyRuntime } from "../../durable/util.ts";
 import { git, isAncestor, showFile } from "../../git/workspace.ts";
 import { buildSnapshot, loadSnapshot, search } from "../../index/embed.ts";
+import { classifyFailure, IN_PROCESS_WAIT_MS, ProviderCooling } from "../../models/admission.ts";
+import type { ModelRef, RoleSpec } from "../../models/index.ts";
 import { withTaskLimit } from "../../models/task-limit.ts";
 import { services } from "../../runtime.ts";
 import { asTool, removeTree, toolDir, toolEnv } from "../../tooluser.ts";
 import type { Prepared } from "../pipeline.ts";
 import { isSource, type Packed, packUnits } from "../plan.ts";
+import { type JobHandle, progressJob, progressPlan, progressWait } from "../progress.ts";
 import { Jev } from "./jev.ts";
 import { composeDesign, type DesignFinding } from "./report.ts";
 
 const run = promisify(execFile);
+/**
+ * Extra tries of a design job that failed on a rate limit, each after the provider's cooldown (which backs off:
+ * src/models/admission.ts `rateLimitBackoff`, about 10 minutes over all of them).
+ */
+const RATE_LIMIT_TRIES = 6;
 const DIR = import.meta.dirname;
 const JEV = join(DIR, "jev.py");
 
@@ -301,7 +311,70 @@ export type DesignOutcome = {
 	findings: Finding[];
 	/** Per plan unit index: read, or the failure (after one retry). Absent when design didn't run. */
 	unitReads?: Record<number, { done: true } | { failed: string }>;
+	/** What this run's design conversations spent (none for results replayed or carried). */
+	tokens?: number;
+	usd?: number;
 };
+
+const TriageSchema = z.object({
+	tier: z.enum(["skip", "light", "full"]),
+	structure: z.number().optional(),
+	new_abstraction: z.number().optional(),
+	reason: z.string().optional(),
+});
+
+/**
+ * `key`'s value: from this task's memo, else carried from the stopped review this one replaces (src/durable/carry.ts),
+ * else `run()`. Whatever it is ends up in the memo and is handed on again if this review stops too.
+ */
+async function finished<T>(
+	runtime: AnyRuntime,
+	key: string,
+	schema: z.ZodType<T>,
+	context: Context,
+	run: () => Promise<T>,
+): Promise<T> {
+	const memo = schema.safeParse(await runtime.memo(key, context));
+	if (memo.success) return memo.data;
+	const carried = schema.safeParse(carriedSubagent(runtime.taskId, key));
+	const value = carried.success ? carried.data : await run();
+	const json = JSON.parse(JSON.stringify(value)) as JsonObject;
+	await runtime.memo(key, json, context);
+	await remember(runtime, key, json, context);
+	return value;
+}
+
+const KeptDesignSchema = DesignResultSchema.and(z.object({ degraded: z.string().nullish() }));
+
+/** A design job's kept result: replayed from this task's memo, or carried (then kept here and handed on again). */
+async function keptResult(
+	runtime: AnyRuntime,
+	key: string,
+	context: Context,
+): Promise<{ result: DesignResult; degraded: string | null; source: "replayed" | "carried" } | undefined> {
+	const split = (v: z.infer<typeof KeptDesignSchema>) => {
+		const { degraded, ...result } = v;
+		return { result, degraded: degraded ?? null };
+	};
+	const memo = KeptDesignSchema.safeParse(await runtime.memo(`${key}:result`, context));
+	if (memo.success) return { ...split(memo.data), source: "replayed" };
+	const carried = KeptDesignSchema.safeParse(carriedSubagent(runtime.taskId, key));
+	if (!carried.success) return undefined;
+	await keepResult(runtime, key, carried.data, context);
+	return { ...split(carried.data), source: "carried" };
+}
+
+async function keepResult(
+	runtime: AnyRuntime,
+	key: string,
+	value: DesignResult & { degraded?: string | null | undefined },
+	context: Context,
+): Promise<void> {
+	const json = JSON.parse(JSON.stringify(value)) as JsonObject;
+	await runtime.memo(`${key}:result`, json, context);
+	// a review that stops hands its finished jobs to the next one (src/durable/carry.ts)
+	await remember(runtime, key, json, context);
+}
 
 export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: Context): Promise<DesignOutcome> {
 	// the repo opted out of AI: no classifier, embedding or model calls
@@ -313,10 +386,15 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 	const snapshotDir = join(s.config.paths.index, p.repo.replace("/", "__"));
 	// huge generated/lock/excluded files stay out of the triage diff (they could overflow git's output buffer)
 	const skipHuge = p.plan.bigNonCode.length ? ["--", ...p.plan.bigNonCode.map((f) => `:(exclude,literal)${f}`)] : [];
-	// 1. triage on the PR diff
-	const triage = await new Jev(s.models, undefined, s.config.TYPESAFE_API_KEY, s.config.models.typesafeModel).triage(
-		await git(p.mirror, ["diff", "--stat", `${p.mergeBase}..${p.headSha}`, ...skipHuge]),
-		await git(p.mirror, ["diff", "-U0", `${p.mergeBase}..${p.headSha}`, ...skipHuge]),
+	// 1. triage on the PR diff. Its tier is part of every job's prompt (so of the keys its results are kept under):
+	// kept and carried like a job's result, so a rerun's triage can't flip the tier and lose the finished jobs
+	const stat = await git(p.mirror, ["diff", "--stat", `${p.mergeBase}..${p.headSha}`, ...skipHuge]);
+	const hunks = await git(p.mirror, ["diff", "-U0", `${p.mergeBase}..${p.headSha}`, ...skipHuge]);
+	const triageKey = `design-triage:${createHash("sha256").update(stat).update("\0").update(hunks).digest("hex").slice(0, 16)}`;
+	const triage = await finished(runtime, triageKey, TriageSchema, context, async () =>
+		TriageSchema.parse(
+			await new Jev(s.models, undefined, s.config.TYPESAFE_API_KEY, s.config.models.typesafeModel).triage(stat, hunks),
+		),
 	);
 	if (triage.tier === "skip")
 		return { status: "skipped", detail: `skipped by triage (structure ${triage.structure ?? "?"})`, findings: [] };
@@ -347,18 +425,38 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 	}
 	// 3. design reviewer conversations over the plan's source units: consecutive units' source sections packed up to the
 	// plan budget (a unit's sections are never split), so a thin slice of a big PR is one conversation, not one per unit
-	const pick = await s.admission.pick("design");
-	if ("unavailable" in pick) {
-		if (pick.retryAt !== undefined) throw new RetryLater(pick.retryAt, pick.unavailable);
-		return {
-			status: "failed",
-			detail: pick.unavailable,
-			findings: [],
-			unitReads: Object.fromEntries(expected.map((k) => [k, { failed: pick.unavailable }])),
-		};
-	}
-	const model = pick.model;
-	const thinking = pick.thinking;
+	/** Until the design provider is usable again: in process when that's soon, else the review waits for it. */
+	const coolDown = async () => {
+		const next = await s.admission.pick("design");
+		if (!("unavailable" in next) || next.retryAt === undefined) return;
+		const wait = next.retryAt - Date.now();
+		if (wait > IN_PROCESS_WAIT_MS)
+			throw new RetryLater(next.retryAt, next.unavailable, next.model ? { model: next.model } : {});
+		const resume = progressWait(next.unavailable, next.retryAt);
+		try {
+			await sleep(Math.max(1000, wait), undefined, { signal: runtime.signal });
+		} finally {
+			resume();
+		}
+	};
+	// the model is picked when a job first needs one (a stage whose jobs all come back finished doesn't wait for it),
+	// sitting out a short cooldown like any other wait for it
+	type Admitted = { model: ModelRef; thinking: RoleSpec["thinking"] } | { unavailable: string };
+	let picked: Promise<Admitted> | undefined;
+	const pickDesign = async (): Promise<Admitted> => {
+		for (;;) {
+			const pick = await s.admission.pick("design");
+			if (!("unavailable" in pick)) return { model: pick.model, thinking: pick.thinking };
+			if (pick.retryAt === undefined) return { unavailable: pick.unavailable };
+			// throws RetryLater when the wait is longer than the review sits out
+			await coolDown();
+		}
+	};
+	const admit = () =>
+		(picked ??= pickDesign().catch((e: unknown) => {
+			picked = undefined;
+			throw e;
+		}));
 	type Job = Packed;
 	const jobs: Job[] = await packUnits(p, expected, isSource);
 	if (jobs.length === 0) return { status: "skipped", detail: "no source changes to review", findings: [] };
@@ -374,17 +472,52 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 		error?: string;
 		/** e.g. a semantic search failure inside this job's sweep */
 		degraded?: string | null;
+		/** Came back finished instead of running: from this task's own memo, or carried from a stopped review. */
+		source?: "replayed" | "carried";
+		/** It failed on a rate limit: worth another try once the provider's cooldown ends. */
+		limited?: true;
+		/** Spend of the conversation that ran here (live progress only). */
+		usd?: number;
 	};
 	const results = new Map<number, Result>();
+	/** What the design conversations that ran here spent, failed rounds included (the review's cost line). */
+	const spent = { tokens: 0, usd: 0 };
+	/** Add one conversation's spend to `spent`; its dollars, or undefined when its usage can't be read. */
+	const spend = async (conversationId: ConversationId): Promise<number | undefined> => {
+		const u = await conversationUsage(runtime, conversationId, context).catch(() => undefined);
+		if (!u) return undefined;
+		spent.tokens += u.tokens;
+		spent.usd += u.usd;
+		return u.usd;
+	};
 	const designJob = async (job: Job, i: number): Promise<void> => {
-		results.set(i, await runJob(job, i));
+		const live = progressJob(`design-${i}`);
+		let r = await runJob(job, i, live);
+		// a rate limit (OpenAI's per-minute token cap, shared with OCR) clears in seconds: wait for the provider's
+		// cooldown and try again, instead of spending the job's one retry on it
+		for (let n = 0; r.limited && n < RATE_LIMIT_TRIES; n++) {
+			live.waiting();
+			await coolDown();
+			r = await runJob(job, i, live);
+		}
+		if (!r.result) s.log.warn({ repo: p.repo, job: jobName(job), error: r.error }, "design job failed");
+		live.settle(r.result ? "done" : "failed", {
+			...(r.source ? { source: r.source } : {}),
+			...(r.result ? { findings: r.result.findings.length } : {}),
+			...(r.usd !== undefined ? { usd: r.usd } : {}),
+		});
+		results.set(i, r);
 	};
 	const parallel = s.config.pipeline.designParallel;
+	progressPlan(jobs.length);
 	await pool(jobs, parallel, designJob);
 	// a failed job gets one more try in this task (a fresh round: new conversation and request id)
-	const retry = jobs.map((job, i) => ({ job, i })).filter(({ i }) => !results.get(i)?.result);
+	// (one that already sat out its rate limits gets none: those tries were its retries)
+	const retry = jobs
+		.map((job, i) => ({ job, i }))
+		.filter(({ i }) => !results.get(i)?.result && !results.get(i)?.limited);
 	if (retry.length) await pool(retry, parallel, ({ job, i }) => designJob(job, i));
-	async function runJob(job: Job, i: number): Promise<Result> {
+	async function runJob(job: Job, i: number, live: JobHandle): Promise<Result> {
 		const name = jobName(job);
 		const others = jobs
 			.filter((_, j) => j !== i)
@@ -408,10 +541,21 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 			.digest("hex")
 			.slice(0, 16);
 		const memoKey = `design:${h}`;
+		// finished already: in this task (a rerun of the phase), or by the stopped review this one replaces
+		const kept = await keptResult(runtime, memoKey, context);
+		if (kept)
+			return {
+				job: i,
+				name,
+				result: kept.result,
+				degraded: kept.degraded,
+				source: kept.source,
+			};
+		const admitted = await admit();
+		if ("unavailable" in admitted) return { job: i, name, error: admitted.unavailable };
+		const { model, thinking } = admitted;
 		const scratch = join(p.worktree, "..", `${p.worktree.split("/").pop()}.design-${h}`);
 		toolDir(scratch);
-		const memoResult = DesignResultSchema.safeParse(await runtime.memo(`${memoKey}:result`, context));
-		if (memoResult.success) return { job: i, name, result: memoResult.data };
 		// a turn that settled without a result must not be replayed: its requestId is idempotent, so a rerun would get the
 		// old failure back forever. Each failed round gets a write-once marker and a fresh conversation and request id.
 		const failedKey = (n: number) => `${memoKey}:failed:${n}`;
@@ -443,18 +587,21 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 			hits: new Map(),
 		};
 		designBindings.set(conversationId, binding);
-		bindReviewer(conversationId, p.worktree);
+		bindReviewer(conversationId, p.worktree).onRead = live.activity;
+		let turn: { status: string } | undefined;
 		try {
-			await withTaskLimit(runtime.taskId, "design", () =>
+			turn = await withTaskLimit(runtime.taskId, "design", () =>
 				s.admission.with(
 					model.provider,
-					() =>
-						reportedTurn(runtime, model.provider, conversationId, requestId, context, async () => {
+					() => {
+						live.running();
+						return reportedTurn(runtime, model.provider, conversationId, requestId, context, async () => {
 							const conv = await runtime.conversation(conversationId, context);
 							if (!conv) throw new Error(`design conversation ${conversationId} missing`);
 							const sub = await conv.submit({ type: "input", requestId, content }, context);
 							return sub.wait(context);
-						}),
+						});
+					},
 					runtime.signal,
 				),
 			);
@@ -467,15 +614,41 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 				if (loaded?.success) binding.result = loaded.data;
 			}
 			if (!binding.result) {
+				await spend(conversationId);
 				await settledFailure();
-				return { job: i, name, error: "ended without submit_design" };
+				// the turn's own reason (a 429, a model error) says more than "no result"
+				const raw: unknown = turn;
+				const why =
+					isRecord(raw) && raw.status !== "done"
+						? `${typeof raw.reason === "string" ? raw.reason : String(raw.status)}${"detail" in raw ? ` ${JSON.stringify(raw.detail ?? "").slice(0, 300)}` : ""}`
+						: "ended without submit_design";
+				return {
+					job: i,
+					name,
+					error: why.slice(0, 300),
+					...(classifyFailure(why) === "rate_limit" ? { limited: true as const } : {}),
+				};
 			}
-			await runtime.memo(`${memoKey}:result`, binding.result, context);
-			return { job: i, name, result: binding.result, degraded: binding.degraded };
+			await keepResult(runtime, memoKey, { ...binding.result, degraded: binding.degraded ?? null }, context);
+			const usd = await spend(conversationId);
+			return {
+				job: i,
+				name,
+				result: binding.result,
+				degraded: binding.degraded,
+				...(usd !== undefined ? { usd } : {}),
+			};
 		} catch (e) {
-			if (runtime.signal.aborted || e instanceof RetryLater) throw e;
+			if (runtime.signal.aborted) throw e;
+			// the circuit opened while this job queued for a slot: nothing ran (no round spent), wait it out and go again.
+			// Checked before RetryLater, which ProviderCooling extends
+			if (e instanceof ProviderCooling) return { job: i, name, error: errorMessage(e).slice(0, 300), limited: true };
+			if (e instanceof RetryLater) throw e;
+			await spend(conversationId);
 			await settledFailure();
-			return { job: i, name, error: errorMessage(e).slice(0, 200) };
+			const why = errorMessage(e);
+			const limited = classifyFailure(why) === "rate_limit";
+			return { job: i, name, error: why.slice(0, 300), ...(limited ? { limited: true as const } : {}) };
 		} finally {
 			designBindings.delete(conversationId);
 			unbindReviewer(conversationId);
@@ -503,6 +676,7 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 				.slice(0, 400),
 			findings: [],
 			unitReads,
+			...spent,
 		};
 	// at most 7 findings across all jobs, each with its whole report section (never sliced mid-finding)
 	const composed = composeDesign(
@@ -530,5 +704,6 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 		...(notes ? { detail: notes } : {}),
 		findings,
 		unitReads,
+		...spent,
 	};
 }

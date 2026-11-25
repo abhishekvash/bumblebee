@@ -2,8 +2,10 @@
  * Single Zod-validated source of truth for all environment variables.
  * Every other module in `src/` reads from `Config` (or the narrow non-server helpers below) instead of `process.env`.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import {
 	ATLAS_AUTO_UPDATE_MODES,
@@ -18,6 +20,8 @@ import {
 	type ProviderId,
 	SERVER_DEFAULTS,
 	THINKING_LEVELS,
+	VENDOR_MODES,
+	type VendorMode,
 	TOOL_USER_DEFAULTS,
 } from "./constants.ts";
 
@@ -153,6 +157,10 @@ const EnvSchema = z.object({
 	TYPESAFE_BASE_URL: optionalString(),
 	OPENAI_API_KEY: optionalString(),
 	OPENAI_RESPONSES_API_KEY: optionalString(),
+	ANTHROPIC_API_KEY: optionalString(),
+	// how each vendor's models are reached (src/config/constants.ts VENDOR_MODES)
+	BB_ANTHROPIC_MODE: nonEmpty(z.enum(VENDOR_MODES).default("auto")),
+	BB_OPENAI_MODE: nonEmpty(z.enum(VENDOR_MODES).default("auto")),
 	// empty string explicitly disables the extra header; only undefined uses the default
 	OCR_LLM_EXTRA_HEADERS: z.string().default(PIPELINE_DEFAULTS.ocrExtraHeaders),
 
@@ -160,7 +168,8 @@ const EnvSchema = z.object({
 	BB_OPUS_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.opusModel)),
 	BB_SOL_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.solModel)),
 	BB_ASTRA_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.astraModel)),
-	BB_DESIGN_PROVIDER: nonEmpty(ProviderEnum.default(MODEL_DEFAULTS.designProvider)),
+	// unset: follows BB_OPENAI_MODE (`api` → openai, otherwise openai-codex)
+	BB_DESIGN_PROVIDER: nonEmpty(ProviderEnum.optional()),
 	BB_DESIGN_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.designModel)),
 	BB_DESIGN_EFFORT: nonEmpty(ThinkingEnum.default(MODEL_DEFAULTS.designEffort)),
 	BB_OCR_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.ocrModel)),
@@ -178,6 +187,8 @@ const EnvSchema = z.object({
 	BB_NUDGE_UNITS: strictInt({ min: 1, def: PIPELINE_DEFAULTS.nudgeUnits, zeroOff: true }),
 	BB_MAX_UNITS: strictInt({ min: 1, def: PIPELINE_DEFAULTS.maxUnits, zeroOff: true }),
 	BB_HUNT_PARALLEL: strictInt({ min: 1, def: PIPELINE_DEFAULTS.huntParallel }),
+	/** Opus conversations at once (hunters, verifier, consolidator) on either route; unset keeps the provider caps. */
+	BB_OPUS_SLOTS: optionalStrictInt(1),
 	BB_DESIGN_PARALLEL: strictInt({ min: 1, def: PIPELINE_DEFAULTS.designParallel }),
 	BB_CHECK_PARALLEL: strictInt({ min: 1, def: PIPELINE_DEFAULTS.checkParallel }),
 	BB_OCR_CONCURRENCY: optionalStrictInt(1),
@@ -214,6 +225,8 @@ export type ToolUserConfig = {
 };
 
 export type ModelConfig = {
+	readonly anthropicMode: VendorMode;
+	readonly openaiMode: VendorMode;
 	readonly opusModel: string;
 	readonly solModel: string;
 	readonly astraModel: string;
@@ -226,6 +239,8 @@ export type ModelConfig = {
 	readonly atlasModel?: string;
 	readonly atlasEffort: (typeof THINKING_LEVELS)[number];
 	readonly disabledProviders: readonly ProviderId[];
+	/** Opus conversations at once on whichever route Opus takes (BB_OPUS_SLOTS); unset keeps the provider caps. */
+	readonly opusSlots?: number;
 	readonly typesafeModel: string;
 	readonly typesafeBaseUrl?: string;
 };
@@ -325,6 +340,12 @@ export function toolUserEnv(env: NodeJS.ProcessEnv = process.env): ToolUserConfi
 	};
 }
 
+/** A checkout's `.tools/` (pinned scanner binaries for local runs, gitignored), when it exists. Local runs only. */
+function repoToolsDir(): string | undefined {
+	const dir = fileURLToPath(new URL("../../.tools", import.meta.url));
+	return existsSync(dir) ? dir : undefined;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 	const parsed = EnvSchema.parse({
 		...env,
@@ -335,6 +356,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 	});
 	const d = parsed.BB_DATA_DIR;
 	const run = join(d, "run");
+	const toolsDir = parsed.BB_TOOLS_DIR;
+	// a mode that needs a key fails here, at startup, not halfway through a review
+	if (parsed.BB_ANTHROPIC_MODE === "api" && !parsed.ANTHROPIC_API_KEY)
+		throw new Error("BB_ANTHROPIC_MODE=api needs ANTHROPIC_API_KEY");
+	if (parsed.BB_OPENAI_MODE === "api" && !parsed.OPENAI_API_KEY)
+		throw new Error("BB_OPENAI_MODE=api needs OPENAI_API_KEY");
+	// OCR on the API (src/review/ocr-review.ts ocrMode): never with `subscription`; with `api`, on
+	// OPENAI_RESPONSES_API_KEY or else OPENAI_API_KEY; with `auto`, only when OPENAI_RESPONSES_API_KEY is set
+	const ocrApiKey =
+		parsed.BB_OPENAI_MODE === "subscription"
+			? undefined
+			: parsed.BB_OPENAI_MODE === "api"
+				? (parsed.OPENAI_RESPONSES_API_KEY ?? parsed.OPENAI_API_KEY)
+				: parsed.OPENAI_RESPONSES_API_KEY;
+	// on the API, OCR gets a home of Bumblebee's own (unless BB_OCR_HOME names one): its config must declare the
+	// `openai-responses` provider (src/review/ocr-review.ts ensureApiProvider), and the user's own OCR config and
+	// login are left alone
+	const ocrHome = parsed.BB_OCR_HOME ?? (ocrApiKey ? join(d, "ocr-api-home") : undefined);
 	const atlasEnabled = parsed.BB_ATLAS_ENABLED;
 	const mcpEnabled = atlasEnabled && (parsed.BB_MCP_ENABLED ?? true);
 	if (mcpEnabled && parsed.BB_MCP_PORT === parsed.BB_PORT) {
@@ -363,13 +402,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 		...(parsed.GITHUB_PRIVATE_KEY ? { GITHUB_PRIVATE_KEY: parsed.GITHUB_PRIVATE_KEY } : {}),
 		...(parsed.GITHUB_WEBHOOK_SECRET ? { GITHUB_WEBHOOK_SECRET: parsed.GITHUB_WEBHOOK_SECRET } : {}),
 		...(parsed.TYPESAFE_API_KEY ? { TYPESAFE_API_KEY: parsed.TYPESAFE_API_KEY } : {}),
-		...(parsed.BB_TOOLS_DIR ? { toolsDir: parsed.BB_TOOLS_DIR } : {}),
+		...(toolsDir ? { toolsDir } : {}),
 		secretFiles,
 		models: {
+			anthropicMode: parsed.BB_ANTHROPIC_MODE,
+			openaiMode: parsed.BB_OPENAI_MODE,
 			opusModel: parsed.BB_OPUS_MODEL,
 			solModel: parsed.BB_SOL_MODEL,
 			astraModel: parsed.BB_ASTRA_MODEL,
-			designProvider: parsed.BB_DESIGN_PROVIDER,
+			designProvider: parsed.BB_DESIGN_PROVIDER ?? (parsed.BB_OPENAI_MODE === "api" ? "openai" : "openai-codex"),
 			designModel: parsed.BB_DESIGN_MODEL,
 			designEffort: parsed.BB_DESIGN_EFFORT,
 			ocrModel: parsed.BB_OCR_MODEL,
@@ -378,6 +419,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 			...(parsed.BB_ATLAS_MODEL ? { atlasModel: parsed.BB_ATLAS_MODEL } : {}),
 			atlasEffort: parsed.BB_ATLAS_EFFORT,
 			disabledProviders: parsed.BB_DISABLE_PROVIDERS,
+			...(parsed.BB_OPUS_SLOTS !== undefined ? { opusSlots: parsed.BB_OPUS_SLOTS } : {}),
 			typesafeModel: parsed.TYPESAFE_MODEL,
 			...(parsed.TYPESAFE_BASE_URL ? { typesafeBaseUrl: parsed.TYPESAFE_BASE_URL } : {}),
 		},
@@ -397,12 +439,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 			checkParallel: parsed.BB_CHECK_PARALLEL,
 			ocrConcurrency:
 				parsed.BB_OCR_CONCURRENCY ??
-				(parsed.OPENAI_RESPONSES_API_KEY
-					? PIPELINE_DEFAULTS.ocrConcurrencyApi
-					: PIPELINE_DEFAULTS.ocrConcurrencySubscription),
+				(ocrApiKey ? PIPELINE_DEFAULTS.ocrConcurrencyApi : PIPELINE_DEFAULTS.ocrConcurrencySubscription),
 			...(parsed.BB_OCR_TIMEOUT_MIN !== undefined ? { ocrTimeoutMin: parsed.BB_OCR_TIMEOUT_MIN } : {}),
-			...(parsed.BB_OCR_HOME ? { ocrHome: parsed.BB_OCR_HOME } : {}),
-			...(parsed.OPENAI_RESPONSES_API_KEY ? { ocrApiKey: parsed.OPENAI_RESPONSES_API_KEY } : {}),
+			...(ocrHome ? { ocrHome } : {}),
+			...(ocrApiKey ? { ocrApiKey } : {}),
 			ocrExtraHeaders: parsed.OCR_LLM_EXTRA_HEADERS,
 			codemode: parsed.BB_CODEMODE,
 			debugReport: parsed.BB_DEBUG_REPORT,
@@ -479,6 +519,42 @@ export function cliAtlasHeaders(env: NodeJS.ProcessEnv = process.env): Record<st
 export function initialLogLevel(env: NodeJS.ProcessEnv = process.env): LogLevel {
 	const parsed = z.enum(LOG_LEVELS).safeParse(env.BB_LOG_LEVEL?.trim());
 	return parsed.success ? parsed.data : SERVER_DEFAULTS.logLevel;
+}
+
+/** Log to stderr instead of stdout: set by commands that print a report on stdout (`bumblebee review`). */
+export function logToStderr(env: NodeJS.ProcessEnv = process.env): boolean {
+	return env.BB_LOG_STDERR === "1";
+}
+
+/**
+ * For a command that prints a report on stdout: logs go to stderr, at `warn` unless BB_LOG_LEVEL says otherwise.
+ * Must run before anything imports `src/log.ts` (see `src/cli-preamble.ts`).
+ */
+export function routeLogsToStderr(env: NodeJS.ProcessEnv = process.env): void {
+	env.BB_LOG_STDERR = "1";
+	if (!env.BB_LOG_LEVEL?.trim()) env.BB_LOG_LEVEL = "warn";
+}
+
+/**
+ * Where the local CLI keeps its state (logins, the OSV database, mirrors, caches): BB_DATA_DIR, else
+ * `$XDG_DATA_HOME/bumblebee`, else `~/.local/share/bumblebee`. Never the server's `/data`.
+ */
+export function localDataDir(env: NodeJS.ProcessEnv = process.env): string {
+	const own = env.BB_DATA_DIR?.trim();
+	if (own) return own;
+	const xdg = env.XDG_DATA_HOME?.trim();
+	return join(xdg || join(env.HOME?.trim() || homedir(), ".local", "share"), "bumblebee");
+}
+
+/** The config for a local run: the environment, with the local data dir and no review debounce. */
+export function loadLocalConfig(env: NodeJS.ProcessEnv = process.env): Config {
+	const tools = env.BB_TOOLS_DIR?.trim() || repoToolsDir();
+	return loadConfig({
+		...env,
+		BB_DATA_DIR: localDataDir(env),
+		BB_DEBOUNCE_MS: "0",
+		...(tools ? { BB_TOOLS_DIR: tools } : {}),
+	});
 }
 
 /**

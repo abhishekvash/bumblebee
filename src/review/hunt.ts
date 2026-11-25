@@ -31,6 +31,7 @@ import {
 	related,
 	severityOf,
 } from "./evidence.ts";
+import { progressPlan } from "./progress.ts";
 import { excludeHint } from "./prompts.ts";
 
 const RawRowSchema = z.object({
@@ -292,6 +293,11 @@ export async function hunt(
 				worktree: a.worktree,
 				extension: HuntTools,
 				maxTurns: 30,
+				// the hunter submits its findings with submit_hunt, not report_findings
+				found: (d) => {
+					const note = parseHuntNote(d.notes.at(-1));
+					return note.ok ? note.data.findings.length : 0;
+				},
 			},
 			context,
 		);
@@ -362,6 +368,7 @@ export async function hunt(
 		}
 	}
 	const parallel = a.parallel ?? PIPELINE_DEFAULTS.huntParallel;
+	progressPlan(units.length);
 	await pool(units, parallel, runUnit);
 	// a failed unit gets one more try in this task (runSubagent starts a fresh round for a settled failure)
 	const retry = units.filter((u) => failures.has(u.index));

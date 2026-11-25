@@ -18,6 +18,7 @@ import { errorMessage } from "../core/errors.ts";
 import { type Finding, fingerprint, SEVERITY_RANK } from "../core/finding.ts";
 import type { LedgerEntry } from "../durable/docs.ts";
 import type { AnyRuntime } from "../durable/util.ts";
+import { services } from "../runtime.ts";
 import { fitDiff } from "./diff-budget.ts";
 import { checkQuotes, type Evidence, EvidenceZod, evidenceSchema, related } from "./evidence.ts";
 import { digest } from "./verify.ts";
@@ -156,7 +157,6 @@ export function selectRecheckCandidates(a: {
 }
 
 const CHUNK = 8;
-const PARALLEL = 2;
 
 function chunkEntries(entries: readonly LedgerEntry[], size = CHUNK): LedgerEntry[][] {
 	const byFile = new Map<string, LedgerEntry[]>();
@@ -220,7 +220,7 @@ export async function recheckOpenFindings(
 	const failures: string[] = [];
 	let failedChunks = 0;
 
-	await pool(chunks, PARALLEL, async (items, i) => {
+	await pool(chunks, services().admission.width("verify"), async (items, i) => {
 		const byFrom = new Map<string, Set<string>>();
 		for (const e of items) {
 			const set = byFrom.get(e.lastSeenSha) ?? new Set<string>();

@@ -50,6 +50,7 @@ export type ReviewStartInput = {
 	aiEnabled: boolean;
 	force?: string;
 	gateOnly?: true;
+	retry?: number;
 	installationId: number;
 };
 
@@ -112,10 +113,13 @@ export async function kick<S extends { phase: string }, R, H extends object>(
 				aiEnabled: p.aiEnabled,
 				...(p.force ? { force: p.force } : {}),
 				...(p.gateOnly ? { gateOnly: true as const } : {}),
+				...(p.retry ? { retry: p.retry } : {}),
 				installationId: state.installationId,
 			},
 			{ ownership: { kind: "conversation" }, conversationId },
 		);
+		// a review that reads code replaces any re-review a rate-limited one scheduled
+		if (!p.gateOnly) state.requeue = null;
 		state.pending = null;
 		state.active = { taskId, generation: p.generation };
 		slots.held[String(taskId)] = next.pr;

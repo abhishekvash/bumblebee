@@ -32,35 +32,10 @@ import { log } from "./log.ts";
 import { Admission } from "./models/admission.ts";
 import { buildRoles, createBumblebeeModels, LOGIN_PROVIDERS } from "./models/index.ts";
 import { ROOT, setServices } from "./runtime.ts";
-import { ADVISORY_SCANNERS } from "./scanners/advisory.ts";
 import { refreshOsvDb } from "./scanners/osv.ts";
-import { binResolver, type ScannerSettings } from "./scanners/registry.ts";
+import { binResolver, osvDbStatus, scannerSettingsFor } from "./scanners/registry.ts";
 import { captureDegraded, captureError, clearDegraded, closeSentry, initSentry, sentryStatus } from "./sentry.ts";
 import { prepareDataDir, runasHelper, selfCheck } from "./tooluser.ts";
-
-function scannerSettings(config: Config): ScannerSettings {
-	return {
-		...(config.toolsDir ? { toolsDir: config.toolsDir } : {}),
-		osvDbDir: config.paths.osvDb,
-		osvMaxDbAgeMs: SERVER_DEFAULTS.osvMaxDbAgeMs,
-		opengrepRules: [join(ROOT, "rules/opengrep/bumblebee-blocking.yml")],
-		extra: ADVISORY_SCANNERS,
-	};
-}
-
-function osvDbStatus(dbDir: string): { ready: boolean; ageHours: number | null; stale: boolean } {
-	try {
-		const mtimeMs = statSync(join(dbDir, "current", ".bb-refreshed")).mtimeMs;
-		const ageMs = Math.max(0, Date.now() - mtimeMs);
-		return {
-			ready: true,
-			ageHours: Math.round((ageMs / 3600_000) * 10) / 10,
-			stale: ageMs > SERVER_DEFAULTS.osvMaxDbAgeMs,
-		};
-	} catch {
-		return { ready: false, ageHours: null, stale: true };
-	}
-}
 
 const STATUS_PROVIDERS: readonly ProviderId[] = ["openai-codex", "claude-code", "openai", "anthropic"];
 const LISTEN_FATAL_CODES = new Set<string | number>(["EADDRINUSE", "EACCES", "EADDRNOTAVAIL"]);
@@ -211,6 +186,7 @@ export async function startServer(config: Config): Promise<void> {
 	const admission = new Admission(models, {
 		roles,
 		disabledProviders: config.models.disabledProviders,
+		...(config.models.opusSlots ? { opusSlots: config.models.opusSlots } : {}),
 	});
 	const settings: RouteSettings & { debounceMs: number; atlasEnabled: boolean } = {
 		maxReviews: config.BB_MAX_REVIEWS,
@@ -233,7 +209,7 @@ export async function startServer(config: Config): Promise<void> {
 		roles,
 		admission,
 		workspace,
-		scanners: scannerSettings(config),
+		scanners: scannerSettingsFor(config),
 		github: (id) => app.installation(id),
 		botLogin: config.BB_BOT_LOGIN,
 		settings,

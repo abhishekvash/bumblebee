@@ -12,6 +12,15 @@ export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export const PROVIDER_IDS = ["claude-code", "anthropic", "openai-codex", "openai", "typesafe"] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 
+/**
+ * How a vendor's models are reached (BB_ANTHROPIC_MODE, BB_OPENAI_MODE):
+ *   auto:         the subscription login first, the API key as a fallback (when set);
+ *   subscription: the login only, never the paid API;
+ *   api:          the API key only.
+ */
+export const VENDOR_MODES = ["auto", "subscription", "api"] as const;
+export type VendorMode = (typeof VENDOR_MODES)[number];
+
 /** Providers the operator can log into from the CLI (OAuth/device flows). */
 export const LOGIN_PROVIDERS = ["openai-codex"] as const;
 
@@ -79,7 +88,9 @@ export const PIPELINE_DEFAULTS = {
 	ocrBaseTimeoutMin: 30,
 	ocrPerUnitTimeoutMin: 3,
 	ocrMaxTimeoutMin: 180,
-	ocrQuotaRetries: 6,
+	/** How many times one review may stop for an unavailable model and come back (src/durable/unavailable.ts). */
+	modelRetries: 6,
+	/** OCR reports a usage limit without a reset time: retry after this long. */
 	ocrQuotaWaitMs: 30 * 60_000,
 	ocrExtraHeaders: "session-id={ocr_session_key}",
 } as const;

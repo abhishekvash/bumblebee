@@ -19,8 +19,13 @@ const API_KEY_PROVIDERS: ReadonlySet<ProviderId> = new Set(["openai", "anthropic
 
 export function classifyFailure(message: string): FailureKind {
 	const m = message.toLowerCase();
-	if (/claude code billing|usage credits|insufficient_quota|billing|payment|credit balance/.test(m)) return "billing";
-	if (/\b429\b|rate.?limit|too many requests|usage limit|quota exceeded|overloaded/.test(m)) return "rate_limit";
+	// an exhausted balance or quota first: those 429s are billing stops
+	if (/claude code billing|usage credits|insufficient_quota|credit balance|exceeded your current quota/.test(m))
+		return "billing";
+	// then rate limits, before the generic billing words: OpenAI's per-minute 429 ("Rate limit reached … tokens per
+	// min … try again in 1.6s") also says "add a payment method … /account/billing", and is not a billing stop
+	if (/\b429\b|rate.?limit|too many requests|usage[ _]limit|quota[ _]exceeded|overloaded/.test(m)) return "rate_limit";
+	if (/billing|payment/.test(m)) return "billing";
 	if (/\b401\b|\b403\b|unauthori[sz]ed|invalid api key|not logged in|login|expired token|refresh/.test(m))
 		return "auth";
 	if (/timeout|econnreset|socket hang up|\b5\d\d\b|network/.test(m)) return "transient";
@@ -28,7 +33,7 @@ export function classifyFailure(message: string): FailureKind {
 }
 
 /** A "retry after N seconds" hint in a provider error, as an absolute time (bounded to a day). */
-function retryAfterHint(message: string, now: number): number | undefined {
+export function retryAfterHint(message: string, now: number): number | undefined {
 	// "Retry-After: 30", or OpenAI's prose: "Please try again in 649ms" / "in 1.33s" / "in 2m10s" / "in 3m"
 	const toMs = (n: number, unit = "s") => {
 		const u = unit.toLowerCase();
@@ -50,13 +55,22 @@ function retryAfterHint(message: string, now: number): number | undefined {
 		: undefined;
 }
 
-/** Thrown when a role's model is cooling down for longer than an in-process wait; review phases turn it into a durable sleep. */
+/**
+ * Thrown when a role's model is cooling down for longer than an in-process wait. What a task does with it (wait it
+ * out, or stop and say so) is `src/durable/unavailable.ts`'s decision.
+ */
 export class RetryLater extends Error {
 	readonly retryAt: number;
-	constructor(retryAt: number, reason: string) {
+	/** The model that is unavailable, as `provider/model` (for the message people read). */
+	readonly model: string | undefined;
+	/** `retryAt` is a guess (no reset time was given), not the provider's reset time. */
+	readonly estimated: boolean;
+	constructor(retryAt: number, reason: string, opts: { model?: string; estimated?: boolean } = {}) {
 		super(`model unavailable until ${new Date(retryAt).toISOString()}: ${reason}`);
 		this.name = "RetryLater";
 		this.retryAt = retryAt;
+		this.model = opts.model;
+		this.estimated = opts.estimated ?? false;
 	}
 }
 
@@ -66,15 +80,38 @@ export class RetryLater extends Error {
  */
 export class ProviderCooling extends RetryLater {
 	constructor(provider: ProviderId, retryAt: number, reason: string) {
-		super(retryAt, `${provider} cooling down (${reason})`);
+		super(retryAt, `${provider} cooling down (${reason})`, { model: provider });
 		this.name = "ProviderCooling";
 	}
 }
 
-type ProviderState = { inFlight: number; coolUntil: number; reason?: FailureKind; waiters: (() => void)[] };
+type ProviderState = {
+	inFlight: number;
+	coolUntil: number;
+	reason?: FailureKind;
+	waiters: (() => void)[];
+	/** Rate limits in a row (reset by a success): each one backs off longer. */
+	limited: number;
+};
+
+/** The longest wait for a model a review sits out in process; anything longer ends the phase with `RetryLater`. */
+export const IN_PROCESS_WAIT_MS = 120_000;
+
+/**
+ * The cooldown after the `n`th rate limit in a row (1-based): 15s, 30s, 60s, then 2 min, each up to 20% shorter at
+ * random so calls that were refused together don't retry together, and never past `IN_PROCESS_WAIT_MS` (a rate limit
+ * is sat out, not a reason to stop the review). A provider's "try again in 1.9s" is a floor, not the wait: a
+ * per-minute cap shared with other work (OCR fills OpenAI's) refuses an immediate retry again.
+ */
+export function rateLimitBackoff(n: number, random: () => number = Math.random): number {
+	const base = Math.min(IN_PROCESS_WAIT_MS, 15_000 * 2 ** Math.max(0, n - 1));
+	return Math.round(base * (1 - 0.2 * random()));
+}
 
 export type AdmissionOptions = {
 	readonly caps?: Partial<Record<ProviderId, number>>;
+	/** Opus's slots on both its routes (the Claude login and the API), over `caps`. */
+	readonly opusSlots?: number;
 	readonly dailyApiBudgetUsd?: number;
 	readonly roles?: Record<Role, RoleSpec>;
 	readonly disabledProviders?: readonly ProviderId[];
@@ -93,7 +130,11 @@ export class Admission {
 
 	constructor(models: MutableModels, opts: AdmissionOptions = {}) {
 		this.#models = models;
-		this.#caps = { ...MODEL_DEFAULTS.providerCaps, ...opts.caps };
+		this.#caps = {
+			...MODEL_DEFAULTS.providerCaps,
+			...opts.caps,
+			...(opts.opusSlots ? { "claude-code": opts.opusSlots, anthropic: opts.opusSlots } : {}),
+		};
 		this.#roles = opts.roles ?? DEFAULT_ROLES;
 		this.#disabled = new Set(opts.disabledProviders ?? []);
 		this.#dailyApiBudgetUsd = opts.dailyApiBudgetUsd ?? MODEL_DEFAULTS.dailyApiBudgetUsd;
@@ -102,7 +143,7 @@ export class Admission {
 	#st(p: ProviderId): ProviderState {
 		let s = this.#state.get(p);
 		if (!s) {
-			s = { inFlight: 0, coolUntil: 0, waiters: [] };
+			s = { inFlight: 0, coolUntil: 0, waiters: [], limited: 0 };
 			this.#state.set(p, s);
 		}
 		return s;
@@ -131,6 +172,16 @@ export class Admission {
 		return this.#today() < this.#dailyApiBudgetUsd;
 	}
 
+	/**
+	 * How many of `role`'s conversations can run at once: the slot cap of the first usable provider in its chain. A
+	 * stage's pool runs this wide; admission still queues each call, so a fallback with fewer slots just waits.
+	 */
+	width(role: Role): number {
+		const chain = this.#roles[role].chain;
+		const ref = chain.find((r) => !this.#disabled.has(r.provider)) ?? chain[0];
+		return this.#caps[ref.provider];
+	}
+
 	/** When `provider`'s circuit closes again, or undefined when it isn't cooling down. */
 	coolingUntil(provider: ProviderId): number | undefined {
 		const s = this.#st(provider);
@@ -143,23 +194,30 @@ export class Admission {
 		exclude: ReadonlySet<ProviderId> = new Set(),
 	): Promise<
 		| { model: ModelRef; fallback: boolean; thinking: RoleSpec["thinking"]; retryAt?: number }
-		| { unavailable: string; retryAt?: number }
+		| { unavailable: string; retryAt?: number; model?: string }
 	> {
 		const reasons: string[] = [];
 		const chain = this.#roles[role].chain.filter((r) => !this.#disabled.has(r.provider));
 		let retryAt: number | undefined;
+		/** The model whose cooldown ends first: the one the role waits for. */
+		let waitingFor: string | undefined;
+		const cooling = (ref: ModelRef, until: number) => {
+			if (retryAt !== undefined && retryAt <= until) return;
+			retryAt = until;
+			waitingFor = `${ref.provider}/${ref.modelId}`;
+		};
 		for (const [i, ref] of chain.entries()) {
 			const s = this.#st(ref.provider);
 			if (exclude.has(ref.provider)) {
 				// not selectable now, but its cooldown still says when the role can run again
-				if (s.coolUntil > Date.now()) retryAt = retryAt === undefined ? s.coolUntil : Math.min(retryAt, s.coolUntil);
+				if (s.coolUntil > Date.now()) cooling(ref, s.coolUntil);
 				continue;
 			}
 			if (s.coolUntil > Date.now()) {
 				reasons.push(
 					`${ref.provider}: cooling down (${s.reason ?? "unknown"}) until ${new Date(s.coolUntil).toISOString()}`,
 				);
-				retryAt = retryAt === undefined ? s.coolUntil : Math.min(retryAt, s.coolUntil);
+				cooling(ref, s.coolUntil);
 				continue;
 			}
 			if (!(await this.#isConfigured(ref.provider))) {
@@ -183,6 +241,7 @@ export class Admission {
 		return {
 			unavailable: reasons.join("; ") || "no providers configured",
 			...(retryAt !== undefined ? { retryAt } : {}),
+			...(waitingFor !== undefined ? { model: waitingFor } : {}),
 		};
 	}
 
@@ -246,6 +305,7 @@ export class Admission {
 		// failed calls can have spent tokens too
 		if (outcome.usd && API_KEY_PROVIDERS.has(provider)) this.#spentToday = this.#today() + outcome.usd;
 		if (outcome.ok) {
+			this.#st(provider).limited = 0;
 			clearDegraded(`provider.auth.${provider}`);
 			clearDegraded(`provider.billing.${provider}`);
 			return undefined;
@@ -254,8 +314,13 @@ export class Admission {
 		const s = this.#st(provider);
 		const now = Date.now();
 		let until: number;
-		if (kind === "rate_limit") until = outcome.resetAt ?? retryAfterHint(outcome.message, now) ?? now + 5 * 60_000;
-		else if (kind === "billing") until = now + 6 * 3600_000;
+		if (kind === "rate_limit") {
+			// one streak step per cooldown: calls refused together (one per-minute window) are one rate limit, not many
+			if (now >= s.coolUntil) s.limited++;
+			// a reset time or a short "try again in" is a floor under the backoff; no hint at all keeps the 5 minutes
+			const hint = outcome.resetAt ?? retryAfterHint(outcome.message, now);
+			until = hint === undefined ? now + 5 * 60_000 : Math.max(hint, now + rateLimitBackoff(s.limited));
+		} else if (kind === "billing") until = now + 6 * 3600_000;
 		else if (kind === "auth") until = now + 30 * 60_000;
 		else return kind;
 		// never shorten a cooldown another call opened (a billing stop must not be replaced by a 5-minute rate limit)

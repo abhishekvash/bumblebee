@@ -252,3 +252,23 @@ export function runLogin(
 		);
 	});
 }
+
+/**
+ * The same login without a server (the local CLI): `models.login()` runs in this process against its own credential
+ * store, with prompts and events mapped exactly as the socket relays them.
+ */
+export async function loginDirect(
+	models: MutableModels,
+	provider: ProviderId,
+	io: {
+		ask(prompt: LoginPrompt, signal: AbortSignal): Promise<string>;
+		print(event: LoginEvent): void;
+	},
+): Promise<void> {
+	const abort = new AbortController();
+	await models.login(provider, "oauth", {
+		signal: abort.signal,
+		notify: (event: AuthEvent) => io.print(LoginEventSchema.parse(event)),
+		prompt: (prompt: AuthPrompt) => io.ask(LoginPromptSchema.parse(prompt), prompt.signal ?? abort.signal),
+	});
+}

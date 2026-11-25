@@ -80,6 +80,8 @@ type Binding = {
 	reads: ReadSpan[];
 	/** Identifies the turn the results belong to (its requestId), so a long-lived conversation never restores an older turn's. */
 	turn?: string;
+	/** Told the path of each file read_file opens (live progress; src/review/progress.ts). */
+	onRead?: (path: string) => void;
 };
 const bindings = new Map<ConversationId, Binding>();
 
@@ -208,6 +210,7 @@ export const readFileTool = defineTool({
 	execute: async (args, api, context) => {
 		const b = binding(api.conversationId);
 		b.calls++;
+		b.onRead?.(args.path);
 		let p: string;
 		try {
 			p = contain(b.root, args.path);

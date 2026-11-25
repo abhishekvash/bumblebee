@@ -22,13 +22,15 @@ import { AtlasMergeTask } from "./tasks/atlas-merge.ts";
 import { ReconcileTask } from "./tasks/reconcile.ts";
 import { ReplyTools } from "./tasks/reply-tools.ts";
 import { ReplyTask } from "./tasks/reply.ts";
-import { ReviewTask } from "./tasks/review.ts";
+import { ReviewRequeueTask, ReviewTask } from "./tasks/review.ts";
 
-export const ALL_TASKS = [ReviewTask, ReplyTask, ReconcileTask, AtlasMergeTask];
+export const ALL_TASKS = [ReviewTask, ReviewRequeueTask, ReplyTask, ReconcileTask, AtlasMergeTask];
 
 export type OpenHarnessOptions = {
 	/** Called on unrecoverable `storage_failed` reports so the server can exit instead of running as a zombie. */
 	readonly onFatal?: (reason: string, error: unknown) => void;
+	/** Task kinds to install (default: every Bumblebee task). The local review installs only its own. */
+	readonly tasks?: Parameters<typeof defineExtension>[0]["tasks"];
 };
 
 function handleHarnessReport(r: Report, opts?: OpenHarnessOptions): void {
@@ -124,7 +126,7 @@ export async function openHarness(
 	opts?: OpenHarnessOptions,
 ): Promise<Harness> {
 	const registry = createRegistry();
-	registry.install(defineExtension({ name: "bb.tasks", tasks: ALL_TASKS }));
+	registry.install(defineExtension({ name: "bb.tasks", tasks: opts?.tasks ?? ALL_TASKS }));
 	// tool extensions are selected per conversation by name and resolved against this registry
 	registry.install(ReviewerTools);
 	registry.install(REVIEWER_CODEMODE);

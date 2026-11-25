@@ -3,57 +3,39 @@
  * Every phase's output is stored in a task-scoped doc, so a restart resumes at the next phase.
  * Supersede: the router aborts this task; `abort` completes its Check Run as cancelled and releases the slot.
  */
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDocFamily, defineTask, type TaskId, type Tx } from "@earendil-works/pi-durable";
-import { RetryLater, settleAll } from "../../agents/subagent.ts";
 import { FORCE_LABEL } from "../../config/constants.ts";
 import { matchesAny } from "../../config/repo-config.ts";
 import { errorMessage, isRecord, isTransientNetworkError, serializeError, toError } from "../../core/errors.ts";
-import { fingerprint } from "../../core/finding.ts";
+import type { Finding } from "../../core/finding.ts";
 import { must } from "../../core/must.ts";
 import { type PrKey, parsePrKey } from "../../core/pr-key.ts";
 import { redactSecrets } from "../../core/redact.ts";
 import { isAncestor, prDiff, showFile } from "../../git/workspace.ts";
-import { AnchorMap, toReviewComment } from "../../github/diff.ts";
+import { toReviewComment } from "../../github/diff.ts";
 import { checkExternalId, outboxKey, Publisher, withdrawApprovals } from "../../github/outbox.ts";
 import { graphFor } from "../../index/imports.ts";
-import { limitTask, unlimitTask } from "../../models/task-limit.ts";
-import { type Aggregated, aggregate, type CommentGroup } from "../../review/aggregate.ts";
+import type { CommentGroup } from "../../review/aggregate.ts";
 import { type ApprovalDecision, decideApproval } from "../../review/approval.ts";
 import { fileWeights, generatedByHeader, isSkippable } from "../../review/areas.ts";
+import { assess } from "../../review/assess.ts";
 import type { ChecksOutcome } from "../../review/checks.ts";
 import { type CodeownerRule, parseCodeowners } from "../../review/codeowners.ts";
-import {
-	type ConfidenceCoverage,
-	type ConfidenceResult,
-	deterministicHumanReview,
-	scoreConfidence,
-} from "../../review/confidence.ts";
-import { type Coverage, planCoverage } from "../../review/coverage.ts";
+import { type ConfidenceCoverage, type ConfidenceResult, deterministicHumanReview } from "../../review/confidence.ts";
+import type { Coverage } from "../../review/coverage.ts";
 import { chooseDescribeMode, type DescribeOutcome, describeBranch, pruneOverviewPaths } from "../../review/describe.ts";
-import { type DesignOutcome, runDesignCheck } from "../../review/design/task.ts";
-import {
-	claimsFor,
-	consolidateStage,
-	type FunnelWork,
-	finalizeFunnel,
-	funnelOutcome,
-	funnelSummary,
-	huntStage,
-	ocrStage,
-	verifyStage,
-} from "../../review/funnel.ts";
-import { computeGate, type GateResult } from "../../review/gate.ts";
-import { mergeConcurrentLedger, reconcileLedger } from "../../review/ledger.ts";
+import type { DesignOutcome } from "../../review/design/task.ts";
+import { type FunnelWork, ocrMemoKey } from "../../review/funnel.ts";
+import type { GateResult } from "../../review/gate.ts";
+import type { HuntOutcome } from "../../review/hunt.ts";
+import { mergeConcurrentLedger } from "../../review/ledger.ts";
 import { stripDescriptionBlock } from "../../review/markers.ts";
 import {
 	type AiOutcome,
 	changedPathsOf,
 	type Prepared,
 	prepare,
-	runChecks,
 	scan,
 	scratchFor,
 	touchedPathsOf,
@@ -61,19 +43,25 @@ import {
 import { estimate, planSettings } from "../../review/plan.ts";
 import { type RecheckOutcome, recheckOpenFindings, selectRecheckCandidates } from "../../review/recheck.ts";
 import { renderCheck, renderComment, renderDescription, renderSummary, type SizeNote } from "../../review/render.ts";
-import { ROOT, services } from "../../runtime.ts";
+import { runStages, storableStage } from "../../review/stages.ts";
+import { services } from "../../runtime.ts";
 import type { ScanResult } from "../../scanners/types.ts";
 import { captureError, withTaskScope } from "../../sentry.ts";
+import { type CarryScope, clear as clearCarry, collect, load, save, use } from "../carry.ts";
 import {
 	LedgerDoc,
 	type LedgerEntry,
 	OutboxDoc,
 	OverviewDoc,
+	type PendingReview,
+	type PrState,
 	PrStateDoc,
 	type ReviewReason,
+	SlotsDoc,
 	type StoredOverview,
 } from "../docs.ts";
-import { releaseSlot } from "../slots.ts";
+import { enqueueWaiting, kick, releaseSlot } from "../slots.ts";
+import { clockTime, decideUnavailable, MAX_MODEL_RETRIES, RetryLater } from "../unavailable.ts";
 import type { AnyRuntime } from "../util.ts";
 
 export type ReviewInput = {
@@ -90,6 +78,8 @@ export type ReviewInput = {
 	force?: string;
 	/** Re-run of gate + summary/description only (after a waiver or suppression), skipping AI review. */
 	gateOnly?: true;
+	/** Times this review already stopped for an unavailable model and was queued again. */
+	retry?: number;
 	installationId: number;
 };
 
@@ -174,13 +164,21 @@ async function saveWork(runtime: AnyRuntime, context: Context, next: Phase, patc
  * the `ai` phase (restart, or `RetryLater` from a later stage) that reuses a finished durable turn would see none of
  * them; storing the stage's output keeps it. Failed outcomes are not stored, so they are retried.
  */
-async function stage<T>(runtime: AnyRuntime, name: string, context: Context, run: () => Promise<T>): Promise<T> {
+async function stage<T>(
+	runtime: AnyRuntime,
+	name: string,
+	context: Context,
+	run: () => Promise<T>,
+	/** Stage outputs carried over from a review that stopped for a model (`StageCarryDoc`), by stage name. */
+	carried?: Readonly<Record<string, string>>,
+): Promise<T> {
 	const d = await runtime.snapshot(WorkDoc, runtime.taskId, `stage:${name}`, context);
 	const prev = d ? (JSON.parse(d.json) as { done?: T }) : undefined;
 	if (prev && "done" in prev && prev.done !== undefined) return prev.done;
-	const out = await run();
-	const status = isRecord(out) && typeof out.status === "string" ? out.status : undefined;
-	if (out !== undefined && status !== "failed")
+	const was = carried?.[name];
+	const kept = was ? (JSON.parse(was) as { done?: T }) : undefined;
+	const out = kept && "done" in kept && kept.done !== undefined ? kept.done : await run();
+	if (storableStage(out))
 		await runtime.commit(async (tx: Tx) => {
 			(await tx.doc(WorkDoc, runtime.taskId, `stage:${name}`, null)).json = JSON.stringify({ done: out ?? null });
 			return undefined;
@@ -239,7 +237,8 @@ function publisherFor(runtime: AnyRuntime, input: ReviewInput, context: Context)
  * Fault guard: a phase that throws would end the task `faulted` WITHOUT running finish/abort, leaking its slot and
  * leaving its Check Run in progress. Every phase runs through `guarded`, which on error records it, fails the check
  * as "infrastructure error" (fail closed), releases the slot, and ends the task `failed`. Aborts (supersede/close)
- * propagate untouched so the abort handler runs.
+ * propagate untouched so the abort handler runs. A model that is unavailable for longer than an in-process wait
+ * (`RetryLater`) ends the review too, but says so and queues its own re-review (`stopForModel`).
  */
 function guarded<P extends Phase>(
 	phase: P,
@@ -251,16 +250,7 @@ function guarded<P extends Phase>(
 				await fn(task, runtime, context);
 			} catch (e: unknown) {
 				if (runtime.signal.aborted) throw e;
-				// Model rate-limited (no cross-model fallback): sleep durably until it is free, then rerun this phase.
-				// The review keeps its slot; work done earlier in the phase is memoized (subagent conversations by key).
-				if (e instanceof RetryLater) {
-					services().log.info(
-						{ pr: task.input.pr, phase, retryAt: new Date(e.retryAt).toISOString() },
-						"model busy; review waits",
-					);
-					await runtime.sleepUntil(e.retryAt + 5_000, { phase }, context);
-					return;
-				}
+				if (e instanceof RetryLater) return stopForModel(runtime, task.input, phase, e, context);
 				// raw service/subprocess errors can carry credentials (e.g. git argv): redact before logging or storing,
 				// and never publish them; the Check Run gets a fixed message with the phase and task id to correlate
 				const message = redactSecrets(errorMessage(e));
@@ -291,80 +281,185 @@ function guarded<P extends Phase>(
 						reason: task.input.reason,
 					},
 				});
-				try {
-					const s = services();
-					const w = await work(runtime, context).catch(() => undefined);
-					const { owner, repo, number } = parsePrKey(task.input.pr);
-					const failed = {
-						status: "completed" as const,
-						conclusion: "failure" as const,
-						title: "Bumblebee hit an internal error",
-						summary: `Phase \`${phase}\` failed (task ${runtime.taskId}; details are in the server log).\n\nRe-run the check or comment \`@bumblebee review\`.`,
-					};
-					const gh = s.github(task.input.installationId);
-					const checkRunId = await checkRunIdFor(runtime, task.input, w, context).catch(() => null);
-					if (checkRunId)
-						await gh.updateCheckRun(owner, repo, checkRunId, failed).catch((err: unknown) => {
-							s.log.warn({ pr: task.input.pr, phase, err: serializeError(err) }, "failed to mark check run failed");
-						});
-					// failed before its check existed (e.g. in prepare): fail closed with a completed check of its own,
-					// under this run's external_id so a retry of this path finds it instead of adding another
-					else {
-						const ext = checkExternalId(runKeyFor(runtime, task.input), runIdFor(runtime, task.input));
-						if (!(await gh.findCheckRun(owner, repo, task.input.headSha, ext, "Bumblebee").catch(() => undefined)))
-							await gh
-								.createCheckRun(owner, repo, {
-									headSha: task.input.headSha,
-									externalId: ext,
-									name: "Bumblebee",
-									...failed,
-								})
-								.catch((err: unknown) => {
-									s.log.warn(
-										{ pr: task.input.pr, phase, err: serializeError(err) },
-										"failed to create failure check run",
-									);
-								});
-					}
-					// a failed review vouches for nothing: withdraw any standing Bumblebee approval (best effort)
-					await withdrawApprovals(gh, owner, repo, number, {
-						botLogin: s.botLogin,
-						message: `Bumblebee withdrew its auto-approval: the review of \`${task.input.headSha.slice(0, 7)}\` failed.`,
-					}).catch((err: unknown) => {
-						s.log.error(
-							{ pr: task.input.pr, phase, err: serializeError(err) },
-							"auto-approval withdrawal failed after review failure: a Bumblebee approval may still stand",
-						);
-					});
-					// the worktree path is deterministic: remove it even when `prepared` was never saved
-					const name = `pr${number}-g${task.input.generation}`;
-					await s.workspace
-						.remove(
-							w?.prepared
-								? { mirror: w.prepared.mirror, worktree: w.prepared.worktree }
-								: {
-										mirror: s.workspace.mirrorPath(`${owner}/${repo}`),
-										worktree: s.workspace.worktreePath(`${owner}/${repo}`, name),
-									},
-						)
-						.catch((err: unknown) => {
-							s.log.warn(
-								{ pr: task.input.pr, phase, err: serializeError(err) },
-								"failed to remove worktree after failure",
-							);
-						});
-				} catch {
-					/* best effort */
-				}
-				await runtime.commit(async (tx: Tx) => {
-					await release(tx, task.input.pr, runtime.taskId);
-					return {
-						status: "terminal",
-						outcome: { status: "failed", error: { message: `${phase}: ${message.slice(0, 1000)}` } },
-					};
-				}, context);
+				await failReview(runtime, task.input, phase, context, {
+					title: "Bumblebee hit an internal error",
+					summary: `Phase \`${phase}\` failed (task ${runtime.taskId}; details are in the server log).\n\nRe-run the check or comment \`@bumblebee review\`.`,
+					withdrawal: `Bumblebee withdrew its auto-approval: the review of \`${task.input.headSha.slice(0, 7)}\` failed.`,
+					error: `${phase}: ${message.slice(0, 1000)}`,
+				});
 			}
 		});
+}
+
+/**
+ * End a review that can't go on: fail its Check Run closed (creating one if it failed before its check existed),
+ * withdraw a standing approval, drop the worktree, release the slot and end the task `failed`. `andThen` runs in the
+ * terminal commit (a rate-limited review queues its re-review there). Best effort up to the commit, which must land.
+ */
+async function failReview(
+	runtime: AnyRuntime,
+	input: ReviewInput,
+	phase: Phase,
+	context: Context,
+	a: { title: string; summary: string; withdrawal: string; error: string; andThen?: (tx: Tx) => Promise<void> },
+): Promise<void> {
+	try {
+		const s = services();
+		const w = await work(runtime, context).catch(() => undefined);
+		const { owner, repo, number } = parsePrKey(input.pr);
+		const failed = { status: "completed" as const, conclusion: "failure" as const, title: a.title, summary: a.summary };
+		const gh = s.github(input.installationId);
+		const checkRunId = await checkRunIdFor(runtime, input, w, context).catch(() => null);
+		if (checkRunId)
+			await gh.updateCheckRun(owner, repo, checkRunId, failed).catch((err: unknown) => {
+				s.log.warn({ pr: input.pr, phase, err: serializeError(err) }, "failed to mark check run failed");
+			});
+		// failed before its check existed (e.g. in prepare): fail closed with a completed check of its own,
+		// under this run's external_id so a retry of this path finds it instead of adding another
+		else {
+			const ext = checkExternalId(runKeyFor(runtime, input), runIdFor(runtime, input));
+			if (!(await gh.findCheckRun(owner, repo, input.headSha, ext, "Bumblebee").catch(() => undefined)))
+				await gh
+					.createCheckRun(owner, repo, { headSha: input.headSha, externalId: ext, name: "Bumblebee", ...failed })
+					.catch((err: unknown) => {
+						s.log.warn({ pr: input.pr, phase, err: serializeError(err) }, "failed to create failure check run");
+					});
+		}
+		// a failed review vouches for nothing: withdraw any standing Bumblebee approval (best effort)
+		await withdrawApprovals(gh, owner, repo, number, { botLogin: s.botLogin, message: a.withdrawal }).catch(
+			(err: unknown) => {
+				s.log.error(
+					{ pr: input.pr, phase, err: serializeError(err) },
+					"auto-approval withdrawal failed after review failure: a Bumblebee approval may still stand",
+				);
+			},
+		);
+		// the worktree path is deterministic: remove it even when `prepared` was never saved
+		const name = `pr${number}-g${input.generation}`;
+		await s.workspace
+			.remove(
+				w?.prepared
+					? { mirror: w.prepared.mirror, worktree: w.prepared.worktree }
+					: {
+							mirror: s.workspace.mirrorPath(`${owner}/${repo}`),
+							worktree: s.workspace.worktreePath(`${owner}/${repo}`, name),
+						},
+			)
+			.catch((err: unknown) => {
+				s.log.warn({ pr: input.pr, phase, err: serializeError(err) }, "failed to remove worktree after failure");
+			});
+	} catch {
+		/* best effort */
+	}
+	await runtime.commit(async (tx: Tx) => {
+		await a.andThen?.(tx);
+		await release(tx, input.pr, runtime.taskId);
+		return { status: "terminal", outcome: { status: "failed", error: { message: a.error } } };
+	}, context);
+}
+
+/**
+ * What a carried result must match besides the code: whether AI reads code, and whether it's forced past the size
+ * ceiling (the same inputs `runStages` decides by).
+ */
+function carryScope(input: ReviewInput, w: Work, p: Prepared, st: PrState | undefined): CarryScope {
+	return {
+		generation: input.generation,
+		headSha: p.headSha,
+		deltaFrom: p.deltaFrom,
+		configSha: p.defaultSha,
+		aiOn: !input.gateOnly && input.aiEnabled && p.base.config.ai,
+		forced: !!input.force || (!!st?.forceLabel && !!w.forceLabelLive),
+	};
+}
+
+/**
+ * A model this review needs is unavailable for longer than an in-process wait. Don't hold the slot and a
+ * "Reviewing…" check for it: fail the check saying which model and until when, keep what was finished
+ * (src/durable/carry.ts), and queue a re-review of the same head for that time. After `MAX_MODEL_RETRIES` such
+ * stops, ask for a manual one. Only one re-review is ever scheduled per PR: its token lives on the PR state, and any
+ * review that reads code clears it when it starts.
+ */
+async function stopForModel(
+	runtime: AnyRuntime,
+	input: ReviewInput,
+	phase: Phase,
+	e: RetryLater,
+	context: Context,
+): Promise<void> {
+	const s = services();
+	const retries = input.retry ?? 0;
+	const d = decideUnavailable(e, { policy: "fail", retries });
+	const sha = input.headSha.slice(0, 7);
+	const again = d.kind === "fail";
+	s.log.warn(
+		{ pr: input.pr, phase, task: runtime.taskId, model: e.model, retryAt: new Date(e.retryAt).toISOString(), retries },
+		again ? "model unavailable; review stops and requeues" : "model unavailable; review gives up",
+	);
+	const w = await work(runtime, context).catch(() => undefined);
+	const p = w?.prepared;
+	const st = await runtime.snapshot(PrStateDoc, input.pr, context).catch(() => undefined);
+	const scope = w && p ? carryScope(input, w, p, st) : undefined;
+	const carried =
+		again && p
+			? await collect(
+					runtime,
+					{
+						stageOutput: async (name) =>
+							(await runtime.snapshot(WorkDoc, runtime.taskId, `stage:${name}`, context))?.json,
+						ocrKey: ocrMemoKey(p),
+					},
+					context,
+				)
+			: undefined;
+	await failReview(runtime, input, phase, context, {
+		title: "Bumblebee paused: a model is unavailable",
+		summary: again
+			? `${d.note}.\n\nBumblebee re-reviews \`${sha}\` automatically after ${clockTime(d.retryAt)} (retry ${retries + 1} of ${MAX_MODEL_RETRIES}), reusing what this review finished. Commenting \`@bumblebee review\` re-reviews sooner.`
+			: `${d.note}.\n\nBumblebee stopped after ${MAX_MODEL_RETRIES} retries. Comment \`@bumblebee review\` to try again.`,
+		withdrawal: `Bumblebee withdrew its auto-approval: the review of \`${sha}\` is waiting for a model.`,
+		error: `${phase}: ${redactSecrets(e.message).slice(0, 1000)}`,
+		...(again
+			? {
+					andThen: async (tx: Tx) => {
+						// the PR moved on while this review stopped (push, close, draft): its next review isn't this one's
+						const cur = await tx.doc(PrStateDoc, input.pr, { installationId: input.installationId });
+						const current =
+							!cur.closed &&
+							!cur.draft &&
+							cur.generation === input.generation &&
+							cur.epoch === input.epoch &&
+							cur.headSha === input.headSha;
+						if (!current) return;
+						if (scope && carried) await save(tx, input.pr, scope, carried);
+						const token = String(runtime.taskId);
+						cur.requeue = { token };
+						const conv = await tx.createConversation({ ownership: { kind: "ownerless" } });
+						await tx.createTask(
+							ReviewRequeueTask,
+							{
+								pr: input.pr,
+								generation: input.generation,
+								epoch: input.epoch,
+								headSha: input.headSha,
+								at: d.retryAt,
+								token,
+								pending: {
+									generation: input.generation,
+									reason: input.reason,
+									priority: false,
+									full: input.full,
+									aiEnabled: input.aiEnabled,
+									...(input.force ? { force: input.force } : {}),
+									retry: retries + 1,
+								},
+							},
+							{ ownership: { kind: "conversation" }, conversationId: conv.id },
+						);
+					},
+				}
+			: {}),
+	});
 }
 
 export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
@@ -406,18 +501,21 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			}
 			const token = await gh.token();
 			const prepared = await prepare({
-				fullName: `${owner}/${repo}`,
-				cloneUrl: pull.cloneUrl,
-				prNumber: number,
-				headSha: input.headSha,
-				baseSha: input.baseSha,
-				baseRef: input.baseRef,
-				...(pull.defaultBranch ? { defaultBranch: pull.defaultBranch } : {}),
-				generation: input.generation,
+				source: {
+					kind: "pr",
+					repo: `${owner}/${repo}`,
+					cloneUrl: pull.cloneUrl,
+					number,
+					generation: input.generation,
+					headSha: input.headSha,
+					baseSha: input.baseSha,
+					baseRef: input.baseRef,
+					...(pull.defaultBranch ? { defaultBranch: pull.defaultBranch } : {}),
+					...(token ? { token } : {}),
+				},
 				lastReviewedSha: st?.lastReviewedSha ?? null,
 				full: input.full,
 				...(st?.unreadPaths?.length ? { unreadPaths: st.unreadPaths } : {}),
-				...(token ? { token } : {}),
 				workspace: s.workspace,
 				atlasDir: s.config.paths.atlas,
 				planSettings: planSettings(s.config.pipeline),
@@ -476,335 +574,85 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 		ai: guarded("ai", async (task, runtime, context) => {
 			if (await superseded(runtime, task.input, context)) return finishSuperseded(runtime, task.input, context);
 			const { w, prepared: p } = await requireWork(runtime, context);
-			const s = services();
-			const st = await runtime.snapshot(PrStateDoc, task.input.pr, context);
-			// the size policy (plan §3.8): above the ceiling, no per-unit AI stage runs unless a writer forced the review
-			// (`--force` for this head, or the force-review label while it stays); a forced review takes at most one Opus
-			// and one Sol conversation at a time, so other PRs and replies keep a slot
-			const forcedBy = task.input.force
-				? { by: task.input.force, via: "command" as const }
+			const input = task.input;
+			const st = await runtime.snapshot(PrStateDoc, input.pr, context);
+			// a writer forced it: `--force` for this head, or the force-review label while it stays
+			const forcedBy = input.force
+				? { by: input.force, via: "command" as const }
 				: st?.forceLabel && w.forceLabelLive
 					? { by: st.forceLabel.by, via: "label" as const }
 					: undefined;
+			const aiOn = !input.gateOnly && input.aiEnabled && p.base.config.ai;
+			// Never pass Bumblebee's own description block back to reviewers as author-stated PR intent.
+			const authorBody = stripDescriptionBlock(st?.body ?? "");
+			const pr = { title: st?.title ?? "", body: authorBody };
+			// a re-review gets back what the rate-limited review it replaces finished (same code, policy and scope)
+			const carried = input.retry ? await load(runtime, input.pr, carryScope(input, w, p, st), context) : undefined;
+			const changedSet = new Set(p.changedPaths);
+			const ovDoc = await runtime.snapshot(OverviewDoc, input.pr, context);
+			const prevOv = ovDoc?.overview ?? null;
+			/** Per-path hunter summaries: the stored ones still in the PR, updated by this run's hunter. */
+			const summariesWith = (hunted: HuntOutcome | null) => {
+				const out: Record<string, string> = {};
+				for (const [path, sum] of Object.entries(ovDoc?.unitSummariesByPath ?? {}))
+					if (changedSet.has(path)) out[path] = sum;
+				for (const u of hunted?.unitSummaries ?? [])
+					for (const path of u.paths) if (changedSet.has(path)) out[path] = u.summary;
+				return out;
+			};
+			const r = await use(runtime.taskId, carried, () =>
+				runStages(
+					runtime,
+					{
+						prepared: p,
+						scans: w.scans ?? [],
+						pr,
+						aiOn,
+						aiOffReason: st?.authorIsBot
+							? "AI review skipped for bot PR"
+							: !p.base.config.ai
+								? "AI review disabled in repo config"
+								: "AI review disabled",
+						forced: !!forcedBy,
+						memo: (name, run) => stage(runtime, name, context, run, carried?.stages),
+						// the last try takes what OCR produced instead of stopping for its usage limit again
+						acceptPartialOcr: (input.retry ?? 0) >= MAX_MODEL_RETRIES,
+						recheck: (stage1Findings) => recheckLedger(runtime, input, p, pr, st, stage1Findings, context),
+						describe: (pool, hunted) =>
+							describeOverview(runtime, input.reason, p, pr, prevOv, summariesWith(hunted), pool, context),
+					},
+					context,
+				),
+			);
+			const mergedSummaries = summariesWith(r.hunted);
+			// a gate-only re-run keeps the AI coverage of the review it re-gates
+			const aiCoverage =
+				input.gateOnly && st?.aiCoverage?.sha === p.headSha
+					? { full: st.aiCoverage.full, reasons: st.aiCoverage.reasons }
+					: r.aiCoverage;
+			const nextOverview =
+				input.gateOnly && prevOv
+					? pruneOverviewPaths(prevOv, changedSet)
+					: (r.describe?.overview ?? (prevOv ? pruneOverviewPaths(prevOv, changedSet) : null));
+			const overviewStale =
+				!input.gateOnly &&
+				!!prevOv &&
+				(!nextOverview || (nextOverview.sha !== p.headSha && r.describe?.status !== "unchanged"));
 			const tooLarge = p.plan.size === "tooLarge";
-			const aiOn = !task.input.gateOnly && task.input.aiEnabled && p.base.config.ai;
-			// the refusal (and its headline) only applies when AI would run: with AI off, forcing changes nothing
-			const refused = aiOn && tooLarge && !forcedBy;
-			// with AI off the size policy is moot: no size line at all
-			const sizeKind = !aiOn
-				? "normal"
-				: refused
-					? "refused"
-					: tooLarge
-						? "forced"
-						: p.plan.size === "large"
-							? "large"
-							: "normal";
-			if (aiOn && tooLarge && forcedBy) limitTask(runtime.taskId);
-			try {
-				// Never pass Bumblebee's own description block back to reviewers as author-stated PR intent.
-				const authorBody = stripDescriptionBlock(st?.body ?? "");
-				const checksInput = {
-					checks: p.base.checks,
-					worktree: p.worktree,
-					mirror: p.mirror,
-					from: p.deltaFrom,
-					head: p.headSha,
-					// repo `exclude` applies to every check, not only blocking ones
-					deltaPaths: p.deltaPaths.filter((f) => !matchesAny(f, p.base.config.exclude)),
-					title: st?.title ?? "",
-					body: authorBody,
-					scratch: scratchFor(p.worktree, "checks"),
-					plan: p.plan,
-					parallel: s.config.pipeline.checkParallel,
-					astGrepBin: astGrepBin(),
-					aiEnabled: aiOn,
-					...(refused ? { aiSkip: "the PR is too large for an automatic review" } : {}),
-					// blocking checks look at the whole PR (not just the delta) and compare against the merge base
-					prPaths: p.changedPaths.filter((f) => !matchesAny(f, p.base.config.exclude)),
-					mergeBase: p.mergeBase,
-					signal: runtime.signal,
-				};
-				// stage 1 in parallel: native OCR (Sol), focused checks, design review, the blind Opus hunter;
-				// scanners already ran in `scan`
-				const readers = aiOn && !refused;
-				const pr = { title: st?.title ?? "", body: authorBody };
-				const [ocr, checks, design, hunted] = await settleAll([
-					readers ? ocrStage(runtime, p, context) : Promise.resolve(null),
-					stage(runtime, "checks", context, () => runChecks(runtime, checksInput, context)),
-					refused
-						? Promise.resolve<Work["design"]>({
-								status: "skipped",
-								detail: "the PR is too large for an automatic review",
-								findings: [],
-							})
-						: stage(runtime, "design", context, () => runDesign(runtime, p, task.input, context)),
-					readers ? stage(runtime, "hunt", context, () => huntStage(runtime, p, pr, context)) : Promise.resolve(null),
-				]);
-				// stage 2 in parallel: Opus verifier for new claims + Opus recheck for open/unknown ledger entries
-				const claims = claimsFor(w.scans ?? [], ocr, checks);
-				const [verified, rechecked] = aiOn
-					? await settleAll([
-							stage(runtime, "verify", context, () => verifyStage(runtime, p, pr, claims, context)),
-							readers
-								? stage(runtime, "recheck", context, async (): Promise<RecheckOutcome> => {
-										const ledgerDoc = await runtime.snapshot(LedgerDoc, task.input.pr, context);
-										const entries = ledgerDoc?.entries ?? {};
-										const { owner, repo, number } = parsePrKey(task.input.pr);
-										const gh = s.github(task.input.installationId);
-										const threads = Object.keys(entries).length
-											? await gh.reviewThreads(owner, repo, number).catch(() => [])
-											: [];
-										const threadByComment = new Map(threads.map((t) => [t.firstCommentId, t]));
-										const threadFirstBody = new Map(threads.map((t) => [t.firstCommentId, t.firstBody]));
-										const writerLogins = await resolveWriters(
-											gh,
-											owner,
-											repo,
-											st?.author ?? "",
-											s.botLogin,
-											threads.map((t) => t.resolvedBy ?? ""),
-										);
-										const graph = await graphFor(p.mirror, p.headSha, p.repo, s.config.paths.atlas).catch(
-											() => undefined,
-										);
-										const relatedPaths = new Set<string>();
-										if (graph) {
-											for (const dp of p.deltaPaths) {
-												for (const dep of graph.imports[dp] ?? []) relatedPaths.add(dep);
-												for (const caller of graph.importedBy[dp] ?? []) relatedPaths.add(caller);
-											}
-										}
-										const stage1Findings = [
-											...(ocr?.findings ?? []),
-											...(checks?.findings ?? []),
-											...(hunted?.findings ?? []),
-										];
-										const candidates = selectRecheckCandidates({
-											ledger: entries,
-											headSha: p.headSha,
-											deltaPaths: new Set(p.deltaPaths),
-											prPaths: new Set(p.changedPaths),
-											revertedPaths: new Set(p.revertedPaths ?? []),
-											stage1Findings,
-											threadByComment,
-											writerLogins,
-											relatedPaths,
-										});
-										return recheckOpenFindings(
-											runtime,
-											{
-												key: `recheck-${p.headSha.slice(0, 8)}`,
-												headSha: p.headSha,
-												candidates,
-												threadFirstBody,
-												diffFor: (fromSha, paths) => prDiff(p.mirror, fromSha, p.headSha, paths),
-												title: pr.title,
-												body: pr.body,
-												worktree: p.worktree,
-											},
-											context,
-										);
-									})
-								: Promise.resolve(null),
-						])
-					: ([null, null] as const);
-				const fw: FunnelWork = { verify: verified, hunt: hunted };
-				const changedSet = new Set(p.changedPaths);
-				const ovDoc = await runtime.snapshot(OverviewDoc, task.input.pr, context);
-				const mergedSummaries: Record<string, string> = {};
-				for (const [path, sum] of Object.entries(ovDoc?.unitSummariesByPath ?? {})) {
-					if (changedSet.has(path)) mergedSummaries[path] = sum;
-				}
-				for (const u of hunted?.unitSummaries ?? []) {
-					for (const path of u.paths) if (changedSet.has(path)) mergedSummaries[path] = u.summary;
-				}
-				const nonSecurity = (w.scans ?? [])
-					.filter((sc) => !sc.security)
-					.flatMap((sc) => sc.findings)
-					.filter((f) => f.meta?.preexisting !== true);
-				const pool = aiOn
-					? finalizeFunnel(
-							[...(ocr?.findings ?? []), ...(checks?.findings ?? []), ...(design?.findings ?? []), ...nonSecurity],
-							fw,
-						)
-					: [];
-
-				// stage 3 in parallel: Opus consolidation + PR overview narrator
-				const [consolidated, described] = await settleAll([
-					aiOn
-						? stage(runtime, "consolidate", context, () => consolidateStage(runtime, p, pr, pool, context))
-						: Promise.resolve(null),
-					readers && p.base.config.description.enabled
-						? stage(runtime, "describe", context, async (): Promise<DescribeOutcome> => {
-								const prevOv = ovDoc?.overview ?? null;
-								const prevIsAncestor = prevOv
-									? await isAncestor(p.mirror, prevOv.sha, p.headSha).catch(() => false)
-									: false;
-								let filesAddedOrRemoved = false;
-								let deltaLines = p.plan.totalLines;
-								let rawDeltaFromOv = p.deltaPaths;
-								if (prevOv && prevIsAncestor) {
-									const prevPaths = new Set(
-										await changedPathsOf(p.mirror, prevOv.mergeBase, prevOv.sha).catch(() => []),
-									);
-									filesAddedOrRemoved =
-										prevPaths.size !== changedSet.size || p.changedPaths.some((path) => !prevPaths.has(path));
-									const weights = await fileWeights(p.mirror, prevOv.sha, p.headSha).catch(() => []);
-									deltaLines = weights.reduce((sum, x) => sum + x.added + x.deleted, 0);
-									rawDeltaFromOv = await changedPathsOf(p.mirror, prevOv.sha, p.headSha).catch(() => p.deltaPaths);
-								}
-								const trueDeltaPaths = rawDeltaFromOv.filter((path) => !p.carriedPaths?.includes(path));
-								const mode = chooseDescribeMode(prevOv, {
-									baseSha: p.baseSha,
-									mergeBase: p.mergeBase,
-									reason: task.input.reason,
-									incremental: p.incremental,
-									prevIsAncestor,
-									filesAddedOrRemoved,
-									trueDeltaPaths,
-									deltaLines,
-								});
-								const codeownerRules = p.base.codeowners ? parseCodeowners(p.base.codeowners) : [];
-								const detTriggers = deterministicHumanReview({
-									changedPaths: p.changedPaths,
-									coverage: { full: true, reasons: [] },
-									humanPaths: p.base.config.description.humanPaths,
-									respectCodeowners: p.base.config.description.respectCodeowners,
-									codeownerRules,
-								});
-								const deterministicPaths = [...new Set(detTriggers.flatMap((t) => t.paths))];
-								const existingFindings = pool
-									.filter((f) => f.meta?.verify !== "refuted" && f.meta?.placement !== "merged")
-									.map((f) => ({ path: f.path, title: f.title }));
-								return describeBranch(
-									runtime,
-									{
-										key: `describe-${p.headSha.slice(0, 8)}`,
-										mode,
-										prepared: p,
-										title: pr.title,
-										authorBody,
-										prevOverview: prevOv,
-										unitSummariesByPath: mergedSummaries,
-										existingFindings,
-										deterministicPaths,
-									},
-									context,
-								);
-							})
-						: Promise.resolve(null),
-				]);
-				if (consolidated) fw.consolidate = consolidated;
-
-				const ocrModelId = s.roles.ocr.chain[0]?.modelId;
-				const aiOutcome = refused
-					? {
-							...funnelOutcome(null, fw, ocrModelId),
-							status: "skipped" as const,
-							detail: "the PR is too large for an automatic review",
-						}
-					: { ...funnelOutcome(ocr, fw, ocrModelId), findings: [...(ocr?.findings ?? [])] };
-				if (rechecked) {
-					aiOutcome.tokens += rechecked.tokens;
-					aiOutcome.usd += rechecked.usd;
-				}
-				if (described) {
-					aiOutcome.tokens += described.tokens;
-					aiOutcome.usd += described.usd;
-				}
-
-				const cov = planCoverage({
-					plan: p.plan,
-					aiOn,
-					refused,
-					hunt: {
-						state: !aiOn
-							? { kind: "off", why: "AI off" }
-							: refused
-								? { kind: "skipped", why: "too large" }
-								: !hunted || hunted.status === "skipped"
-									? { kind: "skipped", why: hunted?.detail ?? "nothing to read" }
-									: { kind: "ran" },
-						...(hunted?.unitReads ? { reads: hunted.unitReads } : {}),
-					},
-					design: {
-						state:
-							!design || design.status === "disabled"
-								? { kind: "off", why: design?.detail ?? "disabled" }
-								: design.status === "skipped"
-									? { kind: "skipped", why: design.detail ?? "skipped" }
-									: design.status === "failed" && !design.unitReads
-										? { kind: "failed", why: design.detail ?? "failed" }
-										: { kind: "ran" },
-						...(design?.unitReads ? { reads: design.unitReads } : {}),
-					},
-					checks: [...new Set([...Object.keys(checks?.reads ?? {}), ...Object.keys(checks?.scanned ?? {})])].map(
-						(origin) => ({
-							name: origin.replace(/^check:/, ""),
-							reads: checks?.reads?.[origin] ?? {},
-							...(checks?.matched?.[origin] ? { files: checks.matched[origin] } : {}),
-							...(checks?.scanned?.[origin] ? { scanned: checks.scanned[origin] } : {}),
-						}),
-					),
-					ocr,
-				});
-
-				let aiCoverage: ConfidenceCoverage;
-				if (task.input.gateOnly && st?.aiCoverage?.sha === p.headSha) {
-					aiCoverage = { full: st.aiCoverage.full, reasons: st.aiCoverage.reasons };
-				} else {
-					const reasons: string[] = [];
-					if (!aiOn) {
-						reasons.push(
-							st?.authorIsBot
-								? "AI review skipped for bot PR"
-								: !p.base.config.ai
-									? "AI review disabled in repo config"
-									: "AI review disabled",
-						);
-					} else if (refused) {
-						reasons.push(`PR exceeds automatic AI review ceiling (${p.plan.units.length} units)`);
-					} else {
-						if (aiOutcome.status === "failed") reasons.push("AI review failed");
-						for (const g of cov.gaps) {
-							if (g.stage === "design review") continue;
-							reasons.push(`${g.stage} missed ${g.paths.length} file(s)`);
-						}
-						if (verified?.status === "failed" || verified?.status === "partial")
-							reasons.push(`Opus verifier ${verified.status}`);
-						if (cov.unread.length > 0) reasons.push(`${cov.unread.length} file(s) not read by AI`);
-					}
-					aiCoverage = { full: reasons.length === 0, reasons: [...new Set(reasons)] };
-				}
-
-				const prevOv = ovDoc?.overview ?? null;
-				const nextOverview =
-					task.input.gateOnly && prevOv
-						? pruneOverviewPaths(prevOv, changedSet)
-						: (described?.overview ?? (prevOv ? pruneOverviewPaths(prevOv, changedSet) : null));
-				const overviewStale =
-					!task.input.gateOnly &&
-					!!prevOv &&
-					(!nextOverview || (nextOverview.sha !== p.headSha && described?.status !== "unchanged"));
-
-				await saveWork(runtime, context, "publish", (x) => {
-					x.ai = aiOutcome;
-					x.checks = checks;
-					x.design = design;
-					x.funnel = fw;
-					x.recheck = rechecked;
-					x.describe = described;
-					x.overview = nextOverview;
-					x.overviewStale = overviewStale;
-					x.unitSummariesByPath = mergedSummaries;
-					x.aiCoverage = { sha: p.headSha, full: aiCoverage.full, reasons: [...aiCoverage.reasons] };
-					x.size = { kind: sizeKind, ...(forcedBy && tooLarge ? { forcedBy } : {}) };
-					x.coverage = cov;
-				});
-			} finally {
-				unlimitTask(runtime.taskId);
-			}
+			await saveWork(runtime, context, "publish", (x) => {
+				x.ai = r.ai;
+				x.checks = r.checks;
+				x.design = r.design;
+				x.funnel = r.funnel;
+				x.recheck = r.recheck;
+				x.describe = r.describe;
+				x.overview = nextOverview;
+				x.overviewStale = overviewStale;
+				x.unitSummariesByPath = mergedSummaries;
+				x.aiCoverage = { sha: p.headSha, full: aiCoverage.full, reasons: [...aiCoverage.reasons] };
+				x.size = { kind: r.size, ...(forcedBy && tooLarge ? { forcedBy } : {}) };
+				x.coverage = r.coverage;
+			});
 		}),
 
 		publish: guarded("publish", async (task, runtime, context) => {
@@ -816,40 +664,25 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			const ledgerDoc = await runtime.snapshot(LedgerDoc, input.pr, context);
 			const ledger: Record<string, LedgerEntry> = { ...ledgerDoc?.entries };
 
-			// 1. gate: complete scanner results, before any presentation filtering
-			const gate: GateResult = computeGate(scans, ledger, {
-				checkFindings: w.checks?.findings ?? [],
-				failedChecks: w.checks?.failedBlocking ?? [],
-			});
-
-			// 2. presentation
-			const anchors = AnchorMap.fromDiff(p.diff);
-			const allFindings = finalizeFunnel(
-				[
-					...scans.flatMap((x) => x.findings),
-					...(w.ai?.findings ?? []),
-					...(w.checks?.findings ?? []),
-					...(w.design?.findings ?? []),
-				],
-				w.funnel,
-			);
-			const recheckVerdicts = w.recheck?.verdicts;
-			const agg: Aggregated = aggregate({
-				findings: allFindings,
-				anchors,
+			const aiCoverage: ConfidenceCoverage = w.aiCoverage
+				? { full: w.aiCoverage.full, reasons: w.aiCoverage.reasons }
+				: { full: false, reasons: ["AI coverage unknown"] };
+			// gate + placed findings (src/review/assess.ts); the ledger and confidence follow once comments are posted
+			const verdictOf = assess({
+				prepared: p,
+				scans,
+				ai: w.ai,
+				checks: w.checks,
+				design: w.design,
+				funnel: w.funnel,
+				...(w.coverage ? { coverage: w.coverage } : {}),
+				...(w.recheck !== undefined ? { recheck: w.recheck } : {}),
+				aiCoverage,
 				ledger,
-				minSeverity: p.base.config.minSeverity,
-				completedScanners: new Set(scans.filter((x) => x.completion === "ok").map((x) => x.scanner)),
-				scannerCoverage: new Map(scans.filter((x) => x.covered).map((x) => [x.scanner, new Set(x.covered)] as const)),
-				deltaPaths: new Set(p.deltaPaths),
-				prPaths: new Set(p.changedPaths),
-				checkCoverage: new Map(Object.entries(w.checks?.coverage ?? {}).map(([k, v]) => [k, new Set(v)] as const)),
-				reranOrigins: new Set([...(w.ai?.ranOrigins ?? []), ...(w.checks?.ranOrigins ?? [])]),
-				...(w.coverage ? { reread: w.coverage.reread } : {}),
-				...(recheckVerdicts ? { recheckVerdicts } : {}),
 			});
+			const { gate, agg } = verdictOf;
 
-			// 3. publish: inline comments → threads → resolve fixed → summary → check → PR description (non-blocking)
+			// publish: inline comments → threads → resolve fixed → summary → check → PR description (non-blocking)
 			const pub = publisherFor(runtime, input, context);
 			const runId = `${input.generation}.${runtime.taskId}`;
 			const comments = await prepareInlineComments(p, agg.inline, runId);
@@ -883,49 +716,36 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					: [];
 			const threadByComment = new Map(threads.map((t) => [t.firstCommentId, t]));
 
-			const { nextLedger, fixedNow, possiblyFixed, resolveTargets, fixedNoteTargets } = reconcileLedger({
-				ledger,
-				agg,
-				headSha: input.headSha,
+			const {
+				nextLedger,
+				fixedNow,
+				possiblyFixed,
+				resolveTargets,
+				fixedNoteTargets,
+				writerLogins,
+				confidence,
+				humanTriggers,
+				funnel: fsum,
+			} = await verdictOf.settle({
 				posted,
 				rejectedFps,
 				threadByComment,
 				botLogin: s.botLogin,
-				...(recheckVerdicts ? { recheckVerdicts } : {}),
+				writers: (next) =>
+					resolveWriters(gh, owner, repo, st?.author ?? "", s.botLogin, [
+						...threads.filter((t) => t.isResolved).map((t) => t.resolvedBy ?? ""),
+						...Object.values(next).flatMap((e) => [e.resolvedBy ?? "", e.suppressedBy ?? ""]),
+					]),
 			});
 			for (const r of resolveTargets) await pub.resolveFixed(r.fp, r.commentId, r.threadId, input.headSha);
 			for (const r of fixedNoteTargets) await pub.noteFixed(r.fp, r.commentId, r.threadId, input.headSha);
-
-			const writerLogins = await resolveWriters(gh, owner, repo, st?.author ?? "", s.botLogin, [
-				...threads.filter((t) => t.isResolved).map((t) => t.resolvedBy ?? ""),
-				...Object.values(nextLedger).flatMap((e) => [e.resolvedBy ?? "", e.suppressedBy ?? ""]),
-			]);
 			const writerResolvedComments = new Set(
 				threads
 					.filter((t) => t.isResolved && !!t.resolvedBy && writerLogins.has(t.resolvedBy))
 					.map((t) => t.firstCommentId),
 			);
 			const resolvedComments = new Set(threads.filter((t) => t.isResolved).map((t) => t.firstCommentId));
-
-			const aiCoverage: ConfidenceCoverage = w.aiCoverage
-				? { full: w.aiCoverage.full, reasons: w.aiCoverage.reasons }
-				: { full: false, reasons: ["AI coverage unknown"] };
-			const confidence = scoreConfidence({
-				headSha: input.headSha,
-				gate,
-				entries: Object.values(nextLedger),
-				threadByComment,
-				writerLogins,
-				coverage: aiCoverage,
-			});
 			const codeownerRules = p.base.codeowners ? parseCodeowners(p.base.codeowners) : [];
-			const humanTriggers = deterministicHumanReview({
-				changedPaths: p.changedPaths,
-				coverage: aiCoverage,
-				humanPaths: p.base.config.description.humanPaths,
-				respectCodeowners: p.base.config.description.respectCodeowners,
-				codeownerRules,
-			});
 
 			const autoApproveOn = p.base.config.confidence.autoApprove;
 			const approval = await autoApproval(gh, s.log, runtime.signal, {
@@ -946,18 +766,6 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			const reviewedShas = [...(st?.lastReviewedSha ? [st.lastReviewedSha] : []), input.headSha];
 			const tokens = (w.ai?.tokens ?? 0) + (w.checks?.tokens ?? 0);
 			const usd = (w.ai?.usd ?? 0) + (w.checks?.usd ?? 0);
-			const shownInLists = allFindings.filter((f) => {
-				const lst = ledger[fingerprint(f)]?.status;
-				return lst !== "suppressed" && lst !== "waived";
-			});
-			// a finding with an inline comment (or a would-be-inline one) is in "Fix before merge" already, even when this
-			// run placed it in the summary: never list it twice
-			const fixListed = new Set(
-				Object.values(nextLedger)
-					.filter((e) => e.status === "open" && (e.commentId !== null || e.inSummary))
-					.map((e) => e.fp),
-			);
-			const fsum = w.funnel ? funnelSummary(shownInLists, w.funnel, p.base.config.minSeverity, fixListed) : null;
 			const sizeNote = sizeNoteFor(w, p, usd);
 			const { summary, checkText } = renderSummary({
 				runId,
@@ -1150,6 +958,8 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 						if (w.unitSummariesByPath !== undefined) ov.unitSummariesByPath = w.unitSummariesByPath;
 					}
 				}
+				// a finished review used up (or outdated) what a rate-limited one left for it
+				if (input.retry) await clearCarry(tx, input.pr);
 				await release(tx, input.pr, runtime.taskId);
 				return {
 					status: "terminal",
@@ -1179,6 +989,181 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 			throw e;
 		}
 	},
+});
+
+/** Stage 2's recheck of the PR's open and unknown ledger entries (needs the PR's threads and writers). */
+async function recheckLedger(
+	runtime: AnyRuntime,
+	input: ReviewInput,
+	p: Prepared,
+	pr: { title: string; body: string },
+	st: PrState | undefined,
+	stage1Findings: readonly Finding[],
+	context: Context,
+): Promise<RecheckOutcome> {
+	const s = services();
+	const ledgerDoc = await runtime.snapshot(LedgerDoc, input.pr, context);
+	const entries = ledgerDoc?.entries ?? {};
+	const { owner, repo, number } = parsePrKey(input.pr);
+	const gh = s.github(input.installationId);
+	const threads = Object.keys(entries).length ? await gh.reviewThreads(owner, repo, number).catch(() => []) : [];
+	const threadByComment = new Map(threads.map((t) => [t.firstCommentId, t]));
+	const threadFirstBody = new Map(threads.map((t) => [t.firstCommentId, t.firstBody]));
+	const writerLogins = await resolveWriters(
+		gh,
+		owner,
+		repo,
+		st?.author ?? "",
+		s.botLogin,
+		threads.map((t) => t.resolvedBy ?? ""),
+	);
+	const graph = await graphFor(p.mirror, p.headSha, p.repo, s.config.paths.atlas).catch(() => undefined);
+	const relatedPaths = new Set<string>();
+	if (graph) {
+		for (const dp of p.deltaPaths) {
+			for (const dep of graph.imports[dp] ?? []) relatedPaths.add(dep);
+			for (const caller of graph.importedBy[dp] ?? []) relatedPaths.add(caller);
+		}
+	}
+	const candidates = selectRecheckCandidates({
+		ledger: entries,
+		headSha: p.headSha,
+		deltaPaths: new Set(p.deltaPaths),
+		prPaths: new Set(p.changedPaths),
+		revertedPaths: new Set(p.revertedPaths ?? []),
+		stage1Findings,
+		threadByComment,
+		writerLogins,
+		relatedPaths,
+	});
+	return recheckOpenFindings(
+		runtime,
+		{
+			key: `recheck-${p.headSha.slice(0, 8)}`,
+			headSha: p.headSha,
+			candidates,
+			threadFirstBody,
+			diffFor: (fromSha, paths) => prDiff(p.mirror, fromSha, p.headSha, paths),
+			title: pr.title,
+			body: pr.body,
+			worktree: p.worktree,
+		},
+		context,
+	);
+}
+
+/** Stage 3's branch-overview narrator: a fresh overview, or an update of the PR's last one. */
+async function describeOverview(
+	runtime: AnyRuntime,
+	reason: ReviewReason,
+	p: Prepared,
+	pr: { title: string; body: string },
+	prevOv: StoredOverview | null,
+	unitSummariesByPath: Record<string, string>,
+	pool: readonly Finding[],
+	context: Context,
+): Promise<DescribeOutcome> {
+	const changedSet = new Set(p.changedPaths);
+	const prevIsAncestor = prevOv ? await isAncestor(p.mirror, prevOv.sha, p.headSha).catch(() => false) : false;
+	let filesAddedOrRemoved = false;
+	let deltaLines = p.plan.totalLines;
+	let rawDeltaFromOv = p.deltaPaths;
+	if (prevOv && prevIsAncestor) {
+		const prevPaths = new Set(await changedPathsOf(p.mirror, prevOv.mergeBase, prevOv.sha).catch(() => []));
+		filesAddedOrRemoved = prevPaths.size !== changedSet.size || p.changedPaths.some((path) => !prevPaths.has(path));
+		const weights = await fileWeights(p.mirror, prevOv.sha, p.headSha).catch(() => []);
+		deltaLines = weights.reduce((sum, x) => sum + x.added + x.deleted, 0);
+		rawDeltaFromOv = await changedPathsOf(p.mirror, prevOv.sha, p.headSha).catch(() => p.deltaPaths);
+	}
+	const trueDeltaPaths = rawDeltaFromOv.filter((path) => !p.carriedPaths?.includes(path));
+	const mode = chooseDescribeMode(prevOv, {
+		baseSha: p.baseSha,
+		mergeBase: p.mergeBase,
+		reason,
+		incremental: p.incremental,
+		prevIsAncestor,
+		filesAddedOrRemoved,
+		trueDeltaPaths,
+		deltaLines,
+	});
+	const codeownerRules = p.base.codeowners ? parseCodeowners(p.base.codeowners) : [];
+	const detTriggers = deterministicHumanReview({
+		changedPaths: p.changedPaths,
+		coverage: { full: true, reasons: [] },
+		humanPaths: p.base.config.description.humanPaths,
+		respectCodeowners: p.base.config.description.respectCodeowners,
+		codeownerRules,
+	});
+	const deterministicPaths = [...new Set(detTriggers.flatMap((t) => t.paths))];
+	const existingFindings = pool
+		.filter((f) => f.meta?.verify !== "refuted" && f.meta?.placement !== "merged")
+		.map((f) => ({ path: f.path, title: f.title }));
+	return describeBranch(
+		runtime,
+		{
+			key: `describe-${p.headSha.slice(0, 8)}`,
+			mode,
+			prepared: p,
+			title: pr.title,
+			authorBody: pr.body,
+			prevOverview: prevOv,
+			unitSummariesByPath,
+			existingFindings,
+			deterministicPaths,
+		},
+		context,
+	);
+}
+
+type RequeueInput = {
+	pr: PrKey;
+	generation: number;
+	epoch: number;
+	headSha: string;
+	/** When the model is expected back. */
+	at: number;
+	/** Matches `PrState.requeue` while this is the PR's scheduled re-review. */
+	token: string;
+	/** The review to queue then (same scope as the one that stopped, one retry more). */
+	pending: PendingReview;
+};
+
+/**
+ * bb.review.requeue: the re-review a rate-limited review asked for. Sleeps until the model is back, then queues the
+ * review, unless it's no longer the PR's scheduled re-review: the PR moved on (push, close, draft, reopen), or a
+ * review that reads code started meanwhile (a command, a check re-run: it cleared the token). A gate-only run
+ * (after a waiver) doesn't replace it: the re-review queues behind it, or takes the place of a queued one.
+ */
+export const ReviewRequeueTask = defineTask<RequeueInput, { phase: "sleep" } | { phase: "queue" }, string>({
+	name: "bb.review.requeue",
+	version: 1,
+	initial: () => ({ phase: "sleep" }),
+	phases: {
+		sleep: (task, runtime, context) => runtime.sleepUntil(task.input.at, { phase: "queue" }, context),
+		queue: (task, runtime, context) =>
+			runtime.commit(async (tx: Tx) => {
+				const { pr, generation, epoch, headSha, token, pending } = task.input;
+				const st = await tx.doc(PrStateDoc, pr, { installationId: 0 });
+				const current =
+					!st.closed && !st.draft && st.generation === generation && st.epoch === epoch && st.headSha === headSha;
+				const done = (result: string) => ({
+					status: "terminal" as const,
+					outcome: { status: "completed" as const, result },
+				});
+				if (!current || st.requeue?.token !== token) return done("not needed");
+				st.requeue = null;
+				// a queued review that reads code covers it; a queued gate-only run is covered by it (it gates too)
+				if (st.pending && !st.pending.gateOnly) return done("not needed");
+				st.pending = pending;
+				const slots = await tx.doc(SlotsDoc);
+				enqueueWaiting(slots, pr, pending.priority, Date.now());
+				// behind an active gate-only run it waits in the queue; its release starts it
+				await kick(tx, services().settings, ReviewTask, slots);
+				return done("queued");
+			}, context),
+	},
+	abort: (_task, runtime, context) =>
+		runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
 });
 
 /** Hoisted helper with explicit return type so `ReviewTask`'s own initializer never hits TS7022. */
@@ -1249,17 +1234,6 @@ async function finishSuperseded(runtime: AnyRuntime, input: ReviewInput, context
 	}, context);
 }
 
-async function runDesign(
-	runtime: AnyRuntime,
-	p: Prepared,
-	input: ReviewInput,
-	context: Context,
-): Promise<DesignOutcome> {
-	if (p.base.config.checks.design === false || !input.aiEnabled || !p.base.config.ai)
-		return { status: "disabled", findings: [] };
-	return runDesignCheck(runtime, p, context);
-}
-
 /** Build GitHub review comments with head-file line slices so one-click suggestions are offered only when they fit. */
 async function prepareInlineComments(p: Prepared, groups: readonly CommentGroup[], runId: string) {
 	const blobs = new Map<string, Promise<string[] | undefined>>();
@@ -1299,13 +1273,6 @@ function sizeNoteFor(w: Work, p: Prepared, usd: number): SizeNote | undefined {
 		...(w.size?.forcedBy ? { forcedBy: w.size.forcedBy } : {}),
 		...(sk === "forced" && w.startedAt ? { actual: { minutes: (Date.now() - w.startedAt) / 60_000, usd } } : {}),
 	};
-}
-
-/** ast-grep: tools dir → bundled node_modules binary → PATH. */
-function astGrepBin(): string {
-	const tools = services().scanners.toolsDir;
-	const candidates = [tools ? join(tools, "ast-grep") : "", join(ROOT, "node_modules/.bin/ast-grep")].filter(Boolean);
-	return candidates.find((c) => existsSync(c)) ?? "ast-grep";
 }
 
 const WRITE_PERMS = new Set(["admin", "maintain", "write"]);

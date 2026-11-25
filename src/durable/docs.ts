@@ -35,6 +35,8 @@ export type PendingReview = {
 	force?: string;
 	/** Re-run of gate + summary/description only (after a waiver or suppression), skipping AI review. */
 	gateOnly?: true;
+	/** Times this review already stopped for an unavailable model and was queued again (src/durable/unavailable.ts). */
+	retry?: number;
 };
 
 export type PendingAsk =
@@ -81,6 +83,11 @@ export type PrState = {
 	forceLabel: { by: string; at: number } | null;
 	/** AI coverage record for the last reviewed head, preserved so gate-only waiver/suppression re-runs keep it. */
 	aiCoverage?: { sha: string; full: boolean; reasons: string[] } | null;
+	/**
+	 * The re-review a rate-limited review scheduled (`bb.review.requeue` fires only while its token is here). Any
+	 * review that reads code clears it when it starts: that review replaces the scheduled one.
+	 */
+	requeue?: { token: string } | null;
 	updatedAt: number;
 };
 
@@ -112,6 +119,7 @@ export const PrStateDoc = defineDocFamily<PrState, { installationId: number }>({
 		unreadPaths: [],
 		forceLabel: null,
 		aiCoverage: null,
+		requeue: null,
 		updatedAt: 0,
 	}),
 	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 20,
@@ -156,6 +164,53 @@ export const LedgerDoc = defineDocFamily<Ledger, null>({
 	family: true,
 	initial: () => ({ entries: {} }),
 	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 20,
+});
+
+/**
+ * What a review that stopped for an unavailable model leaves for the review queued to replace it (src/durable/carry.ts):
+ * whole finished stages (focused checks, design review, the hunter), finished subagent runs (by their content-hashed
+ * key: a hunter unit, a verifier chunk…) and OCR's result. Reused only by that re-review, and only for the same
+ * generation, head, delta, config commit and review scope.
+ */
+export type StageCarry = {
+	generation: number;
+	headSha: string;
+	deltaFrom: string;
+	configSha: string;
+	/** The review's scope (AI on, forced): outputs from another scope don't apply. */
+	scope: string;
+	/** Stage name → its stored output (JSON). */
+	stages: Record<string, string>;
+	/** Subagent key → its finished result. */
+	subagents: Record<string, JsonObject>;
+	ocr: JsonObject | null;
+};
+export const StageCarryDoc = defineDocFamily<StageCarry, null>({
+	kind: "bb.stageCarry",
+	version: 1,
+	scope: "session",
+	family: true,
+	initial: () => ({
+		generation: -1,
+		headSha: "",
+		deltaFrom: "",
+		configSha: "",
+		scope: "",
+		stages: {},
+		subagents: {},
+		ocr: null,
+	}),
+	checkpointWhen: () => true,
+});
+
+/** A task's finished subagent runs (key → result), so a review that has to stop can hand them on. */
+export const SubagentDoneDoc = defineDocFamily<{ results: Record<string, JsonObject> }, null>({
+	kind: "bb.subagentDone",
+	version: 1,
+	scope: "task",
+	family: true,
+	initial: () => ({ results: {} }),
+	checkpointWhen: () => true,
 });
 
 /** Delivery ids already routed. Pruned by the reconciler after `INBOX_TTL_MS`. */

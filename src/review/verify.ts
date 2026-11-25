@@ -36,6 +36,7 @@ import {
 	related,
 	severityOf,
 } from "./evidence.ts";
+import { progressPlan } from "./progress.ts";
 import { excludeHint } from "./prompts.ts";
 
 type Status = "confirmed" | "refuted" | "unverified";
@@ -178,6 +179,11 @@ export type VerifyOutcome = {
 	reruns: number;
 	/** Refutations downgraded to unverified because their quotes didn't match what was read. */
 	invalidRefutations: number;
+	/**
+	 * Confirmations downgraded to unverified because no checked quote came from the claim's file or a file connected
+	 * to it: the verifier said yes, the evidence rules said "not shown". Absent in results stored before it was counted.
+	 */
+	invalidConfirmations?: number;
 	reads: number;
 	tokens: number;
 	usd: number;
@@ -189,7 +195,6 @@ export type VerifyOutcome = {
 export const digest = (fps: readonly string[]) => createHash("sha256").update(fps.join(",")).digest("hex").slice(0, 10);
 
 const CHUNK = 8;
-const PARALLEL = 2;
 
 /** Group claims by file, then pack whole files into chunks of up to CHUNK claims (big files split). */
 export function chunkByFile<T extends { f: Finding }>(items: readonly T[], size = CHUNK): T[][] {
@@ -235,6 +240,7 @@ export async function verifyClaims(
 		failedChunks: 0,
 		reruns: 0,
 		invalidRefutations: 0,
+		invalidConfirmations: 0,
 		reads: 0,
 		tokens: 0,
 		usd: 0,
@@ -248,6 +254,7 @@ export async function verifyClaims(
 	].join("");
 	const chunks = chunkByFile(a.candidates.map((f) => ({ f, fp: fingerprint(f) })));
 	out.chunks = chunks.length;
+	progressPlan(chunks.length, `${a.candidates.length} claims`);
 	const failures: string[] = [];
 
 	const runChunk = async (i: number, items: { f: Finding; fp: string }[], retry: boolean) => {
@@ -296,7 +303,7 @@ export async function verifyClaims(
 				).length
 			: 0;
 
-	await pool(chunks, PARALLEL, async (items, i) => {
+	await pool(chunks, services().admission.width("verify"), async (items, i) => {
 		let r = await runChunk(i, items, false);
 		if (r.status === "done" && citedReads(r, items) < Math.ceil(items.length * 0.7)) {
 			out.reruns++;
@@ -361,7 +368,10 @@ export async function verifyClaims(
 			else if (status === "refuted" && relevant.length === 0) {
 				status = "unverified";
 				out.invalidRefutations++;
-			} else if (status === "confirmed" && relevant.length === 0) status = "unverified";
+			} else if (status === "confirmed" && relevant.length === 0) {
+				status = "unverified";
+				out.invalidConfirmations = (out.invalidConfirmations ?? 0) + 1;
+			}
 			const dup = raw.duplicateOf !== undefined ? items[raw.duplicateOf - 1]?.fp : undefined;
 			// reach × impact only rates a confirmed claim; otherwise the claim keeps its own severity. A team check's
 			// severity is the team's decision (its config), never re-rated
