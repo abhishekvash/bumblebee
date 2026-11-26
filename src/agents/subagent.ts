@@ -14,7 +14,7 @@ import { PROVIDER_IDS, type ProviderId } from "../config/constants.ts";
 import { errorMessage, isRecord } from "../core/errors.ts";
 import { carriedSubagent, remember } from "../durable/carry.ts";
 import { type AnyRuntime, commitValue } from "../durable/util.ts";
-import { IN_PROCESS_WAIT_MS, ProviderCooling, RetryLater } from "../models/admission.ts";
+import { billedPerCall, IN_PROCESS_WAIT_MS, ProviderCooling, RetryLater } from "../models/admission.ts";
 import type { ModelRef, Role } from "../models/index.ts";
 import { withTaskLimit } from "../models/task-limit.ts";
 import { type JobHandle, type JobSource, progressJob, progressWait } from "../review/progress.ts";
@@ -97,7 +97,8 @@ export function parseSubagentDone(raw: unknown): SubagentDone | undefined {
 		})),
 		model: d.model,
 		fallback: d.fallback,
-		usage: d.usage,
+		// a result stored before cost meant "billed" holds list price for a subscription's calls too: billed only
+		usage: { tokens: d.usage.tokens, usd: billedPerCall(d.model.provider) ? d.usage.usd : 0 },
 		reported: d.reported,
 		notes: d.notes,
 		calls: d.calls,
@@ -360,15 +361,22 @@ export async function ensureTaskConversation(
 	return (winner ?? created) as ConversationId;
 }
 
-/** Tokens and list-price USD a conversation has used so far (cumulative). */
+/**
+ * Tokens a conversation has used so far (cumulative), and what it was billed: list-price USD of its calls on an API key.
+ * Calls on a subscription login cost nothing per call, so they add tokens but no USD (a cost shown for them would be
+ * made up).
+ */
 export async function conversationUsage(
 	runtime: AnyRuntime,
 	conversationId: ConversationId,
 	context: Context,
 ): Promise<{ tokens: number; usd: number }> {
 	const usage = await runtime.snapshot(UsageDoc, conversationId, context);
-	const models = Object.values(usage?.models ?? {});
-	return { tokens: models.reduce((s, m) => s + m.totalTokens, 0), usd: models.reduce((s, m) => s + m.cost.total, 0) };
+	const models = Object.entries(usage?.models ?? {});
+	return {
+		tokens: models.reduce((s, [, m]) => s + m.totalTokens, 0),
+		usd: models.reduce((s, [key, m]) => s + (billedPerCall(key.split("/")[0] ?? "") ? m.cost.total : 0), 0),
+	};
 }
 
 /**

@@ -149,6 +149,8 @@ export type Placement = {
 	forced?: boolean;
 	/** The group holds a floor finding (possibly a merged member): the inline cap never demotes it. */
 	floor?: boolean;
+	/** Wanted inline, moved to the summary only by the repo's `maxInline` cap: still one to fix before merge. */
+	capped?: boolean;
 };
 
 export type ConsolidateOutcome = {
@@ -182,8 +184,12 @@ function mustInline(f: Finding, minSeverity: Severity): boolean {
 	return f.meta?.verify === "confirmed" && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.high;
 }
 
-/** The funnel's rule: an unverified claim is summary-only (floors aside), whatever the model chooses. */
-const mayInline = (f: Finding) => f.meta?.verify !== "unverified";
+/**
+ * The funnel's rule: an unverified claim is summary-only (floors aside), whatever the model chooses, and so is a low:
+ * Merge Confidence never counts one, so it can't be a "fix before merge" (focused checks follow minSeverity instead).
+ */
+const mayInline = (f: Finding) =>
+	f.meta?.verify !== "unverified" && (f.origin.kind === "check" || SEVERITY_RANK[f.severity] >= SEVERITY_RANK.medium);
 
 /** Severity first, then verified over unverified: the stronger of two findings with one fingerprint. */
 const strength = (f: Finding) => SEVERITY_RANK[f.severity] * 2 + (f.meta?.verify === "unverified" ? 0 : 1);
@@ -240,7 +246,8 @@ export async function consolidate(
 		const inlineFps = Object.entries(out.placements)
 			.filter(([, p]) => p.inline && !p.mergedInto)
 			.sort(([, x], [, y]) => Number(!!y.floor) - Number(!!x.floor) || (x.rank ?? 999) - (y.rank ?? 999));
-		for (const [fp, p] of inlineFps.slice(a.maxInline)) if (!p.floor) out.placements[fp] = { ...p, inline: false };
+		for (const [fp, p] of inlineFps.slice(a.maxInline))
+			if (!p.floor) out.placements[fp] = { ...p, inline: false, capped: true };
 	}
 	out.inline = Object.values(out.placements).filter((p) => p.inline && !p.mergedInto).length;
 	return out;
@@ -546,6 +553,7 @@ export function applyConsolidation(findings: readonly Finding[], c: ConsolidateO
 			placement,
 			...(p.mergedInto ? { mergedInto: p.mergedInto } : {}),
 			...(p.rank !== undefined ? { rank: p.rank } : {}),
+			...(p.capped ? { capped: true } : {}),
 		};
 		const merged = sevByKeeper.get(fp);
 		const severity = merged && SEVERITY_RANK[merged] > SEVERITY_RANK[f.severity] ? merged : f.severity;

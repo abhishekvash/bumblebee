@@ -152,7 +152,7 @@ describe("local review", () => {
 			assert.match(gapped, /Time: 65m of AI review \(ocr 0–34m · verify 34–55m\); 4m paused for rate limits/);
 			assert.match(
 				gapped,
-				/Verifier: 142 claim\(s\) in 19 chunk\(s\), 2 rerun; 3 confirmation\(s\) and 1 refutation\(s\) left unverified/,
+				/Verifier: 142 claim\(s\) in 19 chunk\(s\), 2 rerun; 4 verdict\(s\) quoted no code from a related file/,
 			);
 			assert.match(gapped, /Design review: partial/);
 			assert.match(

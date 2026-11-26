@@ -23,6 +23,8 @@ function dispositionOf(f: Finding, commentId: number | null, inSummary: boolean)
 	if (f.meta?.placement === "merged") return "merged";
 	if (f.origin.kind === "design" && f.meta?.placement !== "inline") return "design";
 	if (f.blocking || commentId !== null || inSummary) return "fix";
+	// the consolidator wanted it inline; only the repo's maxInline cap kept the comment off the PR
+	if (f.meta?.capped === true) return "fix";
 	const v = f.meta?.verify;
 	const p = f.meta?.placement;
 	const isHunter = f.origin.kind === "ai" && f.origin.reviewer === "hunt";

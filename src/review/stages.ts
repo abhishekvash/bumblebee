@@ -34,6 +34,7 @@ import {
 	verifyStage,
 } from "./funnel.ts";
 import type { HuntOutcome } from "./hunt.ts";
+import type { OcrPreview } from "./ocr-review.ts";
 import { type AiOutcome, type Prepared, runChecks, scratchFor } from "./pipeline.ts";
 import { inStage, progressCached, type StageName } from "./progress.ts";
 import type { RecheckOutcome } from "./recheck.ts";
@@ -81,6 +82,8 @@ export type StagesOutcome = {
 	coverage: Coverage;
 	aiCoverage: ConfidenceCoverage;
 	size: SizeKind;
+	/** Which changed files OCR reads, and why it leaves the rest out (when its preview ran). */
+	ocrPreview?: OcrPreview;
 };
 
 const TOO_LARGE = "the PR is too large for an automatic review";
@@ -257,6 +260,7 @@ export async function runStages(runtime: AnyRuntime, i: StagesInput, context: Co
 			coverage,
 			aiCoverage,
 			size,
+			...(ocr?.preview ? { ocrPreview: ocr.preview } : {}),
 		};
 	} finally {
 		unlimitTask(runtime.taskId);

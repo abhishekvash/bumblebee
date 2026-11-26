@@ -8,6 +8,7 @@ import { SEVERITY_RANK } from "../core/finding.ts";
 import type { LedgerEntry } from "../durable/docs.ts";
 import { type CodeownerRule, codeownersFor } from "./codeowners.ts";
 import type { GateResult } from "./gate.ts";
+import { type PathTopic, reviewTopics } from "./topics.ts";
 
 export type ConfidenceBand = 1 | 2 | 3 | 4 | 5;
 export type ClearanceReason =
@@ -51,14 +52,18 @@ export type ConfidenceResult = {
 
 const originFamily = (origin: string) => (origin.startsWith("ai:") ? "ai" : origin);
 
-function isCounted(e: LedgerEntry): e is LedgerEntry & { severity: "critical" | "high" | "medium" } {
+/**
+ * Whether a finding counts towards Merge Confidence. This is also what "Fix before merge" lists (with blocking
+ * findings), so the score and the list can't disagree: lows never count, a medium counts only when it is placed to be
+ * fixed (an inline comment, or would-be-inline), and a high or critical counts wherever it was placed (an unverified
+ * one is listed as such).
+ */
+export function countsTowardMerge(e: LedgerEntry): e is LedgerEntry & { severity: "critical" | "high" | "medium" } {
 	if (e.status === "fixed") return false;
 	if (SEVERITY_RANK[e.severity] < SEVERITY_RANK.medium) return false;
 	if (e.disposition === undefined) return e.blocking || e.commentId !== null || e.inSummary;
 	if (e.disposition === "fix") return true;
-	if (e.disposition === "worth") {
-		return e.verify === "confirmed" || SEVERITY_RANK[e.severity] >= SEVERITY_RANK.high || e.origin === "ai:hunt";
-	}
+	if (e.disposition === "worth") return SEVERITY_RANK[e.severity] >= SEVERITY_RANK.high;
 	return false;
 }
 
@@ -72,12 +77,17 @@ export function scoreConfidence(input: {
 	threadByComment: ReadonlyMap<number, { isResolved: boolean; resolvedBy?: string | null }>;
 	writerLogins: ReadonlySet<string>;
 	coverage: ConfidenceCoverage;
+	/**
+	 * Fingerprints this run reported: two of them near each other are distinct findings of one run (its duplicates were
+	 * merged before the ledger). Without it, entries last seen at the same commit are taken to be one run's.
+	 */
+	seenThisRun?: ReadonlySet<string>;
 }): ConfidenceResult {
-	type Candidate = CountedFinding & { endLine: number; origin: string; deterministic: boolean };
+	type Candidate = CountedFinding & { endLine: number; origin: string; deterministic: boolean; seenAt: string };
 	const raw: Candidate[] = [];
 
 	for (const e of input.entries) {
-		if (!isCounted(e)) continue;
+		if (!countsTowardMerge(e)) continue;
 		const v: 1 | 0.5 =
 			e.deterministic ||
 			e.verify === "confirmed" ||
@@ -130,6 +140,7 @@ export function scoreConfidence(input: {
 			endLine: e.endLine,
 			origin: e.origin,
 			deterministic: e.deterministic,
+			seenAt: e.lastSeenSha,
 			severity: e.severity,
 			v,
 			c,
@@ -140,6 +151,9 @@ export function scoreConfidence(input: {
 
 	// Collapse overlapping non-deterministic live entries (weight > 0, same path + origin family within ±3 lines)
 	// so a reworded re-report cannot double-count the same bug, while zero-weight cleared entries never mask live bugs.
+	// Two entries reported by the same run are distinct findings of that run, whatever the head is now: that run's
+	// duplicates were merged before they reached the ledger, so both count, as both are listed. A rerun at the same
+	// commit is a different run: its reworded re-report of an older entry still collapses into it.
 	const TIER_VALUE: Record<CountedFinding["severity"], number> = { critical: 3, high: 2, medium: 1 };
 	const live = raw
 		.filter((x) => x.weight > 0)
@@ -159,6 +173,8 @@ export function scoreConfidence(input: {
 				a.path.localeCompare(b.path) ||
 				a.startLine - b.startLine,
 		);
+	const sameRun = (x: Candidate, y: Candidate) =>
+		input.seenThisRun ? input.seenThisRun.has(x.fp) && input.seenThisRun.has(y.fp) : x.seenAt === y.seenAt;
 	const collapsedLive: Candidate[] = [];
 	for (const item of live) {
 		if (!item.deterministic) {
@@ -166,6 +182,7 @@ export function scoreConfidence(input: {
 			const dup = collapsedLive.some(
 				(k) =>
 					!k.deterministic &&
+					!sameRun(k, item) &&
 					k.path === item.path &&
 					originFamily(k.origin) === fam &&
 					k.startLine <= item.endLine + 3 &&
@@ -177,7 +194,9 @@ export function scoreConfidence(input: {
 	}
 	const collapsed: Candidate[] = [...collapsedLive, ...cleared];
 
-	const counted: CountedFinding[] = collapsed.map(({ endLine: _e, origin: _o, deterministic: _d, ...rest }) => rest);
+	const counted: CountedFinding[] = collapsed.map(
+		({ endLine: _e, origin: _o, deterministic: _d, seenAt: _s, ...rest }) => rest,
+	);
 	let critical = 0;
 	let high = 0;
 	let medium = 0;
@@ -295,6 +314,8 @@ export type HumanReviewTrigger = {
 	readonly detail?: string;
 	/** `codeowners` triggers only: the raw owners (`@user`, `@org/team`, or email) of these paths. */
 	readonly owners?: readonly string[];
+	/** `codeowners` triggers only: what these paths change, for a person ("About section controls", "12 images in …"). */
+	readonly topics?: readonly string[];
 };
 
 /**
@@ -307,6 +328,8 @@ export function deterministicHumanReview(input: {
 	humanPaths: readonly string[];
 	respectCodeowners: boolean;
 	codeownerRules: readonly CodeownerRule[];
+	/** What each batch of files changes (the hunter's topics), to describe each owner's share. */
+	topics?: readonly PathTopic[];
 }): HumanReviewTrigger[] {
 	const triggers: HumanReviewTrigger[] = [];
 
@@ -351,10 +374,12 @@ export function deterministicHumanReview(input: {
 		for (const { owners, paths } of byOwners.values()) {
 			triggers.push({
 				kind: "codeowners",
-				// Wrap owners in backticks so PR body edits never notify or ping users/teams.
+				// The label keeps owners in backticks (it's shown in the check run, where a mention means nothing); the PR
+				// description mentions them for real from `owners` (src/review/render.ts `ownerMention`).
 				label: `Code owners (${owners.map((o) => `\`${o}\``).join(", ")})`,
 				paths,
 				owners,
+				topics: reviewTopics(paths, input.topics ?? []),
 			});
 		}
 	}

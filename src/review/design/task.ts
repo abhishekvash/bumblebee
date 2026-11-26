@@ -3,7 +3,8 @@
  * section (never inline, never blocking).
  *
  *   design_extract  → jev.py extract (symbols + literals of the changed files)
- *   design_search   → OpenAI-embedding index of the DEFAULT branch (src/index/embed.ts) + rg on literals
+ *   design_search   → OpenAI-embedding index of the default branch, as it is at the PR's head (src/index/embed.ts
+ *                     `snapshotAt`: files that differ re-chunked at head) + rg on literals
  *   design_screen   → Jev (jev.ts: pick-best + pair-screen, composite tiers)
  *
  * Without TYPESAFE_API_KEY triage returns "full" and screening is skipped; without an index the sweep is
@@ -29,12 +30,13 @@ import { must } from "../../core/must.ts";
 import { carriedSubagent, remember } from "../../durable/carry.ts";
 import type { AnyRuntime } from "../../durable/util.ts";
 import { git, isAncestor, showFile } from "../../git/workspace.ts";
-import { buildSnapshot, loadSnapshot, search } from "../../index/embed.ts";
+import { buildSnapshot, loadSnapshot, type SearchIndex, search, snapshotAt } from "../../index/embed.ts";
 import { classifyFailure, IN_PROCESS_WAIT_MS, ProviderCooling } from "../../models/admission.ts";
 import type { ModelRef, RoleSpec } from "../../models/index.ts";
 import { withTaskLimit } from "../../models/task-limit.ts";
 import { services } from "../../runtime.ts";
 import { asTool, removeTree, toolDir, toolEnv } from "../../tooluser.ts";
+import type { UnitReads } from "../coverage.ts";
 import type { Prepared } from "../pipeline.ts";
 import { isSource, type Packed, packUnits } from "../plan.ts";
 import { type JobHandle, progressJob, progressPlan, progressWait } from "../progress.ts";
@@ -57,6 +59,8 @@ const HitSchema = z.object({
 	p: z.number(),
 	via: z.string(),
 	text: z.string(),
+	/** The hit is in a file this PR changes: new code of the same change, not code it can reuse. */
+	inPr: z.boolean().optional(),
 });
 const HitsMapSchema = z.record(z.string(), z.array(HitSchema));
 
@@ -92,7 +96,13 @@ type DesignResult = { report: string; findings: DesignFinding[] };
 type Binding = {
 	worktree: string;
 	mirror: string;
-	snapshotDir: string;
+	/**
+	 * The similarity index as it is at the PR's head (src/index/embed.ts `snapshotAt`), built once per review; when that
+	 * fails, the shared snapshot as it is, with why (the sweep is then degraded, and says so).
+	 */
+	index: () => Promise<{ index?: SearchIndex; degraded?: string }>;
+	/** Files this PR changes (its hits are marked). */
+	prPaths: ReadonlySet<string>;
 	degraded: string | null;
 	scratch: string;
 	/** design_search results by query id, merged across calls (also persisted to scratch/hits.json). */
@@ -121,7 +131,7 @@ const extractTool = defineTool({
 const searchTool = defineTool({
 	name: "design_search",
 	description:
-		"Find existing code on the default branch that does the same job. Give one sentence per behaviour (what the code does), optionally the new symbol's file/start/end so self-hits are removed, and literals to grep. Returns top candidates per sentence with similarity; full text is saved for design_screen.",
+		"Find existing code (the repository as it is at this PR's head) that does the same job; hits in files this PR changes are marked. Give one sentence per behaviour (what the code does), optionally the new symbol's file/start/end so self-hits are removed, and literals to grep. Returns top candidates per sentence with similarity; full text is saved for design_screen.",
 	parameters: obj({
 		queries: arr(obj({ id: str(), sentence: str(), file: opt(str()), start: opt(int()), end: opt(int()) })),
 		literals: opt(arr(str())),
@@ -130,15 +140,22 @@ const searchTool = defineTool({
 	execute: async (args, api) => {
 		const b = requireDesignBinding(api.conversationId);
 		const result: Record<string, Hit[]> = {};
-		const snap = await loadSnapshot(b.snapshotDir).catch(() => undefined);
 		let semanticError: string | undefined;
+		const got = await b.index();
+		const snap = got.index;
+		if (got.degraded && !b.degraded?.includes(got.degraded))
+			b.degraded = b.degraded ? `${b.degraded}; ${got.degraded}` : got.degraded;
 		if (snap) {
 			try {
 				const hits = await search(
 					snap,
 					args.queries.map((q) => ({
 						sentence: q.sentence,
-						self: q.file && q.start && q.end ? { path: q.file, start: q.start, end: q.end } : undefined,
+						// the PR's own code is in the index now: a "./" prefix must not let the new symbol find itself
+						self:
+							q.file && q.start && q.end
+								? { path: q.file.replace(/^(\.\/)+/, ""), start: q.start, end: q.end }
+								: undefined,
 					})),
 					15,
 					{ config: services().config.embed },
@@ -149,8 +166,9 @@ const searchTool = defineTool({
 					result[q.id] = await Promise.all(
 						queryHits.map(async (h) => ({
 							...h,
+							...(b.prPaths.has(h.file) ? { inPr: true } : {}),
 							via: "ck",
-							text: await blobRange(b.mirror, snap.sha, h.file, h.start, h.end).catch(() => ""),
+							text: await blobRange(b.mirror, h.sha, h.file, h.start, h.end).catch(() => ""),
 						})),
 					);
 				}
@@ -180,7 +198,16 @@ const searchTool = defineTool({
 		const summary = Object.fromEntries(
 			Object.entries(result).map(([id, hs]) => [
 				id,
-				hs.slice(0, 5).map((h) => `${h.file}:${h.start}-${h.end} (${h.p})`),
+				// the top five, plus the best three hits outside this PR when the PR's own code took every place
+				[
+					...hs.slice(0, 5),
+					...(hs.slice(0, 5).every((h) => h.inPr)
+						? hs
+								.slice(5)
+								.filter((h) => !h.inPr)
+								.slice(0, 3)
+						: []),
+				].map((h) => `${h.file}:${h.start}-${h.end} (${h.p})${h.inPr ? " [changed in this PR]" : ""}`),
 			]),
 		);
 		return {
@@ -224,7 +251,17 @@ const screenTool = defineTool({
 			reason: `jev unavailable: ${errorMessage(e).slice(0, 200)}`,
 			ranked: hits.slice(0, 3).map((h) => ({ ...h, tier: "review" })),
 		}));
-		return { output: [{ type: "text", text: JSON.stringify(out).slice(0, 20_000) }] };
+		// the PR's own code is a candidate too: the tag says so after screening, where the ranking is read
+		const tagged =
+			isRecord(out) && Array.isArray(out.ranked)
+				? {
+						...out,
+						ranked: out.ranked.map((r: unknown) =>
+							isRecord(r) && typeof r.file === "string" && b.prPaths.has(r.file) ? { ...r, inPr: true } : r,
+						),
+					}
+				: out;
+		return { output: [{ type: "text", text: JSON.stringify(tagged).slice(0, 20_000) }] };
 	},
 });
 
@@ -310,7 +347,7 @@ export type DesignOutcome = {
 	detail?: string;
 	findings: Finding[];
 	/** Per plan unit index: read, or the failure (after one retry). Absent when design didn't run. */
-	unitReads?: Record<number, { done: true } | { failed: string }>;
+	unitReads?: UnitReads;
 	/** What this run's design conversations spent (none for results replayed or carried). */
 	tokens?: number;
 	usd?: number;
@@ -398,8 +435,9 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 	);
 	if (triage.tier === "skip")
 		return { status: "skipped", detail: `skipped by triage (structure ${triage.structure ?? "?"})`, findings: [] };
-	// 2. ensure the index is of the current default branch (built lazily; incremental thanks to the vector cache).
-	// `defaultSha` is the default branch's tip for every PR. Never seed from a stacked PR's merge base: that commit is on
+	// 2. ensure the shared index is of the current default branch (built lazily; incremental thanks to the vector cache);
+	// each review then searches it as it is at its own head (`snapshotAt` below). `defaultSha` is the default branch's
+	// tip for every PR. Never seed from a stacked PR's merge base: that commit is on
 	// the parent PR's branch, and the forward-only rule would then refuse every later refresh.
 	let degraded: string | null = null;
 	const current = (await fs.readFile(join(snapshotDir, "current"), "utf8").catch(() => "")).trim();
@@ -423,6 +461,28 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 				degraded = `index ${current ? "refresh" : "build"} failed: ${errorMessage(e).slice(0, 200)}`;
 			});
 	}
+	// what the reviewers search: the shared index as it is at this PR's head (files that differ re-chunked at head), so a
+	// stacked PR's earlier changes are found and code the PR deleted isn't; built once, on the first search
+	let atHead: Promise<SearchIndex | undefined> | undefined;
+	const index = async (): Promise<{ index?: SearchIndex; degraded?: string }> => {
+		try {
+			const got = await (atHead ??= snapshotAt(snapshotDir, p.mirror, p.headSha, {
+				cacheDir: join(s.config.paths.index, "cache"),
+				config: s.config.embed,
+				signal: runtime.signal,
+			}));
+			return got ? { index: got } : {};
+		} catch (e: unknown) {
+			if (runtime.signal.aborted) throw e;
+			// not kept (a 429 from the embeddings API passes): the next search tries again; this one searches the shared
+			// snapshot as it is, which may hold code the PR changed or deleted
+			atHead = undefined;
+			const why = `index at the PR's head failed (${errorMessage(e).slice(0, 160)}); searched the default branch's`;
+			const shared = await loadSnapshot(snapshotDir).catch(() => undefined);
+			return shared ? { index: shared, degraded: why } : { degraded: why };
+		}
+	};
+	const prPaths = new Set(p.changedPaths);
 	// 3. design reviewer conversations over the plan's source units: consecutive units' source sections packed up to the
 	// plan budget (a unit's sections are never split), so a thin slice of a big PR is one conversation, not one per unit
 	/** Until the design provider is usable again: in process when that's soon, else the review waits for it. */
@@ -581,7 +641,8 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 		const binding: Binding = {
 			worktree: p.worktree,
 			mirror: p.mirror,
-			snapshotDir,
+			index,
+			prPaths,
 			degraded,
 			scratch,
 			hits: new Map(),

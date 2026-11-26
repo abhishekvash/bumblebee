@@ -81,6 +81,8 @@ export const PIPELINE_DEFAULTS = {
 	nudgeUnits: 3,
 	maxUnits: 8,
 	huntParallel: 4,
+	/** Files per hunter conversation: more and it runs out of turns before it reports (a 41-file unit did). */
+	huntBatchFiles: 12,
 	designParallel: 3,
 	checkParallel: 2,
 	ocrConcurrencySubscription: 4,

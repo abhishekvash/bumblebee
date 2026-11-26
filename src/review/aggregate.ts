@@ -130,6 +130,11 @@ export function aggregate(input: AggregateInput): Aggregated {
 			if (!keepP) break;
 		}
 	}
+	// a duplicate hidden above (it lost to another tool's or reviewer's finding at its place) is that finding's twin:
+	// it goes to the ledger as merged, never as a finding of its own that Merge Confidence would count a second time
+	for (const p of all)
+		if (!kept.has(p) && !isDeterministic(p.finding) && !p.finding.blocking && p.finding.meta?.placement !== "merged")
+			p.finding = { ...p.finding, meta: { ...p.finding.meta, placement: "merged" } };
 
 	const hiddenSet = new Set<string>();
 	const fresh: Placed[] = [];

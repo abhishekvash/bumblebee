@@ -38,13 +38,19 @@ export const clean = (text: string) => unsuggest(unmark(redactSecrets(text)));
  */
 export function sanitizeNarratorText(text: string): string {
 	const base = clean(text);
-	const parts = base.split(/(`[^`\n]+`)/g);
+	// a code span is one backtick, text, one backtick: a longer or unbalanced run isn't one in Markdown, so it's never
+	// trusted as one here (its text gets the same treatment as the rest, and the stray backticks are dropped)
+	const parts = base.split(/((?<!`)`[^`\n]+`(?!`))/g);
 	return parts
 		.map((part, i) => {
 			if (i % 2 === 1) return part;
-			return part
-				.replace(/!\[([^\]]*)\]\([^)\n]*\)/g, "$1")
-				.replace(/\[([^\]]*)\]\([^)\n]*\)/g, "$1")
+			let out = part.replace(/`/g, "'");
+			// nested links (`[[a](x)](y)`) come apart one level at a time
+			for (let prev = ""; prev !== out;) {
+				prev = out;
+				out = out.replace(/!\[([^\]]*)\]\([^)\n]*\)/g, "$1").replace(/\[([^\]]*)\]\([^)\n]*\)/g, "$1");
+			}
+			return out
 				.replace(/^[ \t]{0,3}\[[^\]]+\]:[ \t]*\S+.*$/gm, "")
 				.replace(/\[([^\]]+)\]\[[^\]]*\]/g, "$1")
 				.replace(/<[a-zA-Z][a-zA-Z0-9+.-]*:[^>\s]*>/g, "")

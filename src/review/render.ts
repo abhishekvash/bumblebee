@@ -10,7 +10,12 @@ import { POLICY_VERSION } from "../scanners/policy.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import type { CommentGroup } from "./aggregate.ts";
 import type { ApprovalDecision } from "./approval.ts";
-import type { ConfidenceBand, ConfidenceResult, HumanReviewTrigger } from "./confidence.ts";
+import {
+	type ConfidenceBand,
+	type ConfidenceResult,
+	countsTowardMerge,
+	type HumanReviewTrigger,
+} from "./confidence.ts";
 import type { GateResult } from "./gate.ts";
 import {
 	clean,
@@ -120,6 +125,8 @@ export type FunnelRow = {
 	source: string;
 	/** Confirmed with checked quotes (verifier or hunter). */
 	verified?: boolean;
+	/** From a deterministic tool (a scanner, an ast-grep check): there's nothing to verify. */
+	deterministic?: boolean;
 	/** The consolidator's rank (1 = most important), when it ranked the finding. */
 	rank?: number;
 	note?: string;
@@ -206,7 +213,11 @@ const GATE_SCOPE =
 const MORE = (n: number) => `- …+${n} more in the check run`;
 
 const rank = (s: Severity) => SEVERITY_RANK[s] ?? 0;
-const code = (t: string) => `\`${clean(t).replace(/`/g, "'")}\``;
+// one line, no backticks of its own: a PR path can hold either, and either would end the span
+const code = (t: string) =>
+	`\`${clean(t)
+		.replace(/`/g, "'")
+		.replace(/[\r\n]+/g, " ")}\``;
 
 /** The ledger's origin key in words, short. */
 function originShort(origin: string): string {
@@ -348,7 +359,29 @@ export type SizeNote = {
 	deletedShare?: number;
 	forcedBy?: { by: string; via: "label" | "command" };
 	actual?: { minutes: number; usd: number };
+	/** The review's calls are billed (an API key): dollar figures are shown. On a subscription they'd be made up. */
+	billed?: boolean;
 };
+
+/**
+ * Text from the PR (a path) or from a model that read it (a topic), as plain words on one line: no code spans, line
+ * breaks or markup of its own, and nothing that mentions, links or embeds (the sanitizer runs on the whole joined
+ * line, so two pieces can't pair up across the join).
+ */
+export function plainText(s: string): string {
+	return sanitizeNarratorText(
+		s
+			.replace(/[`\\]/g, "'")
+			// oxlint-disable-next-line no-control-regex -- removing control characters is the point
+			.replace(/[\s\x00-\x1f\x7f]+/g, " ")
+			.trim(),
+	);
+}
+
+/** A CODEOWNERS owner as a real mention (`@login`, `@org/team`); anything else (an email) as code, never a ping. */
+export function ownerMention(owner: string): string {
+	return /^@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\/[A-Za-z0-9._-]+)?$/.test(owner) ? owner : code(owner);
+}
 
 /** "45 min" or "3.1 h". */
 const duration = (min: number) => (min < 90 ? `${Math.max(1, Math.round(min))} min` : `${(min / 60).toFixed(1)} h`);
@@ -360,8 +393,11 @@ export function renderSize(n: SizeNote): string {
 		return `> 💡 This PR is large (${n.units} units, ${lines}, about ${duration(n.estimate.minutes)}). Consider stacking.`;
 	if (n.kind === "forced") {
 		const by = n.forcedBy ? ` (by @${clean(n.forcedBy.by)}, ${n.forcedBy.via})` : "";
-		const actual = n.actual ? `; actual ${duration(n.actual.minutes)} / ~$${Math.round(n.actual.usd)}` : "";
-		return `> ⚠️ **Forced full review**${by}: ${n.units} units, ${lines}. Estimated ${duration(n.estimate.minutes)} / ~$${n.estimate.usd}${actual}.`;
+		const usd = (x: number) => (n.billed ? ` / ~$${Math.round(x)}` : "");
+		// what was spent is shown whenever something was billed (a fallback to an API key included)
+		const spent = n.actual && n.actual.usd >= 0.01 ? ` / ~$${Math.round(n.actual.usd)}` : "";
+		const actual = n.actual ? `; actual ${duration(n.actual.minutes)}${spent}` : "";
+		return `> ⚠️ **Forced full review**${by}: ${n.units} units, ${lines}. Estimated ${duration(n.estimate.minutes)}${usd(n.estimate.usd)}${actual}.`;
 	}
 	const top = (n.top ?? [])
 		.map((t) => `${code(t.dir)} ~${t.units} unit${t.units === 1 ? "" : "s"} (${Math.round(t.share * 100)}%)`)
@@ -371,7 +407,7 @@ export function renderSize(n: SizeNote): string {
 			? ` ${Math.round(n.deletedShare * 100)}% of the changed lines are deletions.`
 			: "";
 	return [
-		`> ⚠️ **Not AI-reviewed:** this PR is too large for an automatic review (${n.units} units, ${lines}; a full review would take about ${duration(n.estimate.minutes)} and ~$${n.estimate.usd}).`,
+		`> ⚠️ **Not AI-reviewed:** this PR is too large for an automatic review (${n.units} units, ${lines}; a full review would take about ${duration(n.estimate.minutes)}${n.billed ? ` and ~$${n.estimate.usd}` : ""}).`,
 		top ? ` Most of it is in: ${top}.` : "",
 		del,
 		" To fix: stack the PR into smaller ones, or add generated or vendored paths to `exclude` in `.bumblebee/config.yml` on the default branch (config is never read from the PR).",
@@ -561,7 +597,7 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	}
 	if (s.cost)
 		ran.push(
-			`- Cost: ${s.cost.tokens.toLocaleString()} tokens · ~$${s.cost.usd.toFixed(3)} list-price · ${s.cost.models.join(", ")}${s.cost.fallbackUsed ? " · ⚠️ API-key fallback used" : ""}`,
+			`- Cost: ${s.cost.tokens.toLocaleString()} tokens${s.cost.usd >= 0.01 ? ` · ~$${s.cost.usd.toFixed(2)} billed to API keys (all models)` : ""} · ${s.cost.models.join(", ")}${s.cost.fallbackUsed ? " · ⚠️ API-key fallback used" : ""}`,
 		);
 	const telemetry = ["<details><summary>How this review ran</summary>", "", ...ran, "", "</details>"];
 	const footer = [
@@ -585,9 +621,13 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 		!blocking.has(e.fp) &&
 		!!s.resolvedComments?.has(e.commentId) &&
 		(!!s.writerResolvedComments?.has(e.commentId) || !stillOpenAtHead(e));
-	const resolvedCount = s.openEntries.filter(resolved).length;
+	const resolvedCount = s.openEntries.filter((e) => (countsTowardMerge(e) || blocking.has(e.fp)) && resolved(e)).length;
+	// exactly what Merge Confidence counts, so the list and the score agree (a low's inline comment isn't listed here)
+	const listed = s.confidence
+		? new Set(s.confidence.counted.filter((c) => c.weight > 0).map((c) => c.fp))
+		: new Set(s.openEntries.filter(countsTowardMerge).map((e) => e.fp));
 	const fix = s.openEntries
-		.filter((e) => (e.commentId !== null || e.inSummary || blocking.has(e.fp)) && !resolved(e))
+		.filter((e) => (listed.has(e.fp) || blocking.has(e.fp)) && !resolved(e))
 		.sort(
 			(a, b) =>
 				Number(blocking.has(b.fp)) - Number(blocking.has(a.fp)) ||
@@ -599,7 +639,8 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 		const at = `${e.path}:${e.startLine}`;
 		const where = e.commentId !== null ? `[${code(at)}](${prUrl}#discussion_r${e.commentId})` : code(at);
 		const still = stillOpenAtHead(e) && !s.writerResolvedComments?.has(e.commentId ?? -1) ? " · still present" : "";
-		return `- ${blocking.has(e.fp) ? "⛔ " : ""}${ICON[e.severity] ?? ""} **${clean(e.title)}** · ${where} · ${originShort(e.origin)}${still}`;
+		const unverified = e.verify === "unverified" && !e.deterministic ? " · not verified" : "";
+		return `- ${blocking.has(e.fp) ? "⛔ " : ""}${ICON[e.severity] ?? ""} **${clean(e.title)}** · ${where} · ${originShort(e.origin)}${unverified}${still}`;
 	};
 	const fixFit = fitRows(fix, FIX_ROWS, budget, (xs, more) =>
 		[...xs.map(fixRow), ...(more ? [MORE(more)] : [])].join("\n"),
@@ -614,7 +655,21 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 		});
 
 	// choose the most important rows first, then group the chosen ones by file for display
-	const worth = byImportance(d?.review ?? []);
+	// a low with a comment (or in the summary) is never scored, so it isn't under "Fix before merge": it's listed here
+	const lowShown: FunnelRow[] = s.openEntries
+		.filter(
+			(e) => (e.commentId !== null || e.inSummary) && !countsTowardMerge(e) && !blocking.has(e.fp) && !resolved(e),
+		)
+		.map((e) => ({
+			title: e.title,
+			path: e.path,
+			line: e.startLine,
+			severity: e.severity,
+			source: originShort(e.origin),
+			...(e.verify === "confirmed" ? { verified: true } : {}),
+			note: "not scored",
+		}));
+	const worth = byImportance([...(d?.review ?? []), ...lowShown]);
 	const worthFit = fitRows(worth, WORTH_ROWS, budget, (xs, more) =>
 		[...groupedLines(byFile(xs)), ...(more ? ["", MORE(more)] : [])].join("\n"),
 	);
@@ -827,6 +882,15 @@ export function renderDescription(input: DescriptionRenderInput): {
 	const aiHumanLines: string[] = [];
 	if (input.humanReviewEnabled) {
 		for (const t of input.humanTriggers) {
+			if (t.kind === "codeowners" && t.owners) {
+				// owners from the base branch's CODEOWNERS are mentioned for real (they're asked to look); the topics come
+				// from a model that read the PR, so they're sanitized (no mentions, links or markup of their own)
+				const who = t.owners.map(ownerMention).join(" ");
+				const topics = t.topics?.length ? t.topics : [`${t.paths.length} file(s)`];
+				const more = topics.length > 6 ? `, +${topics.length - 6} more` : "";
+				detLines.push(`- **Code owners** ${who}: ${plainText(topics.slice(0, 6).join(", "))}${more}`);
+				continue;
+			}
 			if (t.paths.length === 0) {
 				detLines.push(`- **${t.label}:** ${clean(t.detail ?? "")}`);
 			} else {

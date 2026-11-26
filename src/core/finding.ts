@@ -28,6 +28,8 @@ export type FindingMeta = {
 	readonly placement?: FindingPlacement;
 	readonly mergedInto?: string;
 	readonly rank?: number;
+	/** Wanted inline by the consolidator, kept off the PR only by the repo's `maxInline` cap (still a fix). */
+	readonly capped?: boolean;
 	readonly preexisting?: boolean;
 	readonly blocking?: boolean;
 	readonly confidence?: string | null;

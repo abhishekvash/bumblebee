@@ -14,6 +14,7 @@
 import { PIPELINE_DEFAULTS } from "../config/constants.ts";
 import type { PipelineConfig } from "../config/env.ts";
 import { type CheckDef, matchesAny } from "../config/repo-config.ts";
+import { BINARY_FILE } from "../core/files.ts";
 import { must } from "../core/must.ts";
 import { prDiff } from "../git/workspace.ts";
 import type { ImportGraph } from "../index/imports.ts";
@@ -64,7 +65,7 @@ export type PlanUnit = {
 	aux?: true;
 };
 export type SizeClass = "normal" | "large" | "tooLarge";
-export type Estimate = { opus: number; minutes: number; usd: number };
+export type Estimate = { opus: number; minutes: number; low: number; high: number; usd: number };
 export type ReviewPlan = {
 	version: typeof PLAN_VERSION;
 	budget: number;
@@ -90,35 +91,52 @@ export type ReviewPlan = {
 	deletedShare?: number;
 };
 
+/** The plan's code files a reviewer reads (binary files aside): what the time and cost of a review grow with. */
+export function readableFiles(units: readonly { paths: readonly string[]; aux?: true }[]): number {
+	return new Set(units.flatMap((u) => (u.aux ? [] : u.paths.filter((p) => !BINARY_FILE.test(p))))).size;
+}
+
 /**
- * Full Opus cost of a review of `units` units (plan §2.2, calibrated on self-review run 2: 8 units, 311 claims,
- * ~572 findings, 74 min, ~$27): hunter conversations, verifier chunks of 8 claims (39 claims per unit) and
- * consolidator passes (~72 findings of ~1k characters per unit), on `slots` Opus slots.
+ * Time and list-price cost of a review of `units` units holding `files` readable files, on `slots` Opus slots.
+ * Calibrated on eight local reviews of one stacked feature (2026-11-26: 15–123 files OCR read, 5–47 min, $4–39):
+ *   - OCR takes about 0.2 min per file and runs beside the hunter, so step 1 is the longer of the two;
+ *   - the hunter reads batches of up to `huntBatchFiles` files, about 2 min plus 0.25 per file each, on the slots;
+ *   - the verifier checks about 0.6 claims per file at about 10 claims a minute on two slots;
+ *   - the whole review lists at about $0.30 per file, every model included.
+ * The spread was wide (a run could take half or one and a half times the fit), so it's a range: `low`–`high`.
  */
-export function estimate(units: number, slots = 2): Estimate {
-	if (units <= 0) return { opus: 0, minutes: 0, usd: 0 };
-	const { chunks, input, groups, steps } = estimateParts(units, slots);
-	const passes = groups <= 1 ? 1 : groups + 1;
+export function estimate(units: number, files: number, slots = 2): Estimate {
+	if (units <= 0) return { opus: 0, minutes: 0, low: 0, high: 0, usd: 0 };
+	const { steps, opus } = estimateParts(units, files, slots);
 	const minutes = steps[1] + steps[2] + steps[3];
-	const usd = units * 1.4 + chunks * 0.35 + (input / 100_000) * 0.35 + (groups <= 1 ? 0 : 1);
-	return { opus: units + chunks + passes, minutes: Math.round(minutes), usd: Math.round(usd) };
+	return {
+		opus,
+		minutes: Math.round(minutes),
+		low: Math.max(1, Math.round(minutes * 0.7)),
+		high: Math.round(minutes * 1.5),
+		usd: Math.max(1, Math.round(files * 0.3)),
+	};
 }
 
 /** Minutes per funnel step (1 find, 2 verify, 3 consolidate) of `estimate`: the prior of the live ETA. */
-export function estimateSteps(units: number, slots = 2): Record<1 | 2 | 3, number> {
-	return units <= 0 ? { 1: 0, 2: 0, 3: 0 } : estimateParts(units, slots).steps;
+export function estimateSteps(units: number, files: number, slots = 2): Record<1 | 2 | 3, number> {
+	return units <= 0 ? { 1: 0, 2: 0, 3: 0 } : estimateParts(units, files, slots).steps;
 }
 
-function estimateParts(units: number, slots: number) {
-	const chunks = Math.ceil((39 * units) / 8);
-	const input = 72 * units * 1000;
-	const groups = Math.ceil(input / CONSOLIDATE_CHARS);
+function estimateParts(units: number, files: number, slots: number) {
+	const per = PIPELINE_DEFAULTS.huntBatchFiles;
+	const batches = Math.max(units, Math.ceil(files / per));
+	const claims = Math.ceil(files * 0.6);
+	const chunks = Math.ceil(claims / 8);
+	const ocr = 0.2 * files;
+	// one batch can't be split across slots: the longest one is a floor
+	const hunt = Math.max(2 + 0.25 * Math.min(files, per), (batches * 2 + 0.25 * files) / Math.max(1, slots));
 	const steps = {
-		1: Math.ceil(units / slots) * 8,
-		2: Math.ceil(chunks / slots) * 1.9,
-		3: groups <= 1 ? 5 : Math.ceil(groups / slots) * 5 + 5,
+		1: Math.max(ocr, hunt),
+		2: Math.max(1, (claims / 10) * (2 / Math.max(1, slots))),
+		3: claims * 1000 > CONSOLIDATE_CHARS ? 5 : 1,
 	};
-	return { chunks, input, groups, steps };
+	return { steps, opus: batches + chunks + 1 };
 }
 
 /** Diff of one area: its paths and the old paths of its renames, so a moved file is a small rename section. */
@@ -344,7 +362,7 @@ export async function buildPlan(i: PlanInput): Promise<ReviewPlan> {
 		carried,
 		totalLines: code.reduce((s, p) => s + fileOf(p).lines, 0),
 		totalChars,
-		estimate: estimate(n),
+		estimate: estimate(n, readableFiles(units)),
 		size,
 		maxUnits: settings.maxUnits,
 		nudgeUnits: settings.nudgeUnits,

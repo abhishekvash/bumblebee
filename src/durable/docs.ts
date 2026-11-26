@@ -277,6 +277,8 @@ export type OverviewState = {
 	overview: StoredOverview | null;
 	/** Per-path hunter summaries merged across incremental runs so structural full refreshes keep whole-branch context. */
 	unitSummariesByPath: Record<string, string>;
+	/** Per-path hunter topics (a few words), merged the same way: the code-owner lines of the PR description. */
+	topicsByPath?: Record<string, string>;
 };
 export const OverviewDoc = defineDocFamily<OverviewState, null>({
 	kind: "bb.overview",

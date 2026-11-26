@@ -104,7 +104,11 @@ export function ocrCoverage(
 	return out;
 }
 
-export type UnitReads = Record<number, { done: true } | { failed: string }>;
+/**
+ * Per unit: read, or why not. `unread` (a unit read in batches, some of which failed) names the paths that weren't
+ * read; without it, none of the unit's paths were.
+ */
+export type UnitReads = Record<number, { done: true } | { failed: string; unread?: readonly string[] }>;
 /** Whether a stage should have read anything: only a stage that ran (or failed to start) expects units. */
 export type StageState = { kind: "ran" } | { kind: "off" | "skipped" | "failed"; why: string };
 export type CoverageGap = { stage: string; units: number[]; paths: string[]; reason: string };
@@ -161,11 +165,18 @@ export function planCoverage(i: CoverageInput): Coverage {
 			const why = r && "failed" in r ? r.failed : "not read";
 			byReason.set(why, [...(byReason.get(why) ?? []), k]);
 		}
+		const unreadOf = (k: number) => {
+			const r = reads?.[k];
+			const unit = must(plan.units[k], `unknown unit ${k}`).paths;
+			return r && "unread" in r && r.unread && state.kind !== "failed"
+				? unit.filter((p) => r.unread?.includes(p))
+				: unit;
+		};
 		for (const [reason, units] of byReason)
 			out.gaps.push({
 				stage,
 				units,
-				paths: [...new Set(units.flatMap((k) => must(plan.units[k], `unknown unit ${k}`).paths.filter(reads1)))],
+				paths: [...new Set(units.flatMap((k) => unreadOf(k).filter(reads1)))],
 				reason,
 			});
 	};
@@ -174,8 +185,11 @@ export function planCoverage(i: CoverageInput): Coverage {
 		const ok = new Map<string, boolean>();
 		for (const k of units) {
 			const r = reads?.[k];
-			const done = !!r && "done" in r;
-			for (const p of must(plan.units[k], `unknown unit ${k}`).paths) ok.set(p, (ok.get(p) ?? true) && done);
+			for (const p of must(plan.units[k], `unknown unit ${k}`).paths) {
+				// a unit read in batches: a path counts as read when its own batch was
+				const done = !!r && ("done" in r || (r.unread !== undefined && !r.unread.includes(p)));
+				ok.set(p, (ok.get(p) ?? true) && done);
+			}
 		}
 		return [...ok].filter(([, v]) => v).map(([p]) => p);
 	};

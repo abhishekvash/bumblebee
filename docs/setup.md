@@ -70,7 +70,7 @@ docker compose exec bumblebee node src/cli.ts status               # confirm pro
   set, Bumblebee runs OCR on its built-in `openai-responses` provider (`--provider openai-responses`), whatever OCR's
   own config says; without it, OCR uses its own login. OCR then runs 2 groups at a time (per-minute token limits). The tool user
   necessarily sees that key, since OCR makes the calls. (`status` reports `ocr.homeInitialized` / `ocr.configPresent` / `ocr.apiKeyConfigured`; run `docker compose exec -u bbtool bumblebee env -i HOME=/data/ocr-home PATH=/usr/local/bin:/usr/bin:/bin ocr auth status` to verify the ChatGPT login directly.)
-- `OPENAI_API_KEY` (`.env`): the design check's similarity index (text-embedding-3-large @1024; ~$1 for a 1.7k-file repo) and a paid fallback.
+- `OPENAI_API_KEY` (`.env`): the design check's similarity index (text-embedding-3-large @1024; ~$1 for a 1.7k-file repo, kept at the default branch) and a paid fallback. Each review searches it as it is at the PR's head: files that differ from the indexed commit (a stack's earlier PRs, the PR itself) are re-chunked and embedded once (cached by content), so earlier stacked changes are found and deleted code isn't.
   Put it in its own OpenAI project with a monthly budget cap.
 - `TYPESAFE_API_KEY` (`.env`): Jev classifier for the design check (triage + screening).
 - `ANTHROPIC_API_KEY` (optional): paid Claude fallback when the Claude Code subscription is rate-limited.
@@ -117,15 +117,16 @@ Privacy guarantees: Sentry `dataCollection` disables user PII, cookies, HTTP bod
 ### Review size and cost
 Every PR is split once into a **review plan**: units of at most `BB_PLAN_CHARS` (100,000) characters of diff, grouped
 by import links and directories. OCR, the Opus hunter (one conversation per unit), design review and LLM focused checks
-all read through it, and the summary's "Not fully reviewed" line names any unit a stage should have read and didn't.
+all read through it (the hunter in batches of at most 12 files to read per conversation, so a big unit doesn't run out of
+turns), and the summary's "Not fully reviewed" line names any unit a stage should have read and didn't.
 Files the Opus hunter and OCR both missed are read whole (from the merge base, by the hunter) on the next incremental
 review, also when that push touches them again; until then the summary names them.
 
-| Units | What happens | Full review (Opus: hunter + verifier + consolidator) |
+| Units | What happens | Full review (time and cost grow with the files read: ~0.3–0.4 min and ~$0.30 per file, all models, at list price on API keys) |
 |---|---|---|
-| ≤ `BB_NUDGE_UNITS` (3, ~6k changed lines) | Normal review. | ≤ ~36 min, ~$10 list price |
-| ≤ `BB_MAX_UNITS` (8, ~16k lines) | Full review, with "This PR is large (N units, about X min). Consider stacking." at the top. | ≤ ~75 min, ~$27 |
-| more | **No AI review** unless forced. The summary says why, which directories make it big, and how to fix it. Scanners, deterministic checks and the merge gate run as usual; size never fails the check. | e.g. a forced 40-unit review: ~12 h, ~$135 |
+| ≤ `BB_NUDGE_UNITS` (3, ~6k changed lines) | Normal review. | e.g. 40 files ~10–20 min, 120 files ~25–50 min |
+| ≤ `BB_MAX_UNITS` (8, ~16k lines) | Full review, with "This PR is large (N units, about X min). Consider stacking." at the top. | e.g. 250 files ~50–100 min |
+| more | **No AI review** unless forced. The summary says why, which directories make it big, and how to fix it. Scanners, deterministic checks and the merge gate run as usual; size never fails the check. | e.g. a forced 40-unit, 1,200-file review (one conversation at a time): ~8–16 h |
 
 - **Forcing a review above the limit**: a writer comments `@bumblebee review --force` (that commit only: a later push
   is gated again), or adds the label `bumblebee:force-review` (every push while the label stays). Only a label added by

@@ -17,7 +17,8 @@ import type { MutableModels } from "@earendil-works/pi-ai/models";
 import { defineTask, type JsonObject, MemoryStorage, type Tx } from "@earendil-works/pi-durable";
 import { type Config, loadLocalConfig } from "../config/env.ts";
 import { errorMessage } from "../core/errors.ts";
-import { fingerprint, type Finding } from "../core/finding.ts";
+import { extLabel, RASTER_IMAGE } from "../core/files.ts";
+import { fingerprint, type Finding, isDeterministic, SEVERITY_RANK } from "../core/finding.ts";
 import { must } from "../core/must.ts";
 import { deepRedact, redactSecrets } from "../core/redact.ts";
 import { collect, merge, use } from "../durable/carry.ts";
@@ -29,12 +30,13 @@ import { log } from "../log.ts";
 import { Admission } from "../models/admission.ts";
 import { buildRoles, createBumblebeeModels } from "../models/index.ts";
 import type { Placed } from "../review/aggregate.ts";
-import { assess } from "../review/assess.ts";
-import type { ConfidenceCoverage, HumanReviewTrigger } from "../review/confidence.ts";
+import { type Assessment, assess } from "../review/assess.ts";
+import type { ConfidenceCoverage, ConfidenceResult, HumanReviewTrigger } from "../review/confidence.ts";
 import { ocrMemoKey } from "../review/funnel.ts";
 import type { GateResult } from "../review/gate.ts";
+import type { OcrPreview } from "../review/ocr-review.ts";
 import { localCommit, type Prepared, prepare, releaseLocal, scan, scratchFor } from "../review/pipeline.ts";
-import { estimate, estimateSteps, planSettings } from "../review/plan.ts";
+import { estimate, estimateSteps, planSettings, readableFiles } from "../review/plan.ts";
 import { type ProgressSnapshot, type ProgressTimings, withProgress } from "../review/progress.ts";
 import { sourceLabel } from "../review/render.ts";
 import type { FunnelSummary } from "../review/render.ts";
@@ -78,6 +80,8 @@ export type LocalFinding = {
 	source: string;
 	blocking: boolean;
 	verified: boolean;
+	/** From a deterministic tool (a scanner, an ast-grep check): there's nothing to verify. */
+	deterministic?: boolean;
 	suggestion?: string;
 };
 
@@ -87,10 +91,24 @@ export type LocalReport = {
 	base: { ref: string; sha: string };
 	mergeBase: string;
 	files: number;
+	/**
+	 * What the changed files are, so the counts add up: read by OCR, then what OCR leaves out and why (images, deleted,
+	 * an extension it doesn't read…). Absent when OCR didn't run.
+	 */
+	fileKinds?: { label: string; count: number }[];
+	/** Changed code OCR doesn't read (an extension it doesn't support): the Opus hunter's to read, and what it read. */
+	ocrSkipped?: { paths: string[]; hunterRead: string[] };
 	plan: { units: number; lines: number; size: SizeKind; skipped: string[] };
 	gate: GateResult;
 	scans: { scanner: string; completion: string; security: boolean; findings: number; detail?: string }[];
-	/** Would be inline comments on a PR (the "fix before merge" list). */
+	/**
+	 * "Fix before merge": exactly the findings Merge Confidence counts (blocking ones are listed under the gate), so the
+	 * list and the score can't disagree.
+	 */
+	fix: LocalFinding[];
+	/** Shown (inline or in the summary on a PR) but not scored: lows, which Merge Confidence never counts. */
+	alsoOpen?: LocalFinding[];
+	/** Would be inline comments on a PR. */
 	inline: LocalFinding[];
 	/** New, visible, but not on a changed line: the summary on a PR. */
 	summaryOnly: LocalFinding[];
@@ -393,10 +411,18 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 				progress("running scanners…");
 				const scans = await scan(prepared, s.scanners, scratchFor(prepared.worktree, "scan"), runtime.signal);
 				const aiOn = i.ai && prepared.base.config.ai;
+				// on the slots this review really has (BB_OPUS_SLOTS; a forced oversized review takes one), not the plan's two;
+				// code units only (an aux unit is a focused check's, not the hunter's)
+				const slots = prepared.plan.size === "tooLarge" && i.force ? 1 : services().admission.width("hunt");
+				const codeUnits = prepared.plan.units.filter((u) => !u.aux).length;
+				const files = readableFiles(prepared.plan.units);
 				if (aiOn) {
-					// on the slots this review really has (BB_OPUS_SLOTS), not the plan's default two
-					const e = estimate(prepared.plan.units.length, services().admission.width("hunt"));
-					progress(`AI review: ~${e.minutes} min, ~${e.opus} Opus calls (~$${e.usd} at API prices)…`);
+					const e = estimate(codeUnits, files, slots);
+					// a dollar figure only when the calls are billed (an API key): a subscription's calls cost nothing each
+					const billed = services().admission.billed("hunt");
+					progress(
+						`AI review: ~${e.low}–${e.high} min, ~${e.opus} Opus calls${billed ? ` (~$${e.usd} on the API key)` : ""}…`,
+					);
 				}
 				const title = await commitTitle(prepared);
 				const stages = () =>
@@ -426,10 +452,7 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 							{
 								sink: live?.sink ?? (() => undefined),
 								...(live ? { startedAt: live.startedAt } : { tickMs: 0 }),
-								estimate: estimateSteps(
-									prepared.plan.units.length,
-									prepared.plan.size === "tooLarge" && i.force ? 1 : services().admission.width("hunt"),
-								),
+								estimate: estimateSteps(codeUnits, files, slots),
 								onTimings: (t) => {
 									timings = t;
 								},
@@ -456,6 +479,8 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 					base: { ref: i.baseLabel, sha: prepared.baseSha },
 					mergeBase: prepared.mergeBase,
 					files: prepared.changedPaths.length,
+					...(r.ocrPreview ? { fileKinds: fileKinds(prepared.changedPaths, r.ocrPreview) } : {}),
+					...(r.ocrPreview ? { ocrSkipped: ocrSkipped(prepared, r.ocrPreview, r.coverage.reread["ai:hunt"]) } : {}),
 					plan: {
 						units: prepared.plan.units.length,
 						lines: prepared.plan.totalLines,
@@ -470,6 +495,8 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 						findings: x.findings.length,
 						...(x.detail ? { detail: redactSecrets(x.detail).slice(0, 300) } : {}),
 					})),
+					fix: fixList(a, v.confidence),
+					alsoOpen: alsoOpen(a, v.confidence),
 					inline: a.agg.inline.flatMap((g) => g.members.map(localFinding)),
 					summaryOnly: a.agg.summaryOnly.map(localFinding),
 					funnel: v.funnel,
@@ -570,6 +597,64 @@ async function commitTitle(p: Prepared): Promise<string> {
 	return (await git(p.mirror, ["log", "-1", "--format=%s", p.headSha]).catch(() => "")).trim();
 }
 
+/** The changed files by what OCR does with them: read, or left out (and why), most common first. */
+export function fileKinds(paths: readonly string[], preview: OcrPreview): { label: string; count: number }[] {
+	const counts = new Map<string, number>();
+	const add = (label: string) => counts.set(label, (counts.get(label) ?? 0) + 1);
+	for (const p of paths) {
+		const f = preview[p];
+		if (!f) add("other");
+		else if (f.willReview) add("read by OCR");
+		else if (f.reason === "deleted") add("deleted");
+		else if (RASTER_IMAGE.test(p)) add("images");
+		else if (f.reason === "binary") add("binary");
+		else if (f.reason === "unsupported_ext") add(extLabel(p));
+		else if (f.reason === "user_exclude") add("excluded by config");
+		else add(f.reason?.replace(/_/g, " ") ?? "not read by OCR");
+	}
+	const ocr = counts.get("read by OCR");
+	counts.delete("read by OCR");
+	return [
+		...(ocr ? [{ label: "read by OCR", count: ocr }] : []),
+		...[...counts].sort((a, b) => b[1] - a[1]).map(([label, count]) => ({ label, count })),
+	];
+}
+
+/** Changed code (in a plan unit) with an extension OCR doesn't read, and which of it the hunter read. */
+function ocrSkipped(p: Prepared, preview: OcrPreview, hunted: readonly string[] | undefined) {
+	const code = new Set(p.plan.units.filter((u) => !u.aux).flatMap((u) => u.paths));
+	const paths = Object.entries(preview)
+		.filter(([path, f]) => !f.willReview && f.reason === "unsupported_ext" && code.has(path))
+		.map(([path]) => path);
+	const read = new Set(hunted ?? []);
+	return { paths, hunterRead: paths.filter((x) => read.has(x)) };
+}
+
+/** What Merge Confidence counts, most severe first, without the gate's blocking findings (listed on their own). */
+function fixList(a: Assessment, c: ConfidenceResult): LocalFinding[] {
+	const counted = new Set(c.counted.filter((x) => x.weight > 0).map((x) => x.fp));
+	const blocking = new Set(a.gate.blocking.map((b) => b.fp));
+	return a.agg.all
+		.filter((p) => counted.has(p.fp) && !blocking.has(p.fp))
+		.sort(
+			(x, y) =>
+				SEVERITY_RANK[y.finding.severity] - SEVERITY_RANK[x.finding.severity] ||
+				Number(x.finding.meta?.rank ?? 999) - Number(y.finding.meta?.rank ?? 999) ||
+				x.finding.path.localeCompare(y.finding.path) ||
+				x.finding.startLine - y.finding.startLine,
+		)
+		.map(localFinding);
+}
+
+/** Findings placed to be shown (inline or in the summary) that Merge Confidence doesn't count: lows. */
+function alsoOpen(a: Assessment, c: ConfidenceResult): LocalFinding[] {
+	const counted = new Set(c.counted.map((x) => x.fp));
+	const blocking = new Set(a.gate.blocking.map((b) => b.fp));
+	return [...a.agg.inline.flatMap((g) => g.members), ...a.agg.summaryOnly]
+		.filter((p) => !counted.has(p.fp) && !blocking.has(p.fp))
+		.map(localFinding);
+}
+
 function localFinding(x: Placed): LocalFinding {
 	const f = x.finding;
 	return {
@@ -583,6 +668,7 @@ function localFinding(x: Placed): LocalFinding {
 		source: sourceLabel(f),
 		blocking: !!f.blocking,
 		verified: f.meta?.verify === "confirmed",
+		...(isDeterministic(f) ? { deterministic: true } : {}),
 		...(f.suggestion ? { suggestion: f.suggestion } : {}),
 	};
 }

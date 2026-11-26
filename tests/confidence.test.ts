@@ -122,6 +122,8 @@ describe("merge confidence score & deterministic human-review triggers", () => {
 			startLine: 10,
 			endLine: 12,
 			title: "Missing null check",
+			// reported by an earlier run; the reworded one below by the latest
+			lastSeenSha: "sha0",
 		});
 		const newOpen = entry({
 			fp: "new",

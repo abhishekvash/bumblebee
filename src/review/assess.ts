@@ -31,6 +31,7 @@ import { reconcileLedger, type ResolveTarget, type ThreadState } from "./ledger.
 import type { AiOutcome, Prepared } from "./pipeline.ts";
 import type { RecheckOutcome } from "./recheck.ts";
 import type { FunnelSummary } from "./render.ts";
+import type { PathTopic } from "./topics.ts";
 
 export type AssessInput = {
 	prepared: Prepared;
@@ -43,6 +44,8 @@ export type AssessInput = {
 	recheck?: RecheckOutcome | null;
 	/** Whether the AI review covered the PR fully (caps Merge Confidence when not). */
 	aiCoverage: ConfidenceCoverage;
+	/** What each changed file is about (the hunter's topics), for the code-owner lines; default: this run's hunter's. */
+	topics?: readonly PathTopic[];
 	/** The PR's findings ledger before this run (empty for a local review). */
 	ledger: Readonly<Record<string, LedgerEntry>>;
 };
@@ -134,6 +137,7 @@ export function assess(i: AssessInput): Assessment {
 			threadByComment,
 			writerLogins,
 			coverage: i.aiCoverage,
+			seenThisRun: new Set(agg.all.map((p) => p.fp)),
 		});
 		const humanTriggers = deterministicHumanReview({
 			changedPaths: p.changedPaths,
@@ -141,6 +145,7 @@ export function assess(i: AssessInput): Assessment {
 			humanPaths: p.base.config.description.humanPaths,
 			respectCodeowners: p.base.config.description.respectCodeowners,
 			codeownerRules: p.base.codeowners ? parseCodeowners(p.base.codeowners) : [],
+			topics: i.topics ?? i.funnel?.hunt?.topics ?? [],
 		});
 		const shownInLists = findings.filter((f) => {
 			const st = i.ledger[fingerprint(f)]?.status;
@@ -148,11 +153,13 @@ export function assess(i: AssessInput): Assessment {
 		});
 		// a finding with an inline comment (or a would-be-inline one) is in "Fix before merge" already, even when this
 		// run placed it in the summary: never list it twice
-		const fixListed = new Set(
-			Object.values(r.nextLedger)
+		// …and a finding Merge Confidence counts is listed under "Fix before merge" too (an unverified high, say)
+		const fixListed = new Set([
+			...Object.values(r.nextLedger)
 				.filter((e) => e.status === "open" && (e.commentId !== null || e.inSummary))
 				.map((e) => e.fp),
-		);
+			...confidence.counted.filter((c) => c.weight > 0).map((c) => c.fp),
+		]);
 		const funnel = i.funnel ? funnelSummary(shownInLists, i.funnel, p.base.config.minSeverity, fixListed) : null;
 		return { ...r, writerLogins, confidence, humanTriggers, funnel };
 	};

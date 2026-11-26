@@ -12,7 +12,7 @@ import type { JsonObject } from "@earendil-works/pi-durable";
 import { MODEL_DEFAULTS, PIPELINE_DEFAULTS } from "../config/constants.ts";
 import { matchesAny } from "../config/repo-config.ts";
 import { errorMessage } from "../core/errors.ts";
-import { type Finding, fingerprint, SEVERITY_RANK, type Severity } from "../core/finding.ts";
+import { type Finding, fingerprint, isDeterministic, SEVERITY_RANK, type Severity } from "../core/finding.ts";
 import { must } from "../core/must.ts";
 import { carriedOcr } from "../durable/carry.ts";
 import type { AnyRuntime } from "../durable/util.ts";
@@ -31,6 +31,7 @@ import { interfaceSlices } from "./interfaces.ts";
 import {
 	ocrFilesDone,
 	type OcrEnvOptions,
+	ocrMode,
 	type OcrPreview,
 	type OcrReviewOutcome,
 	ocrPreview,
@@ -123,7 +124,11 @@ export async function ocrStage(
 		...(previewError ? { previewError } : {}),
 	});
 	const job = progressJob("ocr");
-	const reused = (r: OcrReviewOutcome, source: "replayed" | "carried") => {
+	// a result stored before cost meant "billed" priced the ChatGPT login's calls too
+	const billedOnly = (r: OcrReviewOutcome): OcrReviewOutcome =>
+		ocrMode(ocrEnvOpts) === "api" || !r.usd ? r : { ...r, usd: 0 };
+	const reused = (r0: OcrReviewOutcome, source: "replayed" | "carried") => {
+		const r = billedOnly(r0);
 		progressCached();
 		job.settle(r.status === "failed" ? "failed" : "done", { source, findings: r.findings.length });
 		return r;
@@ -165,10 +170,12 @@ export async function ocrStage(
 		...(p.base.config.background ? { background: p.base.config.background } : {}),
 		signal: runtime.signal,
 	}).finally(() => clearInterval(poll));
-	// OCR's calls at list price, like every other stage's (on the ChatGPT login too): its usage, priced from the catalog
-	const usage = await ocrUsage(ocrBin, p.worktree, p.deltaFrom, p.headSha, startedAt, ocrEnvOpts).catch(
-		() => undefined,
-	);
+	// OCR's calls at list price when they are billed (API mode), like every other stage's; on the ChatGPT login they
+	// cost nothing per call
+	const usage =
+		ocrMode(ocrEnvOpts) === "api"
+			? await ocrUsage(ocrBin, p.worktree, p.deltaFrom, p.headSha, startedAt, ocrEnvOpts).catch(() => undefined)
+			: undefined;
 	const priced = usage && s.models.getModel(ocrPrimary.provider, ocrPrimary.modelId);
 	if (usage && priced)
 		r.usd = calculateCost(priced, {
@@ -258,7 +265,7 @@ export async function huntStage(
 				part: u.part,
 				of: u.of,
 				paths: u.paths,
-				diff: async () => (await unitDiff(p, u)).text,
+				diff: async (keep?: (path: string) => boolean) => (await unitDiff(p, u, keep)).text,
 				...(slice ? { slice } : {}),
 			},
 		];
@@ -558,6 +565,7 @@ export function funnelSummary(
 		severity: f.severity,
 		source: sourceLabel(f).replace(/^AI review \((.*)\)$/, "$1"),
 		verified: v(f) === "confirmed",
+		...(isDeterministic(f) ? { deterministic: true } : {}),
 		...(typeof f.meta?.rank === "number" ? { rank: f.meta.rank } : {}),
 		...(note ? { note } : {}),
 	});

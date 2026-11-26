@@ -19,6 +19,7 @@ import { type Finding, fingerprint, SEVERITY_RANK } from "../core/finding.ts";
 import type { LedgerEntry } from "../durable/docs.ts";
 import type { AnyRuntime } from "../durable/util.ts";
 import { services } from "../runtime.ts";
+import { countsTowardMerge } from "./confidence.ts";
 import { fitDiff } from "./diff-budget.ts";
 import { checkQuotes, type Evidence, EvidenceZod, evidenceSchema, related } from "./evidence.ts";
 import { digest } from "./verify.ts";
@@ -126,10 +127,8 @@ export function selectRecheckCandidates(a: {
 		if (e.deterministic) continue;
 		if (e.status !== "open" && e.status !== "unknown") continue;
 		if (SEVERITY_RANK[e.severity] < SEVERITY_RANK.medium) continue;
-		const activeDisp =
-			e.disposition !== undefined
-				? e.disposition === "fix" || e.disposition === "worth"
-				: e.commentId !== null || e.inSummary;
+		// what Merge Confidence counts (a medium the consolidator demoted doesn't): only those are worth an Opus recheck
+		const activeDisp = countsTowardMerge(e);
 		if (!activeDisp) continue;
 		if (!a.prPaths.has(e.path) || a.revertedPaths?.has(e.path)) continue;
 		if (stage1Fps.has(e.fp) || overlapsStage1(e)) continue;

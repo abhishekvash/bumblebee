@@ -17,6 +17,9 @@ export type FailureKind = "rate_limit" | "billing" | "auth" | "transient" | "oth
 
 const API_KEY_PROVIDERS: ReadonlySet<ProviderId> = new Set(["openai", "anthropic"]);
 
+/** Whether a provider bills each call (an API key) rather than a subscription login, whose calls cost nothing each. */
+export const billedPerCall = (provider: string): boolean => API_KEY_PROVIDERS.has(provider as ProviderId);
+
 export function classifyFailure(message: string): FailureKind {
 	const m = message.toLowerCase();
 	// an exhausted balance or quota first: those 429s are billing stops
@@ -176,6 +179,12 @@ export class Admission {
 	 * How many of `role`'s conversations can run at once: the slot cap of the first usable provider in its chain. A
 	 * stage's pool runs this wide; admission still queues each call, so a fallback with fewer slots just waits.
 	 */
+	/** Whether `role`'s calls are billed per call: its first usable route (disabled providers skipped) is an API key. */
+	billed(role: Role): boolean {
+		const chain = this.#roles[role].chain;
+		return billedPerCall((chain.find((r) => !this.#disabled.has(r.provider)) ?? chain[0]).provider);
+	}
+
 	width(role: Role): number {
 		const chain = this.#roles[role].chain;
 		const ref = chain.find((r) => !this.#disabled.has(r.provider)) ?? chain[0];

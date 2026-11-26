@@ -22,7 +22,12 @@ import { fileWeights, generatedByHeader, isSkippable } from "../../review/areas.
 import { assess } from "../../review/assess.ts";
 import type { ChecksOutcome } from "../../review/checks.ts";
 import { type CodeownerRule, parseCodeowners } from "../../review/codeowners.ts";
-import { type ConfidenceCoverage, type ConfidenceResult, deterministicHumanReview } from "../../review/confidence.ts";
+import {
+	type ConfidenceCoverage,
+	type ConfidenceResult,
+	countsTowardMerge,
+	deterministicHumanReview,
+} from "../../review/confidence.ts";
 import type { Coverage } from "../../review/coverage.ts";
 import { chooseDescribeMode, type DescribeOutcome, describeBranch, pruneOverviewPaths } from "../../review/describe.ts";
 import type { DesignOutcome } from "../../review/design/task.ts";
@@ -40,10 +45,11 @@ import {
 	scratchFor,
 	touchedPathsOf,
 } from "../../review/pipeline.ts";
-import { estimate, planSettings } from "../../review/plan.ts";
+import { estimate, planSettings, readableFiles } from "../../review/plan.ts";
 import { type RecheckOutcome, recheckOpenFindings, selectRecheckCandidates } from "../../review/recheck.ts";
 import { renderCheck, renderComment, renderDescription, renderSummary, type SizeNote } from "../../review/render.ts";
 import { runStages, storableStage } from "../../review/stages.ts";
+import type { PathTopic } from "../../review/topics.ts";
 import { services } from "../../runtime.ts";
 import type { ScanResult } from "../../scanners/types.ts";
 import { captureError, withTaskScope } from "../../sentry.ts";
@@ -101,6 +107,8 @@ type Work = {
 	overview?: StoredOverview | null;
 	overviewStale?: boolean;
 	unitSummariesByPath?: Record<string, string>;
+	/** Per-path hunter topics for the code-owner lines (stored ones still in the PR, updated by this run). */
+	topicsByPath?: Record<string, string>;
 	aiCoverage?: { sha: string; full: boolean; reasons: string[] } | null;
 	conclusion: string | null;
 	posted: number;
@@ -625,6 +633,12 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				),
 			);
 			const mergedSummaries = summariesWith(r.hunted);
+			// the same for the hunter's topics: a push that reads a few files keeps the other files' topics
+			const mergedTopics: Record<string, string> = {};
+			for (const [path, t] of Object.entries(ovDoc?.topicsByPath ?? {}))
+				if (changedSet.has(path)) mergedTopics[path] = t;
+			for (const t of r.hunted?.topics ?? [])
+				for (const path of t.paths) if (changedSet.has(path)) mergedTopics[path] = t.topic;
 			// a gate-only re-run keeps the AI coverage of the review it re-gates
 			const aiCoverage =
 				input.gateOnly && st?.aiCoverage?.sha === p.headSha
@@ -649,6 +663,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				x.overview = nextOverview;
 				x.overviewStale = overviewStale;
 				x.unitSummariesByPath = mergedSummaries;
+				x.topicsByPath = mergedTopics;
 				x.aiCoverage = { sha: p.headSha, full: aiCoverage.full, reasons: [...aiCoverage.reasons] };
 				x.size = { kind: r.size, ...(forcedBy && tooLarge ? { forcedBy } : {}) };
 				x.coverage = r.coverage;
@@ -677,6 +692,10 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				funnel: w.funnel,
 				...(w.coverage ? { coverage: w.coverage } : {}),
 				...(w.recheck !== undefined ? { recheck: w.recheck } : {}),
+				// a gate-only re-run has no hunter of its own: the stored topics stand
+				topics: topicsOf(
+					w.topicsByPath ?? (await runtime.snapshot(OverviewDoc, input.pr, context))?.topicsByPath ?? {},
+				),
 				aiCoverage,
 				ledger,
 			});
@@ -853,7 +872,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 						const openFixEntries = Object.values(nextLedger).filter(
 							(e) =>
 								e.status === "open" &&
-								(e.commentId !== null || e.inSummary || blockingSet.has(e.fp)) &&
+								(countsTowardMerge(e) || blockingSet.has(e.fp)) &&
 								!(
 									e.commentId !== null &&
 									!blockingSet.has(e.fp) &&
@@ -952,10 +971,11 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					st.lastReviewedSha = input.headSha;
 					st.unreadPaths = w?.unread ?? [];
 					if (w.aiCoverage) st.aiCoverage = w.aiCoverage;
-					if (w.overview || w.unitSummariesByPath !== undefined) {
+					if (w.overview || w.unitSummariesByPath !== undefined || w.topicsByPath !== undefined) {
 						const ov = await tx.doc(OverviewDoc, input.pr, null);
 						if (w.overview) ov.overview = w.overview;
 						if (w.unitSummariesByPath !== undefined) ov.unitSummariesByPath = w.unitSummariesByPath;
+						if (w.topicsByPath !== undefined) ov.topicsByPath = w.topicsByPath;
 					}
 				}
 				// a finished review used up (or outdated) what a rate-limited one left for it
@@ -1267,11 +1287,12 @@ function sizeNoteFor(w: Work, p: Prepared, usd: number): SizeNote | undefined {
 		kind: sk,
 		units: p.plan.units.length,
 		lines: p.plan.totalLines,
-		estimate: sk === "forced" ? estimate(p.plan.units.length, 1) : p.plan.estimate,
+		estimate: sk === "forced" ? estimate(p.plan.units.length, readableFiles(p.plan.units), 1) : p.plan.estimate,
 		...(p.plan.top ? { top: p.plan.top } : {}),
 		...(p.plan.deletedShare !== undefined ? { deletedShare: p.plan.deletedShare } : {}),
 		...(w.size?.forcedBy ? { forcedBy: w.size.forcedBy } : {}),
 		...(sk === "forced" && w.startedAt ? { actual: { minutes: (Date.now() - w.startedAt) / 60_000, usd } } : {}),
+		billed: services().admission.billed("hunt"),
 	};
 }
 
@@ -1406,4 +1427,12 @@ async function resolveWriters(
 		}),
 	);
 	return out;
+}
+
+/** Per-path topics as the batches they came from (paths sharing a topic together), in a fixed order. */
+function topicsOf(byPath: Readonly<Record<string, string>>): PathTopic[] {
+	const paths = new Map<string, string[]>();
+	for (const [path, topic] of Object.entries(byPath).sort(([x], [y]) => x.localeCompare(y)))
+		paths.set(topic, [...(paths.get(topic) ?? []), path]);
+	return [...paths].map(([topic, ps]) => ({ topic, paths: ps }));
 }

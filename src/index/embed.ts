@@ -18,6 +18,7 @@ import type { EmbedConfig } from "../config/env.ts";
 import { errorCode } from "../core/errors.ts";
 import { KeyedQueue } from "../core/keyed-queue.ts";
 import { must } from "../core/must.ts";
+import { git } from "../git/workspace.ts";
 import { listBlobs, readBlobs } from "./blobs.ts";
 
 const SOURCE = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|java|kt|rb|rs|vue|svelte)$/;
@@ -294,7 +295,7 @@ async function buildSnapshotLocked(
 	opts: BuildSnapshotOptions,
 ): Promise<{ files: number; chunks: number; embedded: number; cached: number; ms: number; truncated: boolean }> {
 	const t0 = Date.now();
-	const { model, dims, maxChunks, cacheMaxBytes, apiKey } = opts.config;
+	const { model, dims, maxChunks, cacheMaxBytes } = opts.config;
 	const cache = new VectorCache(opts.cacheDir || join(dir, "..", "cache"), dims);
 	const files = (await listBlobs(mirror, sha)).filter((b) => isIndexable(b.path)).slice(0, opts.maxFiles ?? 20_000);
 	const chunks: Chunk[] = [];
@@ -313,33 +314,7 @@ async function buildSnapshotLocked(
 		},
 	);
 	const matrix = new Float32Array(chunks.length * dims);
-	const missing: number[] = [];
-	for (let i = 0; i < chunks.length; i += 256) {
-		const got = await Promise.all(chunks.slice(i, i + 256).map((c) => cache.get(c.hash)));
-		got.forEach((v, k) => {
-			if (v) matrix.set(normalize(v), (i + k) * dims);
-			else missing.push(i + k);
-		});
-	}
-	if (missing.length)
-		await embed(
-			missing.map((idx) => embedText(must(chunks[idx], `missing chunk at ${idx}`))),
-			{
-				...(apiKey ? { apiKey } : {}),
-				model,
-				dims,
-				...(opts.signal ? { signal: opts.signal } : {}),
-				// cache each batch as it lands, so a later failure does not throw away what was already paid for
-				onBatch: async (offset, vectors) => {
-					for (const [k, v] of vectors.entries()) {
-						const idx = must(missing[offset + k], `missing index at ${offset + k}`);
-						const chunk = must(chunks[idx], `missing chunk at ${idx}`);
-						matrix.set(normalize(v), idx * dims);
-						await cache.put(chunk.hash, v);
-					}
-				},
-			},
-		);
+	const embedded = await fillVectors(chunks, matrix, 0, cache, opts.config, opts.signal);
 	await fs.mkdir(dir, { recursive: true });
 	const meta = { sha, model, dims, chunks: chunks.map(({ text: _t, ...c }) => c) };
 	const tag = `${process.pid}.${randomUUID()}.tmp`;
@@ -362,10 +337,18 @@ async function buildSnapshotLocked(
 		throw e;
 	}
 	// keep the 2 newest snapshots
-	const snaps = (await fs.readdir(dir))
-		.filter((f) => f.endsWith(".json"))
-		.map((f) => f.slice(0, -5))
-		.filter((s) => s !== sha);
+	// oldest first (readdir's order is arbitrary): the previous generation, which a reader may still be loading, stays
+	const snaps = (
+		await Promise.all(
+			(await fs.readdir(dir))
+				.filter((f) => f.endsWith(".json"))
+				.map((f) => f.slice(0, -5))
+				.filter((s) => s !== sha)
+				.map(async (s) => ({ s, t: (await fs.stat(join(dir, `${s}.json`)).catch(() => undefined))?.mtimeMs ?? 0 })),
+		)
+	)
+		.sort((a, b) => a.t - b.t)
+		.map((x) => x.s);
 	for (const old of snaps.slice(0, Math.max(0, snaps.length - 1))) {
 		await fs.rm(join(dir, `${old}.json`), { force: true });
 		await fs.rm(join(dir, `${old}.f32`), { force: true });
@@ -374,11 +357,107 @@ async function buildSnapshotLocked(
 	return {
 		files: files.length,
 		chunks: chunks.length,
-		embedded: missing.length,
-		cached: chunks.length - missing.length,
+		embedded,
+		cached: chunks.length - embedded,
 		ms: Date.now() - t0,
 		truncated,
 	};
+}
+
+/**
+ * Puts each chunk's normalized vector into `matrix` from row `row0` on: from the cache, else embedded (and cached as
+ * each batch lands, so a later failure doesn't throw away what was already paid for). Returns how many were embedded.
+ */
+async function fillVectors(
+	chunks: readonly Chunk[],
+	matrix: Float32Array,
+	row0: number,
+	cache: VectorCache,
+	config: EmbedConfig,
+	signal: AbortSignal | undefined,
+): Promise<number> {
+	const { model, dims, apiKey } = config;
+	const missing: number[] = [];
+	for (let i = 0; i < chunks.length; i += 256) {
+		const got = await Promise.all(chunks.slice(i, i + 256).map((c) => cache.get(c.hash)));
+		got.forEach((v, k) => {
+			if (v) matrix.set(normalize(v), (row0 + i + k) * dims);
+			else missing.push(i + k);
+		});
+	}
+	if (missing.length)
+		await embed(
+			missing.map((idx) => embedText(must(chunks[idx], `missing chunk at ${idx}`))),
+			{
+				...(apiKey ? { apiKey } : {}),
+				model,
+				dims,
+				...(signal ? { signal } : {}),
+				onBatch: async (offset, vectors) => {
+					for (const [k, v] of vectors.entries()) {
+						const idx = must(missing[offset + k], `missing index at ${offset + k}`);
+						const chunk = must(chunks[idx], `missing chunk at ${idx}`);
+						matrix.set(normalize(v), (row0 + idx) * dims);
+						await cache.put(chunk.hash, v);
+					}
+				},
+			},
+		);
+	return missing.length;
+}
+
+/**
+ * What a review searches: the shared snapshot with the files its PR changes (since it branched off the snapshot's
+ * history) hidden, and a small layer of those files as they are at the PR's head. Nothing is copied: `search` skips the
+ * hidden rows of the shared matrix and then scans the layer.
+ */
+export type Overlay = {
+	readonly base: Snapshot;
+	/** Paths whose snapshot chunks are hidden: everything the PR (and a stack under it) changed, deleted included. */
+	readonly hidden: ReadonlySet<string>;
+	/** The changed files as they are at `layer.sha` (the PR's head). */
+	readonly layer: Snapshot;
+};
+export type SearchIndex = Snapshot | Overlay;
+
+/** Most files a layer re-chunks (a PR that changes more is mostly generated or vendored code). */
+const LAYER_MAX_FILES = 5000;
+
+/**
+ * The shared snapshot in `dir` as a review at `head` should see it: the default branch (however far it has moved on)
+ * plus what the PR changed since it branched off, and nothing the PR deleted. The files that differ between the merge
+ * base and `head` are hidden in the snapshot and chunked at `head` into a layer (vectors from the content cache, else
+ * embedded); files `main` changed since the PR branched keep their newer `main` version, and the shared snapshot (which
+ * only moves forward, and other reviews read) is never changed. The snapshot itself when nothing differs; undefined
+ * when there is no snapshot yet. Throws when git or the embedding call fails (the caller degrades to text search).
+ */
+export async function snapshotAt(
+	dir: string,
+	mirror: string,
+	head: string,
+	opts: { readonly cacheDir: string; readonly config: EmbedConfig; readonly signal?: AbortSignal },
+): Promise<SearchIndex | undefined> {
+	const base = await loadSnapshot(dir);
+	if (!base) return undefined;
+	const { model, dims, maxChunks } = opts.config;
+	// another model's vectors can't be mixed in: search reports the mismatch
+	if (base.sha === head || base.model !== model || base.dims !== dims) return base;
+	const fork = (await git(mirror, ["merge-base", base.sha, head])).trim();
+	const hidden = new Set(
+		(await git(mirror, ["diff", "--name-only", "--no-renames", "-z", fork, head])).split("\0").filter(Boolean),
+	);
+	if (hidden.size === 0) return base;
+	const files = (await listBlobs(mirror, head))
+		.filter((b) => hidden.has(b.path) && isIndexable(b.path) && b.size <= 400_000)
+		.slice(0, LAYER_MAX_FILES);
+	const chunks: Chunk[] = [];
+	await readBlobs(mirror, files, (b, text) => {
+		if (chunks.length < maxChunks)
+			chunks.push(...chunkFile(b.path, text, model, dims).slice(0, maxChunks - chunks.length));
+	});
+	const matrix = new Float32Array(chunks.length * dims);
+	await fillVectors(chunks, matrix, 0, new VectorCache(opts.cacheDir, dims), opts.config, opts.signal);
+	return { base, hidden, layer: { sha: head, model, dims, chunks: chunks.map(({ text: _t, ...c }) => c), matrix } };
 }
 
 export async function loadSnapshot(dir: string): Promise<Snapshot | undefined> {
@@ -415,38 +494,49 @@ export type SearchQuery = {
 	self?: { path: string; start: number; end: number } | undefined;
 };
 
+/** Every searchable row of an index: its chunk, the commit its text is at, and where its vector is (`matrix` at `at`). */
+export function* indexRows(
+	index: SearchIndex,
+): Generator<{ chunk: Omit<Chunk, "text">; sha: string; matrix: Float32Array; at: number }> {
+	const segments =
+		"base" in index ? [{ snap: index.base, hidden: index.hidden }, { snap: index.layer }] : [{ snap: index }];
+	for (const { snap, hidden } of segments as { snap: Snapshot; hidden?: ReadonlySet<string> }[])
+		for (const [i, chunk] of snap.chunks.entries())
+			if (!hidden?.has(chunk.path)) yield { chunk, sha: snap.sha, matrix: snap.matrix, at: i * snap.dims };
+}
+
+/** A search hit: a chunk of `file` at commit `sha` (the snapshot's, or the PR head's for a layer chunk). */
+export type SearchHit = { file: string; start: number; end: number; p: number; sha: string };
+
 /** Top-k chunks by cosine similarity to each query sentence, minus that query's own range. */
 export async function search(
-	snap: Snapshot,
+	index: SearchIndex,
 	queries: readonly (string | SearchQuery)[],
 	topk: number,
 	opts: { readonly config: EmbedConfig; readonly signal?: AbortSignal },
-): Promise<{ file: string; start: number; end: number; p: number }[][]> {
+): Promise<SearchHit[][]> {
 	const { model, dims, apiKey } = opts.config;
-	if (snap.model !== model || snap.dims !== dims)
-		throw new Error(`index built with ${snap.model}/${snap.dims}; current ${model}/${dims}: rebuild`);
+	const built = "base" in index ? index.base : index;
+	if (built.model !== model || built.dims !== dims)
+		throw new Error(`index built with ${built.model}/${built.dims}; current ${model}/${dims}: rebuild`);
 	const qs = (
 		await embed(
 			queries.map((q) => (typeof q === "string" ? q : q.sentence)),
 			{ ...(apiKey ? { apiKey } : {}), model, dims, ...(opts.signal ? { signal: opts.signal } : {}) },
 		)
 	).map(normalize);
-	const D = snap.dims;
-	const n = snap.chunks.length;
-	const results: { file: string; start: number; end: number; p: number }[][] = [];
+	const D = dims;
+	const results: SearchHit[][] = [];
 	for (const [qi, q] of qs.entries()) {
 		const qq = queries[qi];
 		const self = qq === undefined || typeof qq === "string" ? undefined : qq.self;
 		// bounded top-k (sorted descending) instead of sorting every chunk
-		const top: { i: number; s: number }[] = [];
-		for (let i = 0; i < n; i++) {
+		const top: { c: Omit<Chunk, "text">; sha: string; s: number }[] = [];
+		for (const { chunk: c, sha, matrix, at: o } of indexRows(index)) {
 			let s = 0;
-			const o = i * D;
-			for (let d = 0; d < D; d++) s += (q[d] ?? 0) * (snap.matrix[o + d] ?? 0);
+			for (let d = 0; d < D; d++) s += (q[d] ?? 0) * (matrix[o + d] ?? 0);
 			const worst = top.at(-1);
 			if (top.length >= topk && worst && s <= worst.s) continue;
-			const c = snap.chunks[i];
-			if (!c) continue;
 			if (self && self.path === c.path && c.start <= self.end && self.start <= c.end) continue;
 			let at = top.length;
 			while (at > 0) {
@@ -454,15 +544,10 @@ export async function search(
 				if (!prev || prev.s >= s) break;
 				at--;
 			}
-			top.splice(at, 0, { i, s });
+			top.splice(at, 0, { c, sha, s });
 			if (top.length > topk) top.pop();
 		}
-		results.push(
-			top.map(({ i, s }) => {
-				const c = must(snap.chunks[i], `missing snapshot chunk ${i}`);
-				return { file: c.path, start: c.start, end: c.end, p: +s.toFixed(4) };
-			}),
-		);
+		results.push(top.map(({ c, sha, s }) => ({ file: c.path, start: c.start, end: c.end, p: +s.toFixed(4), sha })));
 		await new Promise((r) => setImmediate(r)); // let other reviews run between queries
 	}
 	return results;

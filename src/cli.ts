@@ -290,11 +290,11 @@ async function runReviewCommand(list: readonly string[]): Promise<void> {
 	// loaded here, not at the top: the review pulls in the whole pipeline, which other commands don't need
 	const { reviewLocal } = await import("./local/review.ts");
 	const { renderLocal } = await import("./local/render.ts");
-	const { terminalStatus } = await import("./local/progress-view.ts");
+	const { humanLog, terminalStatus } = await import("./local/progress-view.ts");
 	const { setLogWriter } = await import("./log.ts");
 	const status = terminalStatus(process.stderr, { prefix: "🐝 " });
-	// warnings go above the live status line, not through it
-	setLogWriter((line) => status.raw(line));
+	// warnings go above the live status line, not through it, as a line a person reads (not pino's JSON)
+	setLogWriter((line) => status.raw(humanLog(line)));
 	const out = await reviewLocal({
 		repo,
 		...(head ? { head } : {}),
