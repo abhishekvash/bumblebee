@@ -31,6 +31,8 @@ export type Carried = {
 	/** Stage name → its stored output, as the stage memo stores it. */
 	stages: Record<string, string>;
 	subagents: Record<string, JsonObject>;
+	/** Optional plan digest for local runs so carried stage outputs are only reused for a matching plan. */
+	planDigest?: string;
 };
 
 /** Stage-1 stages whose whole output carries across retries. */
@@ -75,9 +77,11 @@ export async function collect(
  */
 export function merge(prev: Carried | undefined, next: Carried): Carried {
 	if (!prev) return next;
+	const samePlan = !prev.planDigest || !next.planDigest || prev.planDigest === next.planDigest;
 	return {
-		stages: { ...prev.stages, ...next.stages },
+		stages: samePlan ? { ...prev.stages, ...next.stages } : { ...next.stages },
 		subagents: { ...prev.subagents, ...next.subagents },
+		...((next.planDigest ?? prev.planDigest) ? { planDigest: next.planDigest ?? prev.planDigest } : {}),
 	};
 }
 
@@ -115,6 +119,19 @@ export async function load(
 	if (c.deltaFrom !== scope.deltaFrom || c.configSha !== scope.configSha || c.scope !== scopeKey(scope))
 		return undefined;
 	return { stages: c.stages, subagents: c.subagents ?? {} };
+}
+
+/** Carried subagents only for a PR generation + headSha, usable during `prepare` (e.g. `plan_group`) before planDigest exists. */
+export async function loadSubagentsForHead(
+	runtime: AnyRuntime,
+	pr: PrKey,
+	at: { generation: number; headSha: string },
+	context: Context,
+): Promise<Carried | undefined> {
+	const c = await runtime.snapshot(StageCarryDoc, pr, context);
+	if (!c || c.generation !== at.generation || c.headSha !== at.headSha) return undefined;
+	if (!c.subagents || Object.keys(c.subagents).length === 0) return undefined;
+	return { stages: {}, subagents: c.subagents };
 }
 
 /** Drop what was kept for `pr` (a review that used it finished). */

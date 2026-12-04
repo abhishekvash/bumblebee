@@ -297,6 +297,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 		env.GITHUB_PRIVATE_KEY_FILE?.trim(),
 		env.GITHUB_WEBHOOK_SECRET_FILE?.trim(),
 		env.GEMINI_API_KEY_FILE?.trim(),
+		env.GOOGLE_API_KEY_FILE?.trim(),
 		env.SENTRY_DSN_FILE?.trim(),
 	].filter((f): f is string => Boolean(f));
 	const sentryEnvironment = parsed.SENTRY_ENVIRONMENT ?? (env.NODE_ENV?.trim() || "development");

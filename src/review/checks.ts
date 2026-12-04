@@ -329,6 +329,7 @@ export async function runChecks(
 			const input =
 				reviewerInput({ title: a.title, body: a.body, files: job.paths, diff: job.diff }) + hitNote + partNote;
 			const allowed = new Set(st.files);
+			const normPath = (p: string) => p.replace(/^\.?\/+/, "");
 			const r = await services().harnesses.run(
 				runtime,
 				{
@@ -340,7 +341,7 @@ export async function runChecks(
 					worktree: a.worktree,
 					schema: CheckFindingsSchema,
 					allowedPaths: allowed,
-					found: (data) => data.findings.filter((f) => allowed.has(f.path)).length,
+					found: (data) => data.findings.filter((f) => allowed.has(normPath(f.path))).length,
 					maxTurns: 20,
 				},
 				context,
@@ -351,6 +352,7 @@ export async function runChecks(
 							tokens: r.tokens,
 							usd: 0,
 							findings: r.data.findings
+								.map((f) => ({ ...f, path: normPath(f.path) }))
 								.filter((f) => allowed.has(f.path) && f.startLine >= 1 && f.endLine >= f.startLine)
 								.map((f): Finding => ({
 									origin: { kind: "check", check: check.name, deterministic: false },

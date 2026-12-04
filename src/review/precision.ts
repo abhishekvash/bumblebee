@@ -58,6 +58,7 @@ export type PrecisionOutcome = {
 	areas?: number;
 	units?: number;
 	unitReads?: UnitReads;
+	slicesCut?: number;
 };
 
 export async function precisionReview(
@@ -70,20 +71,25 @@ export async function precisionReview(
 		body: string;
 		worktree: string;
 		reviewMd?: string;
+		learningsMd?: string;
 		background?: string;
 		exclude?: readonly string[];
 		parallel?: number;
 		batchFiles?: number;
+		slicesCut?: number;
 	},
 	context: Context,
 ): Promise<PrecisionOutcome> {
 	const changed = new Set(a.units.flatMap((u) => u.paths));
+	const instructions = a.learningsMd
+		? `${INSTRUCTIONS}\n\n## Team learnings (base branch)\n${a.learningsMd}`
+		: INSTRUCTIONS;
 	const r = await runStage1Units(
 		runtime,
 		{
 			role: "precision",
 			keyPrefix: "precision",
-			instructions: INSTRUCTIONS,
+			instructions,
 			schema: PrecisionOutputSchema,
 			...a,
 			maxTurns: 30,
@@ -133,5 +139,6 @@ export async function precisionReview(
 		areas: r.areas,
 		units: r.units,
 		unitReads: r.unitReads,
+		...(a.slicesCut ? { slicesCut: a.slicesCut } : {}),
 	};
 }

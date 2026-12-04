@@ -294,7 +294,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 	// paths no reviewer read last time are reviewed whole (from the merge base), also when this push touches them again:
 	// their earlier changes were never read. A full review reads everything anyway
 	const carried = incremental ? [...new Set(i.unreadPaths ?? [])].filter((p) => changedPaths.includes(p)) : [];
-	const semanticGroup = i.semanticGroup;
+	const semanticGroup = base.config.enabled && base.config.ai ? i.semanticGroup : undefined;
 	const plan = await buildPlan({
 		mirror: co.mirror,
 		mergeBase: co.mergeBase,

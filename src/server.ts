@@ -184,7 +184,7 @@ export async function startServer(config: Config): Promise<void> {
 	const models = await createBumblebeeModels(config);
 	const harnessesConfig = loadHarnessesConfig(config.harnesses.configPath);
 	const admission = new Admission({
-		caps: poolCapsFromConfig(harnessesConfig),
+		caps: poolCapsFromConfig(harnessesConfig, config.harnesses.opusSlots),
 		geminiDailyCalls: config.embed.dailyCalls,
 	});
 	const harnesses = new HarnessRunner(harnessesConfig, admission);

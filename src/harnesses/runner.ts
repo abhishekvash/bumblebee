@@ -12,6 +12,7 @@
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Context } from "@earendil-works/chord/context";
+import type { MutableModels } from "@earendil-works/pi-ai/models";
 import type { JsonObject } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import { ReadSpanSchema } from "../agents/tools.ts";
@@ -89,6 +90,8 @@ export class HarnessRunner {
 	readonly config: HarnessesConfig;
 	readonly #admission: Admission;
 	readonly #adapters: Readonly<Record<HarnessKind, HarnessAdapter>>;
+	readonly #roleActive = new Map<RoleName, number>();
+	readonly #roleQueue = new Map<RoleName, (() => void)[]>();
 
 	constructor(
 		config: HarnessesConfig,
@@ -112,6 +115,7 @@ export class HarnessRunner {
 	async checkReadiness(
 		roles?: readonly RoleName[],
 		toolsDir?: string,
+		models?: MutableModels,
 	): Promise<
 		{ harness: HarnessKind; roles: RoleName[]; status: { ok: true } | { ok: false; what: string; fix: string } }[]
 	> {
@@ -127,10 +131,42 @@ export class HarnessRunner {
 			status: { ok: true } | { ok: false; what: string; fix: string };
 		}[] = [];
 		for (const [kind, rlist] of byHarness) {
-			const status = await this.#adapters[kind].checkReady(this.config.harnesses[kind], toolsDir);
+			const status = await this.#adapters[kind].checkReady(this.config.harnesses[kind], toolsDir, models);
 			out.push({ harness: kind, roles: rlist, status });
 		}
 		return out;
+	}
+
+	async #withRoleSlot<T>(role: RoleName, cap: number, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+		signal?.throwIfAborted();
+		const active = this.#roleActive.get(role) ?? 0;
+		if (active >= cap) {
+			await new Promise<void>((resolve, reject) => {
+				const q = this.#roleQueue.get(role) ?? [];
+				const wake = () => {
+					signal?.removeEventListener("abort", onAbort);
+					resolve();
+				};
+				const onAbort = () => {
+					const idx = q.indexOf(wake);
+					if (idx >= 0) q.splice(idx, 1);
+					reject(signal?.reason instanceof Error ? signal.reason : new Error("aborted"));
+				};
+				q.push(wake);
+				this.#roleQueue.set(role, q);
+				signal?.addEventListener("abort", onAbort, { once: true });
+			});
+		}
+		this.#roleActive.set(role, (this.#roleActive.get(role) ?? 0) + 1);
+		try {
+			return await fn();
+		} finally {
+			const next = Math.max(0, (this.#roleActive.get(role) ?? 1) - 1);
+			this.#roleActive.set(role, next);
+			const q = this.#roleQueue.get(role);
+			const wake = q?.shift();
+			if (wake) wake();
+		}
 	}
 
 	async run<T>(runtime: AnyRuntime, req: HarnessRequest<T>, context: Context): Promise<HarnessResult<T>> {
@@ -140,11 +176,16 @@ export class HarnessRunner {
 		const fullKey = `${req.key}@${routeTag}`;
 		const job = progressJob(req.key);
 		let source: JobSource = "ran";
-		const res = await this.#runOnce(runtime, req, resolved, fullKey, context, job, (s) => {
-			source = s;
-		});
-		job.settle(res.status, res.status === "done" ? { source, findings: req.found?.(res.data) ?? 0 } : { source });
-		return res;
+		try {
+			const res = await this.#runOnce(runtime, req, resolved, fullKey, context, job, (s) => {
+				source = s;
+			});
+			job.settle(res.status, res.status === "done" ? { source, findings: req.found?.(res.data) ?? 0 } : { source });
+			return res;
+		} catch (e: unknown) {
+			job.settle("failed", { source });
+			throw e;
+		}
 	}
 
 	async #runOnce<T>(
@@ -216,39 +257,45 @@ export class HarnessRunner {
 
 			const attemptKey = round || attempt ? `${fullKey}:r${round}a${attempt}` : fullKey;
 			try {
-				const res = await withTaskLimit(runtime.taskId, pool, () =>
-					this.#admission.with(
-						pool,
-						async () => {
-							job.running();
-							const out = await adapter.run(
-								runtime,
-								{
-									...req,
-									key: attemptKey,
-									onRead: (p) => {
-										job.activity(p);
-										req.onRead?.(p);
-									},
-									signal: req.signal ?? runtime.signal,
+				const res = await this.#withRoleSlot(
+					req.role,
+					resolved.concurrency,
+					() =>
+						withTaskLimit(runtime.taskId, pool, () =>
+							this.#admission.with(
+								pool,
+								async () => {
+									job.running();
+									const out = await adapter.run(
+										runtime,
+										{
+											...req,
+											key: attemptKey,
+											onRead: (p) => {
+												job.activity(p);
+												req.onRead?.(p);
+											},
+											signal: req.signal ?? runtime.signal,
+										},
+										resolved,
+										context,
+									);
+									if (out.status === "done") {
+										this.#admission.report(pool, { ok: true });
+									} else {
+										this.#admission.report(pool, {
+											ok: false,
+											message: out.detail,
+											kind: toAdmissionKind(out.failureKind),
+											...(out.retryAt !== undefined ? { resetAt: out.retryAt } : {}),
+										});
+									}
+									return out;
 								},
-								resolved,
-								context,
-							);
-							if (out.status === "done") {
-								this.#admission.report(pool, { ok: true });
-							} else {
-								this.#admission.report(pool, {
-									ok: false,
-									message: out.detail,
-									kind: toAdmissionKind(out.failureKind),
-									...(out.retryAt !== undefined ? { resetAt: out.retryAt } : {}),
-								});
-							}
-							return out;
-						},
-						runtime.signal,
-					),
+								runtime.signal,
+							),
+						),
+					runtime.signal,
 				);
 
 				if (res.status === "done") return saveDone(res);

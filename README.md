@@ -88,7 +88,9 @@ Requires a Linux VM (or Podman on macOS for dev) with **≥4 vCPU / ≥8 GB RAM*
 4. **Log in to subscription harnesses, warm up the offline OSV DB, and verify health**:
    ```sh
    docker compose exec bumblebee claude auth login
-   # Set GEMINI_API_KEY in .env for Design Review embeddings & decisions
+   # For local runs using default harnesses.yml (which routes roles to agy), also sign in to Antigravity CLI (`agy`).
+   # Docker defaults to deploy/harnesses.container.yml (pi-claude-code only) unless you install/mount `agy` and override BB_HARNESS_CONFIG.
+   # Set GEMINI_API_KEY in .env (or .env.local for local CLI) for Design Review embeddings & decisions.
    docker compose exec bumblebee node src/cli.ts refresh-osv
    docker compose exec bumblebee node src/cli.ts status
    ```

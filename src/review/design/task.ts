@@ -29,6 +29,7 @@ import { git, isAncestor, showFile } from "../../git/workspace.ts";
 import {
 	buildSnapshot,
 	loadSnapshot,
+	loadSnapshotMeta,
 	type SearchIndex,
 	search,
 	snapshotAt,
@@ -175,7 +176,7 @@ export async function runDesignCheck(runtime: AnyRuntime, p: Prepared, context: 
 	const snapshotDir = join(s.config.paths.index, p.repo.replace("/", "__"));
 	const cacheDir = join(s.config.paths.index, "cache");
 	let degraded: string | null = null;
-	const existingSnap = await loadSnapshot(snapshotDir).catch(() => undefined);
+	const existingSnap = await loadSnapshotMeta(snapshotDir).catch(() => undefined);
 	const compatible = existingSnap !== undefined && snapshotMatchesConfig(existingSnap, s.config.embed);
 	const current = compatible ? existingSnap.sha : "";
 	const want = p.defaultSha;

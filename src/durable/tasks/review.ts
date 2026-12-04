@@ -54,7 +54,7 @@ import type { PathTopic } from "../../review/topics.ts";
 import { services } from "../../runtime.ts";
 import type { ScanResult } from "../../scanners/types.ts";
 import { captureError, withTaskScope } from "../../sentry.ts";
-import { type CarryScope, clear as clearCarry, collect, load, save, use } from "../carry.ts";
+import { type CarryScope, clear as clearCarry, collect, load, loadSubagentsForHead, save, use } from "../carry.ts";
 import {
 	LedgerDoc,
 	type LedgerEntry,
@@ -509,36 +509,44 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				}, context);
 			}
 			const token = await gh.token();
-			const prepared = await prepare({
-				source: {
-					kind: "pr",
-					repo: `${owner}/${repo}`,
-					cloneUrl: pull.cloneUrl,
-					number,
-					generation: input.generation,
-					headSha: input.headSha,
-					baseSha: input.baseSha,
-					baseRef: input.baseRef,
-					...(pull.defaultBranch ? { defaultBranch: pull.defaultBranch } : {}),
-					...(token ? { token } : {}),
-				},
-				lastReviewedSha: st?.lastReviewedSha ?? null,
-				full: input.full,
-				...(st?.unreadPaths?.length ? { unreadPaths: st.unreadPaths } : {}),
-				workspace: s.workspace,
-				atlasDir: s.config.paths.atlas,
-				planSettings: planSettings(s.config.pipeline),
-				...(input.aiEnabled && !input.gateOnly
-					? {
-							semanticGroup: (worktree, concerns) =>
-								makeSemanticGrouper(
-									runtime,
-									{ key: `pr-${input.generation}-${input.headSha.slice(0, 8)}`, worktree, title: st?.title ?? "" },
-									context,
-								)(concerns),
-						}
-					: {}),
-			});
+			const preCarry = await loadSubagentsForHead(
+				runtime,
+				input.pr,
+				{ generation: input.generation, headSha: input.headSha },
+				context,
+			);
+			const prepared = await use(runtime.taskId, preCarry, () =>
+				prepare({
+					source: {
+						kind: "pr",
+						repo: `${owner}/${repo}`,
+						cloneUrl: pull.cloneUrl,
+						number,
+						generation: input.generation,
+						headSha: input.headSha,
+						baseSha: input.baseSha,
+						baseRef: input.baseRef,
+						...(pull.defaultBranch ? { defaultBranch: pull.defaultBranch } : {}),
+						...(token ? { token } : {}),
+					},
+					lastReviewedSha: st?.lastReviewedSha ?? null,
+					full: input.full,
+					...(st?.unreadPaths?.length ? { unreadPaths: st.unreadPaths } : {}),
+					workspace: s.workspace,
+					atlasDir: s.config.paths.atlas,
+					planSettings: planSettings(s.config.pipeline),
+					...(input.aiEnabled && !input.gateOnly
+						? {
+								semanticGroup: (worktree, concerns) =>
+									makeSemanticGrouper(
+										runtime,
+										{ key: `pr-${input.generation}-${input.headSha.slice(0, 8)}`, worktree, title: st?.title ?? "" },
+										context,
+									)(concerns),
+							}
+						: {}),
+				}),
+			);
 			const pub = publisherFor(runtime, input, context);
 			const checkRunId = prepared.base.config.enabled
 				? await pub.ensureCheck(

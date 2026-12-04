@@ -21,7 +21,7 @@ import { RetryLater } from "../harnesses/runner.ts";
 import { services } from "../runtime.ts";
 import { fitDiff } from "./diff-budget.ts";
 import { sanitizeNarratorText } from "./markers.ts";
-import { parseDiagramSpec, renderMermaid } from "./mermaid.ts";
+import { DiagramSpecZod, parseDiagramSpec, renderMermaid } from "./mermaid.ts";
 import type { Prepared } from "./pipeline.ts";
 
 const HumanReviewZod = z.object({
@@ -37,22 +37,26 @@ const UserFlowZod = z.object({
 	detail: z.string().optional(),
 });
 
+const OptionalUserFlow = UserFlowZod.optional().catch(undefined);
+const OptionalDiagram = DiagramSpecZod.optional().catch(undefined);
+const OptionalHumanReview = z.array(HumanReviewZod.optional().catch(undefined)).optional().catch(undefined);
+
 const RawDescribeNoteSchema = z.union([
 	z.object({
 		unchanged: z.literal(true),
 		tldr: z.string().optional(),
 		changeType: z.enum(["engineering", "product", "mixed"]).optional(),
-		userFlow: z.unknown().optional(),
-		diagram: z.unknown().optional(),
-		humanReview: z.unknown().optional(),
+		userFlow: OptionalUserFlow,
+		diagram: OptionalDiagram,
+		humanReview: OptionalHumanReview,
 	}),
 	z.object({
 		unchanged: z.literal(false).optional(),
 		tldr: z.string().min(1),
 		changeType: z.enum(["engineering", "product", "mixed"]),
-		userFlow: z.unknown().optional(),
-		diagram: z.unknown().optional(),
-		humanReview: z.unknown().optional(),
+		userFlow: OptionalUserFlow,
+		diagram: OptionalDiagram,
+		humanReview: OptionalHumanReview,
 	}),
 ]);
 

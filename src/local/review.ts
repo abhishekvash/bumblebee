@@ -185,11 +185,11 @@ export async function reviewLocal(o: LocalReviewOptions): Promise<LocalOutcome> 
 	const models = o.models ?? (await createBumblebeeModels(config));
 	const harnessesConfig = o.harnessesConfig ?? loadHarnessesConfig(config.harnesses.configPath);
 	const admission = new Admission({
-		caps: poolCapsFromConfig(harnessesConfig),
+		caps: poolCapsFromConfig(harnessesConfig, config.harnesses.opusSlots),
 		geminiDailyCalls: config.embed.dailyCalls,
 	});
 	const harnesses = new HarnessRunner(harnessesConfig, admission, o.adapters);
-	const problems = await preflight(config, harnesses, { ai: o.ai });
+	const problems = await preflight(config, harnesses, { ai: o.ai, models });
 	if (problems.some((p) => p.level === "error")) return { kind: "blocked", problems };
 	if (problems.length) progress(`${problems.length} setup warning(s): see "Setup" at the end of the report`);
 
@@ -346,7 +346,7 @@ function memoFor(runtime: AnyRuntime, context: Context, carried?: Readonly<Recor
 }
 
 /** Hand what this run finished to the next run of the same review (best effort: a failure just doesn't). */
-async function keepCarry(runtime: AnyRuntime, run: LocalRun, context: Context): Promise<void> {
+async function keepCarry(runtime: AnyRuntime, run: LocalRun, planDigest: string, context: Context): Promise<void> {
 	try {
 		const c = await collect(
 			runtime,
@@ -358,7 +358,7 @@ async function keepCarry(runtime: AnyRuntime, run: LocalRun, context: Context): 
 			},
 			context,
 		);
-		run.keep(merge(run.carried, c));
+		run.keep(merge(run.carried, { ...c, planDigest }));
 	} catch (e: unknown) {
 		log.warn({ err: errorMessage(e) }, "local review: couldn't keep the finished work");
 	}
@@ -390,20 +390,22 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 			let started: Prepared | undefined;
 			try {
 				progress(`fetching ${i.headLabel} and ${i.baseLabel}…`);
-				const prepared = await prepare({
-					source: sourceOf(i),
-					lastReviewedSha: null,
-					full: true,
-					workspace: s.workspace,
-					atlasDir: s.config.paths.atlas,
-					planSettings: planSettings(s.config.pipeline),
-					...(i.ai
-						? {
-								semanticGroup: (worktree, concerns) =>
-									makeSemanticGrouper(runtime, { key: `local-${i.head.slice(0, 8)}`, worktree }, context)(concerns),
-							}
-						: {}),
-				});
+				const prepared = await use(runtime.taskId, carried, () =>
+					prepare({
+						source: sourceOf(i),
+						lastReviewedSha: null,
+						full: true,
+						workspace: s.workspace,
+						atlasDir: s.config.paths.atlas,
+						planSettings: planSettings(s.config.pipeline),
+						...(i.ai
+							? {
+									semanticGroup: (worktree, concerns) =>
+										makeSemanticGrouper(runtime, { key: `local-${i.head.slice(0, 8)}`, worktree }, context)(concerns),
+								}
+							: {}),
+					}),
+				);
 				started = prepared;
 				// the base turned Bumblebee off for this repository: as on GitHub, nothing runs
 				if (!prepared.base.config.enabled) {
@@ -421,8 +423,11 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 				progress("running scanners…");
 				const scans = await scan(prepared, s.scanners, scratchFor(prepared.worktree, "scan"), runtime.signal);
 				const aiOn = i.ai && prepared.base.config.ai;
-				const slots =
-					prepared.plan.size === "tooLarge" && i.force ? 1 : services().harnesses.resolve("hunt").concurrency;
+				const huntResolved = services().harnesses.resolve("hunt");
+				const huntCap =
+					poolCapsFromConfig(services().harnesses.config, s.config.harnesses.opusSlots)[huntResolved.pool] ??
+					huntResolved.concurrency;
+				const slots = prepared.plan.size === "tooLarge" && i.force ? 1 : Math.min(huntResolved.concurrency, huntCap);
 				const codeUnits = prepared.plan.units.filter((u) => !u.aux).length;
 				const files = readableFiles(prepared.plan.units);
 				if (aiOn) {
@@ -430,6 +435,8 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 					progress(`AI review: ~${e.low}–${e.high} min…`);
 				}
 				const title = await commitTitle(prepared);
+				const carriedStages =
+					carried && (!carried.planDigest || carried.planDigest === prepared.plan.digest) ? carried.stages : undefined;
 				const stages = () =>
 					runStages(
 						runtime,
@@ -440,7 +447,7 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 							aiOn,
 							aiOffReason: i.ai ? "AI review disabled in repo config" : "AI review not requested (--no-ai)",
 							forced: i.force,
-							memo: memoFor(runtime, context, carried?.stages),
+							memo: memoFor(runtime, context, carriedStages),
 						},
 						context,
 					);
@@ -558,7 +565,7 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 			} catch (e: unknown) {
 				// a run that ends here (cancelled, failed, stopped for a model) keeps what it finished for the next one;
 				// one that waits for a model reruns this phase and gets it back from its own memos
-				const keep = () => (started ? keepCarry(runtime, run, context) : Promise.resolve());
+				const keep = () => (started ? keepCarry(runtime, run, started.plan.digest, context) : Promise.resolve());
 				if (runtime.signal.aborted) {
 					await keep();
 					throw e;

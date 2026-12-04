@@ -372,8 +372,10 @@ export function funnelOutcome(precision: PrecisionOutcome | null, fw: FunnelWork
 		.filter(Boolean)
 		.join("; ");
 	const ok = (s?: string) => s === "done" || s === "partial";
+	const stage1Failed =
+		(precision?.status === "failed" || h?.status === "failed") && !ok(precision?.status) && !ok(h?.status);
 	return {
-		status: precision?.status === "failed" && !ok(h?.status) ? "failed" : "done",
+		status: stage1Failed ? "failed" : "done",
 		...(detail ? { detail } : {}),
 		findings: precision?.findings ?? [],
 		reviewers: (ok(precision?.status) ? 1 : 0) + (ok(h?.status) ? 1 : 0) + (ok(v?.status) ? 1 : 0),

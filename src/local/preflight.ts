@@ -7,8 +7,10 @@
  *   warn:  it runs, but part of it is missing; the report says so (a missing security scanner fails the gate closed).
  */
 import { accessSync, constants, statSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
+import type { MutableModels } from "@earendil-works/pi-ai/models";
 import { type Config, hostProcessEnv } from "../config/env.ts";
+import { stage1Roles } from "../harnesses/config.ts";
 import type { HarnessRunner } from "../harnesses/runner.ts";
 import type { RoleName } from "../harnesses/types.ts";
 import { binResolver, osvDbStatus } from "../scanners/registry.ts";
@@ -16,11 +18,9 @@ import { binResolver, osvDbStatus } from "../scanners/registry.ts";
 export type Problem = { level: "error" | "warn"; what: string; fix: string };
 
 const SECURITY_SCANNERS = ["betterleaks", "opengrep", "osv-scanner"] as const;
-const CORE_AI_ROLES: readonly RoleName[] = ["precision", "hunt", "verify", "consolidate"];
-const LOCAL_AI_ROLES: readonly RoleName[] = [
+const NON_STAGE1_CORE_ROLES: readonly RoleName[] = ["verify", "consolidate"];
+const NON_STAGE1_LOCAL_ROLES: readonly RoleName[] = [
 	"plan_group",
-	"precision",
-	"hunt",
 	"design",
 	"check",
 	"check_deep",
@@ -30,6 +30,7 @@ const LOCAL_AI_ROLES: readonly RoleName[] = [
 
 /** `name` resolved like the scanners resolve it (tools dir, then PATH), or undefined when it is nowhere. */
 export function findBin(name: string, toolsDir?: string): string | undefined {
+	if (isAbsolute(name) || name.includes("/")) return runnable(name) ? name : undefined;
 	const bin = binResolver(toolsDir)(name);
 	if (bin !== name) return bin;
 	// the PATH tools actually run with (absolute entries only), and only something that can run
@@ -51,7 +52,11 @@ function runnable(p: string): boolean {
 	}
 }
 
-export async function preflight(config: Config, harnesses: HarnessRunner, o: { ai: boolean }): Promise<Problem[]> {
+export async function preflight(
+	config: Config,
+	harnesses: HarnessRunner,
+	o: { ai: boolean; models?: MutableModels },
+): Promise<Problem[]> {
 	const problems: Problem[] = [];
 	const tools = config.toolsDir;
 	for (const name of SECURITY_SCANNERS)
@@ -72,8 +77,10 @@ export async function preflight(config: Config, harnesses: HarnessRunner, o: { a
 		});
 	if (!o.ai) return problems;
 
-	const coreSet = new Set<RoleName>(CORE_AI_ROLES);
-	const checks = await harnesses.checkReadiness(LOCAL_AI_ROLES, tools);
+	const activeStage1 = stage1Roles(harnesses.config);
+	const coreSet = new Set<RoleName>([...activeStage1, ...NON_STAGE1_CORE_ROLES]);
+	const localRoles: RoleName[] = [...new Set<RoleName>([...activeStage1, ...NON_STAGE1_LOCAL_ROLES])];
+	const checks = await harnesses.checkReadiness(localRoles, tools, o.models);
 	for (const c of checks) {
 		if (c.status.ok) continue;
 		const isCore = c.roles.some((r) => coreSet.has(r));

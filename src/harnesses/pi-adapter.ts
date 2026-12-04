@@ -8,6 +8,7 @@
  */
 import { existsSync } from "node:fs";
 import type { Context } from "@earendil-works/chord/context";
+import type { MutableModels } from "@earendil-works/pi-ai/models";
 import { type ConversationId, configure, defineExtension, defineTool, UsageDoc } from "@earendil-works/pi-durable";
 import { obj, unknown } from "@earendil-works/pi-schema";
 import { z } from "zod";
@@ -191,7 +192,7 @@ function mapPiFailure(reason: string, detail: string): HarnessFailureKind {
 }
 
 function schemaPromptBlock(schema: z.ZodType<unknown>): string {
-	const json = JSON.stringify(z.toJSONSchema(schema), null, 2);
+	const json = JSON.stringify(z.toJSONSchema(schema, { io: "input", unrepresentable: "any" }), null, 2);
 	return `\n\n## Final Output\nWhen done, call \`submit_result\` directly (never from a \`codemode\` script) with \`result\` matching this exact JSON Schema:\n\`\`\`json\n${json}\n\`\`\``;
 }
 
@@ -199,7 +200,7 @@ export const piClaudeCodeAdapter: HarnessAdapter = {
 	kind: "pi-claude-code",
 	tracksReads: true,
 
-	async checkReady(_entry: HarnessEntry) {
+	async checkReady(_entry: HarnessEntry, _toolsDir?: string, modelsOverride?: MutableModels) {
 		if (!existsSync(new URL("../../vendor/pi-claude-code/dist/provider.js", import.meta.url))) {
 			return {
 				ok: false,
@@ -207,11 +208,13 @@ export const piClaudeCodeAdapter: HarnessAdapter = {
 				fix: "run `pnpm build:vendor`",
 			};
 		}
-		let models;
-		try {
-			models = services().models;
-		} catch {
-			models = await createBumblebeeModels(loadLocalConfig());
+		let models = modelsOverride;
+		if (!models) {
+			try {
+				models = services().models;
+			} catch {
+				models = await createBumblebeeModels(loadLocalConfig());
+			}
 		}
 		const ok = (await models.checkAuth("claude-code").catch(() => undefined)) !== undefined;
 		if (!ok) {
@@ -255,11 +258,14 @@ export const piClaudeCodeAdapter: HarnessAdapter = {
 		let conversationId: ConversationId;
 		if (req.resumeSessionId && /^\d+$/.test(req.resumeSessionId)) {
 			conversationId = Number(req.resumeSessionId) as ConversationId;
-			// Refresh instructions on resumed conversation when schema changes between Turn 1 & Turn 2
+			// Refresh instructions and turn budget on resumed conversation between Turn 1 & Turn 2
 			await commitValue(
 				runtime,
 				async (tx) => {
-					await configure(tx, conversationId, { instructions: fullInstructions });
+					await configure(tx, conversationId, {
+						instructions: fullInstructions,
+						maxTurns: req.maxTurns ?? 40,
+					});
 					return undefined;
 				},
 				context,

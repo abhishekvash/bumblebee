@@ -101,11 +101,17 @@ export function chunkFile(
 	const chunks: Chunk[] = [];
 	for (const [k, startLine] of starts.entries()) {
 		let s = startLine;
-		const stop = starts[k + 1] ?? lines.length;
+		let stop = starts[k + 1] ?? lines.length;
 		while (s < stop) {
 			const line = lines[s];
 			if (line === undefined || (line.trim() !== "" && !BOILER.test(line))) break;
 			s++;
+		}
+		// Strip trailing comments/blank lines belonging to the next declaration so short functions aren't dropped as boilerplate.
+		while (stop > s) {
+			const tail = lines[stop - 1];
+			if (tail !== undefined && tail.trim() !== "" && !BOILER.test(tail)) break;
+			stop--;
 		}
 		while (s < stop) {
 			let e = s;
@@ -225,9 +231,10 @@ export async function embed(texts: readonly string[], opts: EmbedOptions = {}): 
 		}
 		let attempt = 0;
 		let vectors: Float32Array[];
+		opts.signal?.throwIfAborted();
+		opts.consumeCall?.();
 		for (;;) {
 			opts.signal?.throwIfAborted();
-			opts.consumeCall?.();
 			const signal = opts.signal
 				? AbortSignal.any([opts.signal, AbortSignal.timeout(EMBED_DEFAULTS.requestTimeoutMs)])
 				: AbortSignal.timeout(EMBED_DEFAULTS.requestTimeoutMs);
@@ -329,7 +336,7 @@ export function buildSnapshot(
 	opts: BuildSnapshotOptions,
 ): Promise<{ files: number; chunks: number; embedded: number; cached: number; ms: number; truncated: boolean }> {
 	return buildQueue.run(dir, async () => {
-		const existing = await loadSnapshot(dir).catch(() => undefined);
+		const existing = await loadSnapshotMeta(dir).catch(() => undefined);
 		const none = { files: 0, chunks: 0, embedded: 0, cached: 0, ms: 0, truncated: false };
 		const compatible = existing !== undefined && snapshotMatchesConfig(existing, opts.config);
 		// A model/dims/chunker/prompt upgrade forces a rebuild even when `sha` hasn't moved.
@@ -526,6 +533,30 @@ export async function snapshotAt(
 			matrix,
 		},
 	};
+}
+
+/** Lightweight header check (reads only `current` + `<sha>.json`, avoiding loading the `.f32` matrix). */
+export async function loadSnapshotMeta(
+	dir: string,
+): Promise<Pick<Snapshot, "sha" | "model" | "dims" | "chunkerVersion" | "promptVersion"> | undefined> {
+	for (let attempt = 0; ; attempt++) {
+		if (!existsSync(join(dir, "current"))) return undefined;
+		const sha = (await fs.readFile(join(dir, "current"), "utf8")).trim();
+		if (!sha) return undefined;
+		try {
+			const raw: unknown = JSON.parse(await fs.readFile(join(dir, `${sha}.json`), "utf8"));
+			const meta = SnapshotMetaSchema.parse(raw);
+			return {
+				sha: meta.sha,
+				model: meta.model,
+				dims: meta.dims,
+				...(meta.chunkerVersion !== undefined ? { chunkerVersion: meta.chunkerVersion } : {}),
+				...(meta.promptVersion !== undefined ? { promptVersion: meta.promptVersion } : {}),
+			};
+		} catch (e: unknown) {
+			if (attempt >= 1 || errorCode(e) !== "ENOENT") throw e;
+		}
+	}
 }
 
 export async function loadSnapshot(dir: string): Promise<Snapshot | undefined> {

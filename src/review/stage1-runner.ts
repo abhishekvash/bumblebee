@@ -261,7 +261,9 @@ export async function runStage1Units<T>(
 		.join("; ")
 		.slice(0, 400);
 	const status: Stage1RunOutcome<T>["status"] =
-		pending.length && units.every((u) => unreadBy.get(u.index)?.paths.length === u.paths.length)
+		pending.length &&
+		(completed.length === 0 ||
+			units.every((u) => unreadBy.get(u.index)?.paths.length === u.paths.filter((p) => !BINARY_FILE.test(p)).length))
 			? "failed"
 			: pending.length
 				? "partial"

@@ -1,8 +1,8 @@
 /**
- * The low-privilege tool user. Everything that reads untrusted PR content (scanners, OCR, ast-grep, ripgrep, `git
+ * The low-privilege tool user. Everything that reads untrusted PR content (scanners, ast-grep, ripgrep, `git
  * ls-files` in agent tools) runs as `bbtool` through the setuid helper `bb-runas` (deploy/bb-runas.c) when
  * `BB_TOOL_RUNAS` is set (the container image sets it). bbtool can read mirrors and worktrees and write only to
- * scratch, the osv DB, the jev cache and OCR's home; it can't read /data/auth, the DB, the index/atlas or the App key.
+ * scratch and the osv DB; it can't read /data/auth, the DB, the index/atlas or the App key.
  *
  * Unset (dev, macOS) means tools run as the current user, as before.
  *

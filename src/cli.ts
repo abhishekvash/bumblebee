@@ -403,7 +403,7 @@ async function localStatus() {
 
 	const harnessesConfig = loadHarnessesConfig(config.harnesses.configPath);
 	const admission = new Admission({
-		caps: poolCapsFromConfig(harnessesConfig),
+		caps: poolCapsFromConfig(harnessesConfig, config.harnesses.opusSlots),
 		geminiDailyCalls: config.embed.dailyCalls,
 	});
 	const runner = new HarnessRunner(harnessesConfig, admission);

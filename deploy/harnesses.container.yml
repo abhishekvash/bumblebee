@@ -1,0 +1,62 @@
+# Default container harness config: routes all roles to `pi-claude-code` (installed in Dockerfile).
+# To use `agy` roles inside Docker, install/mount the `agy` CLI and point BB_HARNESS_CONFIG to harnesses.yml.
+
+harnesses:
+  pi-claude-code:
+    pool: claude
+    concurrency: 2
+    timeoutMin: 20
+
+roles:
+  plan_group:
+    harness: pi-claude-code
+    model: claude-opus-5-5
+    effort: high
+  precision:
+    harness: pi-claude-code
+    stage1: true
+    model: claude-opus-5-5
+    effort: high
+  hunt:
+    harness: pi-claude-code
+    stage1: true
+    model: claude-opus-5-5
+    effort: high
+  design:
+    harness: pi-claude-code
+    model: claude-opus-5-5
+    effort: high
+  check:
+    harness: pi-claude-code
+    model: claude-opus-5-5
+    effort: high
+    concurrency: 1
+  check_deep:
+    harness: pi-claude-code
+    model: claude-opus-5-5
+    effort: high
+    concurrency: 1
+  verify:
+    harness: pi-claude-code
+    model: claude-opus-5-5
+    effort: high
+  recheck:
+    harness: pi-claude-code
+    model: claude-opus-5-5
+    effort: high
+  consolidate:
+    harness: pi-claude-code
+    model: claude-opus-5-5
+    effort: high
+  describe:
+    harness: pi-claude-code
+    model: claude-opus-5-5
+    effort: high
+  atlas:
+    harness: pi-claude-code
+    model: claude-opus-5-5
+    effort: high
+  reply:
+    harness: pi-claude-code
+    model: claude-opus-5-5
+    effort: high

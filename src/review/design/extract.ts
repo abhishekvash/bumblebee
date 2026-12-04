@@ -32,7 +32,7 @@ const EXPORT_RE =
 	/^export\s+(?:default\s+)?(?:async\s+)?(function\*?|const|let|class|type|interface|enum)\s+([A-Za-z_$][\w$]*)/;
 const PY_DEF_RE = /^(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w*)/;
 const GO_TYPE_RE = /^type\s+([A-Z]\w*)\b/;
-const GO_FUNC_RE = /^func\s+(?:\(([^)]*)\)\s*)?([A-Z]\w*)\s*\(/;
+const GO_FUNC_RE = /^func\s+(?:\(([^)]*)\)\s*)?([A-Z]\w*)(?:\[[^\]]*\])?\s*\(/;
 const TAILWIND_RE = /^[a-z0-9:\-[\]/.%!()]+(\s+[a-z0-9:\-[\]/.%!()]+)+$/;
 const LITERAL_RE = /(["'`])((?:(?!\1)[^\\\n]|\\.){12,}?)\1/g;
 
@@ -150,8 +150,9 @@ export async function extractSymbols(repo: string, paths: readonly string[]): Pr
 					const fm = GO_FUNC_RE.exec(line);
 					if (fm && fm[2]) {
 						kind = "func";
-						const rawRecv = (fm[1] ?? "").trim().split(/\s+/).at(-1) ?? "";
-						const recv = rawRecv.replace(/\[.*\]|\*/g, "");
+						const stripped = (fm[1] ?? "").replace(/\[[^\]]*\]/g, "").trim();
+						const rawRecv = stripped.split(/\s+/).at(-1) ?? "";
+						const recv = rawRecv.replace(/\*/g, "");
 						name = recv ? `${recv}.${fm[2]}` : fm[2];
 					}
 				}

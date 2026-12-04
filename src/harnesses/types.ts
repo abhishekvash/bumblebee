@@ -2,6 +2,7 @@
  * Uniform pluggable harness contract shared by every AI stage, Atlas, and Replies.
  */
 import type { Context } from "@earendil-works/chord/context";
+import type { MutableModels } from "@earendil-works/pi-ai/models";
 import type { z } from "zod";
 import type { ReadSpan } from "../agents/tools.ts";
 import type { ThinkingLevel } from "../config/constants.ts";
@@ -116,7 +117,11 @@ export type HarnessResult<T> = HarnessDone<T> | HarnessFailed;
 export interface HarnessAdapter {
 	readonly kind: HarnessKind;
 	readonly tracksReads: boolean;
-	checkReady(entry: HarnessEntry, toolsDir?: string): Promise<{ ok: true } | { ok: false; what: string; fix: string }>;
+	checkReady(
+		entry: HarnessEntry,
+		toolsDir?: string,
+		models?: MutableModels,
+	): Promise<{ ok: true } | { ok: false; what: string; fix: string }>;
 	run<T>(
 		runtime: AnyRuntime,
 		req: HarnessRequest<T>,

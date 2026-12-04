@@ -101,12 +101,14 @@ WORKDIR /app
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=deps /app/vendor ./vendor
 COPY package.json tsconfig.json harnesses.yml ./
+COPY deploy/harnesses.container.yml ./deploy/harnesses.container.yml
 COPY src ./src
 COPY rules ./rules
 ARG SENTRY_RELEASE=""
 ENV NODE_ENV=production \
     BB_DATA_DIR=/data \
     CLAUDE_CONFIG_DIR=/data/auth/claude \
+    BB_HARNESS_CONFIG=/app/deploy/harnesses.container.yml \
     BB_AGY_HOME=/data/auth/agy \
     DISABLE_AUTOUPDATER=1 \
     DO_NOT_TRACK=1 \

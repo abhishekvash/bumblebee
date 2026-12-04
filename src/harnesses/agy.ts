@@ -87,11 +87,11 @@ function toRelativeWorktreePath(realWorktree: string, rawPath: string): string |
 }
 
 function mapFailureKind(text: string, denied: boolean, timedOut: boolean): HarnessFailureKind {
-	if (timedOut) return "timeout";
-	if (denied) return "denied_action";
+	if (timedOut || /print[_ -]?timeout|deadline exceeded/i.test(text)) return "timeout";
 	if (/max[_ ]turns|turn[_ ]limit/i.test(text)) return "turn_limit";
 	const k = classifyFailure(text);
 	if (k === "rate_limit" || k === "billing" || k === "auth" || k === "transient") return k;
+	if (denied) return "denied_action";
 	return "other";
 }
 
@@ -124,49 +124,49 @@ export const agyAdapter: HarnessAdapter = {
 		const scratch = join(tmpdir(), `bb-agy-${process.pid}-${randomUUID().slice(0, 8)}`);
 		await fs.mkdir(scratch, { recursive: true, mode: 0o700 });
 
-		const settingsPath = join(scratch, "agy-settings.json");
-		const schemaPath = join(scratch, "schema.json");
-		const worktreeDir = realWorktree.replace(/\/+$/, "");
-		const settings = {
-			agentMode: "",
-			toolPermission: "request-review",
-			allowNonWorkspaceAccess: false,
-			enableTerminalSandbox: false,
-			useG1Credits: false,
-			permissions: {
-				allow: [`read_file(${worktreeDir})`],
-				deny: ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"],
-			},
-		};
-		const jsonSchema = z.toJSONSchema(req.schema);
-		await Promise.all([
-			fs.writeFile(settingsPath, JSON.stringify(settings), { mode: 0o600 }),
-			fs.writeFile(schemaPath, JSON.stringify(jsonSchema), { mode: 0o600 }),
-		]);
-
-		const timeoutMs = req.timeoutMs ?? resolved.timeoutMin * 60_000;
-		const timeoutSec = Math.max(30, Math.ceil(timeoutMs / 1000));
-		const effort = agyEffort(resolved.effort);
-		const argv = [
-			"--settings",
-			settingsPath,
-			"--input-format",
-			"stream-json",
-			"--output-format",
-			"stream-json",
-			"--json-schema",
-			schemaPath,
-			"--disable-slash-commands",
-			...(resolved.model ? ["--model", resolved.model] : []),
-			...(effort ? ["--effort", effort] : []),
-			...(req.resumeSessionId ? ["--resume", req.resumeSessionId] : []),
-			"--print-timeout",
-			`${timeoutSec}s`,
-			"--print",
-			"",
-		];
-
 		try {
+			const settingsPath = join(scratch, "agy-settings.json");
+			const schemaPath = join(scratch, "schema.json");
+			const worktreeDir = realWorktree.replace(/\/+$/, "");
+			const settings = {
+				agentMode: "",
+				toolPermission: "request-review",
+				allowNonWorkspaceAccess: false,
+				enableTerminalSandbox: false,
+				useG1Credits: false,
+				permissions: {
+					allow: [`read_file(${worktreeDir})`],
+					deny: ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"],
+				},
+			};
+			const jsonSchema = z.toJSONSchema(req.schema, { io: "input", unrepresentable: "any" });
+			await Promise.all([
+				fs.writeFile(settingsPath, JSON.stringify(settings), { mode: 0o600 }),
+				fs.writeFile(schemaPath, JSON.stringify(jsonSchema), { mode: 0o600 }),
+			]);
+
+			const timeoutMs = req.timeoutMs ?? resolved.timeoutMin * 60_000;
+			const timeoutSec = Math.max(30, Math.ceil(timeoutMs / 1000));
+			const effort = agyEffort(resolved.effort);
+			const argv = [
+				"--settings",
+				settingsPath,
+				"--input-format",
+				"stream-json",
+				"--output-format",
+				"stream-json",
+				"--json-schema",
+				schemaPath,
+				"--disable-slash-commands",
+				...(resolved.model ? ["--model", resolved.model] : []),
+				...(effort ? ["--effort", effort] : []),
+				...(req.resumeSessionId ? ["--resume", req.resumeSessionId] : []),
+				"--print-timeout",
+				`${timeoutSec}s`,
+				"--print",
+				"",
+			];
+
 			return await runAgyProcess({
 				bin,
 				argv,
@@ -175,7 +175,8 @@ export const agyAdapter: HarnessAdapter = {
 				prompt: `${req.instructions}\n\n${req.input}`,
 				schema: req.schema,
 				modelLabel: resolved.model ?? "agy",
-				timeoutMs: timeoutMs + 30_000,
+				printTimeoutMs: timeoutSec * 1000,
+				timeoutMs: timeoutSec * 1000 + 30_000,
 				...(req.onRead ? { onRead: req.onRead } : {}),
 				...(req.signal ? { signal: req.signal } : {}),
 			});
@@ -193,11 +194,13 @@ async function runAgyProcess<T>(o: {
 	prompt: string;
 	schema: z.ZodType<T>;
 	modelLabel: string;
+	printTimeoutMs: number;
 	timeoutMs: number;
 	onRead?: (path: string) => void;
 	signal?: AbortSignal;
 }): Promise<HarnessResult<T>> {
 	o.signal?.throwIfAborted();
+	const startedAt = Date.now();
 	return await new Promise<HarnessResult<T>>((resolve, reject) => {
 		const child = spawn(o.bin, o.argv, {
 			cwd: o.cwd,
@@ -338,7 +341,9 @@ async function runAgyProcess<T>(o: {
 			}
 
 			if (resultRecord?.status === "ERROR" || code !== 0) {
-				const kind = mapFailureKind(errorSignal, denied, false);
+				const cliTimedOut =
+					Date.now() - startedAt >= o.printTimeoutMs - 1000 && /timeout|timed?\s*out|deadline/i.test(errorSignal);
+				const kind = mapFailureKind(errorSignal, denied, cliTimedOut);
 				const retryAt = kind === "rate_limit" ? retryAfterHint(errorSignal, Date.now()) : undefined;
 				resolve({
 					status: kind === "auth" || kind === "billing" ? "unavailable" : "failed",
@@ -396,6 +401,7 @@ async function runAgyProcess<T>(o: {
 			});
 		});
 
+		child.stdin.on("error", () => undefined);
 		try {
 			const line = JSON.stringify({ event: "user", message: { content: o.prompt } });
 			child.stdin.write(`${line}\n`);

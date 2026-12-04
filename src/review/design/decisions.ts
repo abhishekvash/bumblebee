@@ -196,6 +196,7 @@ export class GeminiDecisions {
 				added_exports: added.slice(0, 100),
 			});
 		} catch (e: unknown) {
+			if (this.#signal?.aborted) throw e;
 			return { tier: "full", reason: `gemini decisions unavailable: ${errorMessage(e).slice(0, 160)}` };
 		}
 		const st = a.structure;
@@ -301,6 +302,7 @@ export class GeminiDecisions {
 			}
 			return { screened: true, ...(pick ? { pick } : {}), ranked };
 		} catch (e: unknown) {
+			if (this.#signal?.aborted) throw e;
 			return {
 				screened: false,
 				reason: `gemini decisions unavailable: ${errorMessage(e).slice(0, 160)}`,

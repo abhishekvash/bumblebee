@@ -56,9 +56,9 @@ describe("model unavailable: the decision and its words", () => {
 });
 
 /**
- * A PR review whose models are unavailable: OCR reports its usage limit (stub binary) and admission says the Opus
- * roles are cooling down for an hour. The review must not sleep holding its slot behind a "Reviewing…" check: it
- * fails the check saying why, frees the slot, keeps finished stage-1 results, and queues its own re-review.
+ * A PR review whose models are unavailable: admission says both quota pools (`antigravity` and `claude`) are cooling
+ * down for an hour. The review must not sleep holding its slot behind a "Reviewing…" check: it fails the check saying
+ * why, frees the slot, keeps finished stage-1 results, and queues its own re-review.
  */
 describe("ReviewTask stops for an unavailable model and requeues itself", () => {
 	it(
@@ -78,8 +78,6 @@ describe("ReviewTask stops for an unavailable model and requeues itself", () => 
 				"betterleaks",
 				'while [ "$#" -gt 0 ]; do\n  if [ "$1" = "--report-path" ]; then printf "[]" > "$2"; break; fi\n  shift\ndone\nexit 0',
 			);
-			// every OCR call (session list, preview, review) fails; the review run says it hit its usage limit
-			stub("ocr", 'echo "Error: usage limit reached for this model" >&2\nexit 1');
 			const git = (...args: string[]) =>
 				execFileSync("git", ["-C", repoDir, ...args], {
 					encoding: "utf8",
@@ -221,7 +219,7 @@ describe("ReviewTask stops for an unavailable model and requeues itself", () => 
 			const paused = checks.at(-1);
 			assert.equal(paused?.conclusion, "failure");
 			assert.equal(paused?.title, "Bumblebee paused: a model is unavailable");
-			assert.match(paused?.summary ?? "", /is unavailable until/);
+			assert.match(paused?.summary ?? "", /(?:agy|pi-claude-code)\/[^\s]+ is unavailable until/);
 			assert.match(paused?.summary ?? "", /retry 1 of 6/);
 
 			// the slot is free and nothing is pending: the re-review is the requeue task's job
@@ -232,7 +230,7 @@ describe("ReviewTask stops for an unavailable model and requeues itself", () => 
 			const requeues = (await h.inspect(ctx)).tasks.filter((t) => t.record.kind === "bb.review.requeue");
 			assert.equal(requeues.length, 1, "one re-review is scheduled");
 
-			// finished stage-1 work is kept for it (OCR and the hunter didn't finish, so they aren't)
+			// finished stage-1 work is kept for it (precision and hunt didn't finish, so they aren't)
 			const carry = await h.snapshot(StageCarryDoc, PR, ctx);
 			assert.equal(carry?.headSha, headSha);
 			assert.deepEqual(Object.keys(carry?.stages ?? {}).sort(), ["checks", "design"]);
