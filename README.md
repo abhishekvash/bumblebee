@@ -8,7 +8,7 @@ Bumblebee combines deterministic security scanners with a multi-stage AI review 
 
 ## Features
 
-- **Multi-stage AI review funnel** — Parallel reviewers (Multi model reviews precision review, codebase design review, per-repo focused checks) feed an evidence-backed Opus verifier and consolidator. Incremental pushes review only changed deltas and automatically recheck open findings.
+- **Multi-stage AI review funnel** — Parallel reviewers driven by declarative `harnesses.yml` (`precision` on Antigravity `agy` / Gemini 4 Neon, independent `hunt` on `pi-claude-code` / Opus 5.5, host-owned 2-turn codebase design review on Gemini embeddings + Decisions, per-repo focused checks) feed an evidence-backed verifier and consolidator. Incremental pushes review only changed deltas and automatically recheck open findings.
 - **Fail-closed security gate** — Blocks merges on new secrets (`betterleaks`), new high/critical or malicious dependency vulnerabilities (`osv-scanner` offline DB), curated high-precision security rules (`opengrep`), and repo-defined blocking `ast-grep` rules. Advisory workflow security (`zizmor`) and opt-in `actionlint` run alongside.
 - **PR overview & Merge Confidence (1–5)** — Maintains a bounded overview block inside the PR description (optional Mermaid diagram, `CODEOWNERS` and high-risk path callouts) and a deterministic 1–5 Merge Confidence score, with opt-in auto-approval at 5/5.
 - **Interactive PR workflow** — Responds to `@bumblebee` commands and replies in review threads, supports false-positive suppression, non-author waivers, and proposes accepted lessons via a rolling `bumblebee/learnings` PR.
@@ -28,13 +28,13 @@ flowchart TD
     subgraph S1["Stage 1 — Parallel Analysis"]
         direction LR
         Scan["Security & Workflow Scanners<br/>betterleaks · osv-scanner · opengrep<br/>(+ advisory zizmor / opt-in actionlint)"]
-        OCR["Native OCR Review<br/>Sol 6.2"]
-        Hunt["Opus Hunter<br/>Opus 5.5<br/>1 conversation/unit"]
-        Design["Codebase Design Review<br/>Sol 6.2 + embeddings<br/>+ Jev classifier"]
+        Precision["Precision Review<br/>agy · Gemini 4 Neon (high)<br/>1 conversation/unit"]
+        Hunt["Independent Hunter<br/>pi-claude-code · Opus 5.5 (high)<br/>1 conversation/unit"]
+        Design["Codebase Design Review<br/>agy · Gemini 4 Neon (high)<br/>+ Gemini Embedding 2 & Decisions"]
         Checks["Per-Repo Focused Checks<br/>LLM · ast-grep + LLM ·<br/>deterministic ast-grep"]
     end
 
-    OCR --> Verify
+    Precision --> Verify
     Hunt --> Verify
     Design --> Verify
     Checks -->|"advisory"| Verify
@@ -55,7 +55,7 @@ flowchart TD
 ## Security & Trust Model
 
 - **Base-branch policy** — `.bumblebee/`, `CODEOWNERS`, and scanner configs are always read from the target branch tip (or default branch for stacked PRs), never the PR head.
-- **Isolated tool user (`bbtool`)** — Scanners, OCR, `ast-grep`, `rg`, and `jev.py` run as uid `10002` via the setuid helper `/usr/local/bin/bb-runas`. Startup fails closed if `bbtool` can read secrets, auth tokens, SQLite, or the GitHub App key.
+- **Isolated tool user (`bbtool`)** — Scanners, `ast-grep`, and `rg` run as uid `10002` via the setuid helper `/usr/local/bin/bb-runas`. Startup fails closed if `bbtool` can read secrets, auth tokens, SQLite, or the GitHub App key. `agy` runs with strict worktree-scoped read-only settings and an allow-listed environment (no secrets or `GEMINI_API_KEY`).
 - **Auto-approval is opt-in** — `confidence.autoApprove` (base-branch config) approves only 5/5, fully-covered, same-repo PRs by writers with no unmet human-review triggers, and withdraws the approval when a later review falls short. The score is AI output over author-controlled content, so keep humans as required reviewers on sensitive repos.
 - **No bypasses on secrets** — `exclude` globs skip AI review and other scanners for vendored/generated code, but `betterleaks` always scans the full commit range.
 - **Network separation** — Public ingress exposes only `POST /webhooks` on port `3000`. `/healthz`, Unix admin sockets, and Atlas MCP (`:8008`, intended for Tailscale Serve or Cloudflare Access) stay off public ingress.
@@ -85,11 +85,10 @@ Requires a Linux VM (or Podman on macOS for dev) with **≥4 vCPU / ≥8 GB RAM*
    docker compose --profile cloudflared up -d --build   # or: --profile caddy
    ```
 
-4. **Log in to model providers, warm up the offline OSV DB, and verify health**:
+4. **Log in to subscription harnesses, warm up the offline OSV DB, and verify health**:
    ```sh
-   docker compose exec bumblebee node src/cli.ts login openai-codex
    docker compose exec bumblebee claude auth login
-   docker compose exec -u bbtool bumblebee env -i HOME=/data/ocr-home PATH=/usr/local/bin:/usr/bin:/bin ocr auth login
+   # Set GEMINI_API_KEY in .env for Design Review embeddings & decisions
    docker compose exec bumblebee node src/cli.ts refresh-osv
    docker compose exec bumblebee node src/cli.ts status
    ```
@@ -150,44 +149,31 @@ confidence:
 | Command | Purpose |
 |---|---|
 | `review [--base <ref>] [--head <ref>] [--no-ai] [--force] [--wait] [--format text\|md\|json] [--out <file>]` | Reviews a local branch's commits with the full pipeline (scanners, AI funnel, gate, Merge Confidence) and prints the report. Nothing GitHub-related runs. See [Reviewing a branch locally](#reviewing-a-branch-locally). |
-| `status` | Prints provider auth state, OSV DB readiness, OCR config, Sentry state, and active tasks. |
-| `login <provider>` | Runs interactive OAuth/device login (e.g. `openai-codex`). With no server running, logs in for local reviews. |
+| `index [path] [--ref <ref>]` | Pre-warms the incremental Gemini Embedding 2 codebase snapshot for Design Review. |
+| `status` | Prints harness readiness (`harnesses.yml`), role routing, `GEMINI_API_KEY` status, OSV DB readiness, Sentry state, and active tasks (works locally without a server too). |
 | `refresh-osv` | Refreshes the `/data/osv-db` offline vulnerability database (~260 MB). With no server running, refreshes the local one. |
 | `reconcile` | Runs an immediate catch-up sync across installed repositories. |
 | `atlas <subcommand>` | Manage Atlas bundles & journal (`validate`, `push`, `pull`, `list`, `show`, `refresh`, `log`, `revert`). See [`docs/atlas.md`](docs/atlas.md). |
 
 ---
 
-## Models & Size Limits
+## Harnesses, Models & Size Limits
 
-Bumblebee prefers subscription logins (Claude Code CLI + Codex OAuth) with optional same-model paid API fallbacks capped by a daily spend budget (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `TYPESAFE_API_KEY`):
+All LLM review stages run strictly on subscription harnesses configured declaratively in [`harnesses.yml`](harnesses.yml) (overridable via `BB_HARNESS_CONFIG`). Zero paid LLM API keys are used — the only API key is `GEMINI_API_KEY` for Design Review's embeddings (`gemini-embedding-2`) and triage/screen decisions (`gemini-decision-1`):
 
-| Role                                                           | Default Model                            | Notes                                                                                             |
-| -------------------------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| Hunter, Verifier, Consolidator, Overview, Replies, Deep Checks | Opus 5.5 (`claude-code` → `anthropic`)   | Subscription primary; paid API fallback optional.                                                 |
-| Native OCR & Codebase Design Review                            | Sol 6.2 high (`openai-codex` / `ocr`)    | Design check also uses OpenAI embeddings (`text-embedding-3-large`) and Jev (`TYPESAFE_API_KEY`). |
-| Fast Focused Checks                                            | Sol 6.1 high (`openai-codex` → `openai`) | Per-repo `.bumblebee/checks/*.md`.                                                                |
-| Atlas Incremental Editor                                       | Opus 5.5 (`claude-code` only)            | Subscription-only by default; override via `BB_ATLAS_*`.                                          |
-
-### Vendor modes
-
-Each vendor has a key and a mode that decides how its models are reached:
-
-| Variable | `auto` (default) | `subscription` | `api` |
+| Role | Default Harness | Default Model & Effort | Notes |
 |---|---|---|---|
-| `BB_ANTHROPIC_MODE` (Opus: hunter, verifier, consolidator, overview, replies, Atlas) | Claude Code login, then `ANTHROPIC_API_KEY` | Claude Code login only | `ANTHROPIC_API_KEY` only |
-| `BB_OPENAI_MODE` (Sol: focused checks, design review, OCR) | Codex login, then `OPENAI_API_KEY`; OCR on the API only with `OPENAI_RESPONSES_API_KEY` | Codex login only; OCR on its own login | `OPENAI_API_KEY` only; OCR on the API too (`OPENAI_RESPONSES_API_KEY` if set, else `OPENAI_API_KEY`) |
+| `precision`, `design`, `atlas` | `agy` (Antigravity CLI) | `gemini-4-neon` (`high`) | Strict worktree-scoped read-only settings; `stream-json` read-span tracking. |
+| `hunt`, `verify`, `recheck`, `consolidate`, `describe`, `check`, `check_deep`, `plan_group`, `reply` | `pi-claude-code` (Claude Code CLI) | `claude-opus-5-5` (`high`) | Subscription-only via vendored `vendor/pi-claude-code` with `isUsingOverage` guard. |
 
-`api` without its key fails at startup. `BB_DESIGN_PROVIDER` / `BB_ATLAS_PROVIDER` override the mode for those roles. Embeddings (design review's codebase index) always use `OPENAI_API_KEY`. API spend is capped per day (`dailyApiBudgetUsd`, $20).
-
-Opus runs 2 conversations at once on the Claude Code login and 4 on the API; hunters, verifier and consolidator all share them. `BB_OPUS_SLOTS` sets that number on both routes (on a server it is shared by every review running). The cost a review reports is what it was billed: every model stage (OCR, priced from its own session log, hunters, verifier, design review, consolidator, overview and checks) at list price, counting only calls made on an API key. Calls on a subscription login cost nothing per call, so a review that ran on logins shows no dollar figure, and the estimate shows one only when Opus runs on the API. A local review's report also says where the time went, per stage (`Time:`), and how many verifier answers the evidence rules left unverified (`Verifier:`); `--format json` has the per-job detail under `measured`.
+Editing `harnesses.yml` automatically invalidates cached memo/carry entries for affected roles because `{ harness, model, effort }` is folded into every job key.
 
 PRs are split into units of at most `BB_PLAN_CHARS` (`100000`) diff chars:
 - **≤ 3 units (`BB_NUDGE_UNITS`)**: normal review.
 - **4–8 units (`BB_MAX_UNITS`)**: full review with a "consider stacking" note.
-- **> 8 units**: scanners and merge gate still run; AI review is skipped unless forced. Forced reviews are throttled to 1 Opus + 1 Sol slot to keep other PRs responsive.
+- **> 8 units**: scanners and merge gate still run; AI review is skipped unless forced. Forced reviews are throttled to 1 active slot per quota pool to keep other PRs responsive.
 
-**Rate limits are never silent.** A model that is unavailable for more than ~2 minutes (rate limit, usage limit, billing or auth stop) ends the review instead of sleeping behind a "Reviewing…" check: the Check Run fails closed, names the model and when it is back, the review slot is freed, and a re-review of the same head is queued for that time. It reuses what the stopped review finished (whole stages, each finished hunter unit or verifier chunk, OCR's result). Only one re-review is scheduled per PR: a `@bumblebee review` or check re-run in the meantime replaces it, and a gate-only run (after a waiver) doesn't swallow it. After 6 such stops it asks for `@bumblebee review` instead. The local CLI stops the same way and tells you when to rerun (or waits, with `--wait`).
+**Rate limits are never silent.** A harness pool that is unavailable for more than ~2 minutes (rate limit, usage limit, billing or auth stop) ends the review instead of sleeping behind a "Reviewing…" check: the Check Run fails closed, names the model and when it is back, the review slot is freed, and a re-review of the same head is queued for that time. It reuses what the stopped review finished (whole stage-1 stages and each finished unit/chunk job). Only one re-review is scheduled per PR: a `@bumblebee review` or check re-run in the meantime replaces it, and a gate-only run (after a waiver) doesn't swallow it. After 6 such stops it asks for `@bumblebee review` instead. The local CLI stops the same way and tells you when to rerun (or waits, with `--wait`).
 
 ---
 

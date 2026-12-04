@@ -15,8 +15,10 @@ import { route } from "../src/durable/router.ts";
 import { ReviewRequeueTask } from "../src/durable/tasks/review.ts";
 import { Workspace } from "../src/git/workspace.ts";
 import type { GitHubPort, PullInfo } from "../src/github/client.ts";
+import { defaultHarnessesConfig, poolCapsFromConfig } from "../src/harnesses/config.ts";
+import { HarnessRunner } from "../src/harnesses/runner.ts";
+import type { HarnessAdapter } from "../src/harnesses/types.ts";
 import { Admission } from "../src/models/admission.ts";
-import { buildRoles } from "../src/models/index.ts";
 import { setServices } from "../src/runtime.ts";
 
 /** The tools a conversation has been offered so far (system messages add and remove them). */
@@ -121,18 +123,20 @@ describe("a re-review reuses the finished subagent runs of the review it replace
 			findCheckRun: async () => undefined,
 		};
 
-		// a scripted Opus: the hunter submits its unit, anything else just answers
+		// a scripted Opus: the hunter submits its unit via submit_result, anything else just answers
 		const faux = fauxProvider({ provider: "claude-code", models: [{ id: "claude-opus-5-5" }] });
 		faux.setResponses(
 			Array.from(
 				{ length: 20 },
 				() => (c: { messages: readonly unknown[] }) =>
-					toolsOf(c.messages).includes("submit_hunt")
+					toolsOf(c.messages).includes("submit_result")
 						? fauxAssistantMessage(
-								fauxToolCall("submit_hunt", {
-									summary: "Adds a sum helper.",
-									ledger: [{ item: "sum", kind: "symbol", invariant: "returns a + b", holds: "yes" }],
-									findings: [],
+								fauxToolCall("submit_result", {
+									result: {
+										summary: "Adds a sum helper.",
+										ledger: [{ item: "sum", kind: "symbol", invariant: "returns a + b", holds: "yes" }],
+										findings: [],
+									},
 								}),
 								{ stopReason: "toolUse" },
 							)
@@ -142,14 +146,28 @@ describe("a re-review reuses the finished subagent runs of the review it replace
 		const models = createModels();
 		models.setProvider(faux.provider);
 		const config = loadConfig({ BB_DATA_DIR: dataDir, BB_DEBOUNCE_MS: "0", BB_TOOLS_DIR: toolsDir, BB_CODEMODE: "0" });
-		const roles = buildRoles(config.models);
+		const harnessesConfig = defaultHarnessesConfig();
+		const admission = new Admission({ caps: poolCapsFromConfig(harnessesConfig) });
+		// Precision (`agy`) hits a long usage-limit cooldown; Hunter (`pi-claude-code`) finishes cleanly.
+		const agyRateLimited: HarnessAdapter = {
+			kind: "agy",
+			tracksReads: true,
+			checkReady: async () => ({ ok: true }),
+			run: async () => ({
+				status: "failed",
+				failureKind: "rate_limit",
+				detail: "agy usage limit reached",
+				retryAt: Date.now() + 3600_000,
+			}),
+		};
+		const harnesses = new HarnessRunner(harnessesConfig, admission, { agy: agyRateLimited });
 		const settings = { maxReviews: 1, paused: false, debounceMs: 0 };
 		setServices({
 			config,
 			log: pino({ level: "silent" }),
 			models,
-			roles,
-			admission: new Admission(models, { roles }),
+			harnesses,
+			admission,
 			workspace: new Workspace(config.paths.mirrors, config.paths.worktrees),
 			scanners: {
 				toolsDir,
@@ -200,7 +218,7 @@ describe("a re-review reuses the finished subagent runs of the review it replace
 		const first = (await h.snapshot(PrStateDoc, PR, ctx))?.active?.taskId;
 		assert.ok(first);
 		await h.waitForTask(first, ctx);
-		assert.match(checks.at(-1)?.summary ?? "", /^ocr\/\S+ hit its usage limit/);
+		assert.match(checks.at(-1)?.summary ?? "", /agy\/gemini-4-neon is unavailable until/);
 		const calls = faux.state.callCount;
 		assert.ok(calls > 0, "the hunter talked to the model");
 

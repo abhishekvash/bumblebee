@@ -1,5 +1,5 @@
 {
-	"_doc": "Question sets sent to Jev (TypeSafe System One) by scripts/jev.py. Edit here, never in prompts. Each set is a map of question id to {type, instructions, criteria}. State shapes are documented per set in _state.",
+	"_doc": "Question sets sent to the Gemini Decisions API (gemini-decision-1) by src/review/design/decisions.ts. Synced with ~/.agents/skills/design-review/references/decision-questions.json.",
 	"diff-triage": {
 		"_state": "{stat: git diff --stat text, hunks: list of hunk header lines, added_exports: list of 'file: export line'}",
 		"structure": {
@@ -41,7 +41,7 @@
 		}
 	},
 	"pick-best": {
-		"_state": "{new_code: string, candidates: {id: excerpt}}; criteria for 'best' are filled in by the script from candidate ids",
+		"_state": "{new_code: string, candidates: {id: excerpt}}; criteria for 'best' are filled in from candidate ids",
 		"best": {
 			"type": "choice",
 			"instructions": "Which candidate is the closest existing implementation of what new_code does?",
@@ -52,29 +52,12 @@
 			"instructions": "At least one candidate does substantially the same job as new_code."
 		}
 	},
-	"file-triage": {
-		"_state": "{symbol: name, signature: first lines of the new symbol, file: contents of a candidate neighbor file}",
-		"calls_symbol": {
-			"type": "noul",
-			"instructions": "The file calls, renders, or imports the symbol named in symbol."
-		},
-		"same_shape": {
-			"type": "noul",
-			"instructions": "The file defines a function or component whose parameters or props closely match the signature."
-		},
-		"shares_knowledge": {
-			"type": "noul",
-			"instructions": "The file encodes a rule, mapping, or constant that the signature's code also encodes."
-		}
-	},
 	"_weights": {
-		"_doc": "Composite reuse score for pair-screen: sum(weight * value), range 0..1. relation is a 0..2 score (scores above 1 are normal) normalized by dividing by 2; extractable and shared_knowledge are 0..1 probabilities. Tiers are thresholds on the composite.",
 		"relation": 0.4,
 		"extractable": 0.4,
 		"shared_knowledge": 0.2
 	},
 	"_tiers": {
-		"_doc": "pair-screen composite (0..1): below drop is discarded, at or above strong is flagged for the judge to read first; screen keeps every strong hit but only the best review per symbol. diff-triage structure score (0..2): below light_max is skip, below full_min is light (reuse lens only), else full. Retuned 2026-10-28 on the profound-rep-monorepo deep-dive review (171 pairs from ck shortlists): real duplicate 0.72, supporting evidence 0.49, import/docstring noise up to 0.62; cat.log known pairs 0.486-0.696 still pass.",
 		"drop": 0.35,
 		"strong": 0.6,
 		"light_max": 0.5,

@@ -11,6 +11,7 @@
  * A path in no unit is a planning bug: `buildPlan` throws, so the review fails loudly instead of claiming coverage.
  * Unit text is never stored; `unitDiff` recomputes it from the stored plan (same SHAs, paths and budget).
  */
+import { createHash } from "node:crypto";
 import { PIPELINE_DEFAULTS } from "../config/constants.ts";
 import type { PipelineConfig } from "../config/env.ts";
 import { type CheckDef, matchesAny } from "../config/repo-config.ts";
@@ -68,6 +69,8 @@ export type SizeClass = "normal" | "large" | "tooLarge";
 export type Estimate = { opus: number; minutes: number; low: number; high: number; usd: number };
 export type ReviewPlan = {
 	version: typeof PLAN_VERSION;
+	/** SHA-256 digest of unit paths and diff bases: included in CarryScope so carried unitReads never drift. */
+	digest: string;
 	budget: number;
 	areas: PlanArea[];
 	units: PlanUnit[];
@@ -97,13 +100,8 @@ export function readableFiles(units: readonly { paths: readonly string[]; aux?: 
 }
 
 /**
- * Time and list-price cost of a review of `units` units holding `files` readable files, on `slots` Opus slots.
- * Calibrated on eight local reviews of one stacked feature (2026-11-26: 15–123 files OCR read, 5–47 min, $4–39):
- *   - OCR takes about 0.2 min per file and runs beside the hunter, so step 1 is the longer of the two;
- *   - the hunter reads batches of up to `huntBatchFiles` files, about 2 min plus 0.25 per file each, on the slots;
- *   - the verifier checks about 0.6 claims per file at about 10 claims a minute on two slots;
- *   - the whole review lists at about $0.30 per file, every model included.
- * The spread was wide (a run could take half or one and a half times the fit), so it's a range: `low`–`high`.
+ * Time estimate of a review of `units` units holding `files` readable files, on `slots` concurrent slots.
+ * All LLM stages run on subscriptions, so `usd` is always 0.
  */
 export function estimate(units: number, files: number, slots = 2): Estimate {
 	if (units <= 0) return { opus: 0, minutes: 0, low: 0, high: 0, usd: 0 };
@@ -113,8 +111,8 @@ export function estimate(units: number, files: number, slots = 2): Estimate {
 		opus,
 		minutes: Math.round(minutes),
 		low: Math.max(1, Math.round(minutes * 0.7)),
-		high: Math.round(minutes * 1.5),
-		usd: Math.max(1, Math.round(files * 0.3)),
+		high: Math.max(1, Math.round(minutes * 1.5)),
+		usd: 0,
 	};
 }
 
@@ -128,11 +126,9 @@ function estimateParts(units: number, files: number, slots: number) {
 	const batches = Math.max(units, Math.ceil(files / per));
 	const claims = Math.ceil(files * 0.6);
 	const chunks = Math.ceil(claims / 8);
-	const ocr = 0.2 * files;
-	// one batch can't be split across slots: the longest one is a floor
-	const hunt = Math.max(2 + 0.25 * Math.min(files, per), (batches * 2 + 0.25 * files) / Math.max(1, slots));
+	const stage1 = Math.max(2 + 0.25 * Math.min(files, per), (batches * 2 + 0.25 * files) / Math.max(1, slots));
 	const steps = {
-		1: Math.max(ocr, hunt),
+		1: stage1,
 		2: Math.max(1, (claims / 10) * (2 / Math.max(1, slots))),
 		3: claims * 1000 > CONSOLIDATE_CHARS ? 5 : 1,
 	};
@@ -208,6 +204,13 @@ export type PlanInput = {
 	/** Huge generated/lock/excluded files (areas.ts hugeNonCode), left out of whole-PR diffs. */
 	bigNonCode?: readonly string[];
 	graph: () => Promise<ImportGraph | undefined>;
+	/**
+	 * Optional semantic grouping callback for multi-unit PRs (`wholeDiffChars > budget`): given the initial delta
+	 * concerns, returns extra path groups to union before packing. Fails open if omitted or throws.
+	 */
+	semanticGroup?: (
+		concerns: readonly { name: string; paths: string[]; lines: number; chars: number }[],
+	) => Promise<readonly (readonly string[])[]>;
 	settings?: PlanSettings;
 };
 
@@ -289,7 +292,15 @@ export async function buildPlan(i: PlanInput): Promise<ReviewPlan> {
 			paths.map((p) => [p, weightOf.get(p)?.renamedFrom]).filter((e): e is [string, string] => !!e[1]),
 		);
 	const areas: PlanArea[] = [];
-	const deltaPlan = planAreas(code.filter((p) => deltaSet.has(p)).map(fileOf), edges, { budget });
+	const deltaFiles = code.filter((p) => deltaSet.has(p)).map(fileOf);
+	let deltaPlan = planAreas(deltaFiles, edges, { budget });
+	// Optional semantic grouping for multi-unit PRs (links concerns connected by routes/events/topics, not just imports).
+	if (i.semanticGroup && i.wholeDiffChars > budget && deltaPlan.concerns.length > 1 && deltaPlan.areas.length > 1) {
+		const extraGroups = await i.semanticGroup(deltaPlan.concerns).catch(() => undefined);
+		if (extraGroups && extraGroups.length > 0) {
+			deltaPlan = planAreas(deltaFiles, edges, { budget, extraGroups });
+		}
+	}
 	for (const a of deltaPlan.areas) areas.push({ ...a, renamedFrom: renamesOf(a.paths), from: i.from });
 	const carriedPlan = planAreas(code.filter((p) => carriedSet.has(p)).map(fileOf), edges, { budget });
 	for (const a of carriedPlan.areas)
@@ -352,8 +363,23 @@ export async function buildPlan(i: PlanInput): Promise<ReviewPlan> {
 				? "large"
 				: "normal";
 	const totalChars = units.reduce((s, u) => s + u.chars, 0);
+	const digest = createHash("sha256")
+		.update(
+			JSON.stringify(
+				units.map((u) => ({
+					area: u.area,
+					part: u.part,
+					from: areas[u.area]?.from ?? "",
+					paths: u.paths,
+					aux: !!u.aux,
+				})),
+			),
+		)
+		.digest("hex")
+		.slice(0, 16);
 	const plan: ReviewPlan = {
 		version: PLAN_VERSION,
+		digest,
 		budget,
 		areas,
 		units,

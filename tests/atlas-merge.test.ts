@@ -22,8 +22,10 @@ import { GitHubApp } from "../src/github/app.ts";
 import type { GitHubPort } from "../src/github/client.ts";
 import { reconcilePass } from "../src/github/reconcile.ts";
 import { mountWebhooks } from "../src/github/webhooks.ts";
+import { defaultHarnessesConfig, poolCapsFromConfig } from "../src/harnesses/config.ts";
+import { HarnessRunner } from "../src/harnesses/runner.ts";
 import { loadDefaultGraph } from "../src/index/imports.ts";
-import type { Admission } from "../src/models/admission.ts";
+import { Admission } from "../src/models/admission.ts";
 import { setServices } from "../src/runtime.ts";
 
 async function until(pred: () => Promise<boolean>, label: string, timeoutMs = 8_000): Promise<void> {
@@ -533,15 +535,24 @@ describe("atlas/merge, webhooks gate, reconcile catch-up & @bumblebee atlas comm
 				{ source: "sync", actor: "alice" },
 			);
 
-			// ── A. Real runAtlasEditor + Admission.pick retryAt -> H1 RetryLater sleep ──
+			// ── A. Real runAtlasEditor + cooling Admission -> H1 RetryLater sleep ──
 			const models = createModels();
 			const h1Harness = await openHarness(new MemoryStorage(), models);
-			const fakeAdmissionRetry = {
-				pick: async () => ({ unavailable: "usage window", retryAt: Date.now() + 180_000 }),
-				with: async () => {
-					throw new Error("should not execute");
-				},
-			} as unknown as Admission;
+			const harnessesConfig = defaultHarnessesConfig();
+			const coolingAdmission = new Admission({ caps: poolCapsFromConfig(harnessesConfig) });
+			const untilAt = Date.now() + 180_000;
+			coolingAdmission.report("antigravity", {
+				ok: false,
+				kind: "rate_limit",
+				message: "usage window",
+				resetAt: untilAt,
+			});
+			coolingAdmission.report("claude", {
+				ok: false,
+				kind: "rate_limit",
+				message: "usage window",
+				resetAt: untilAt,
+			});
 
 			setServices({
 				config: cfg,
@@ -550,7 +561,8 @@ describe("atlas/merge, webhooks gate, reconcile catch-up & @bumblebee atlas comm
 				models,
 				botLogin: "bumblebee[bot]",
 				workspace,
-				admission: fakeAdmissionRetry,
+				admission: coolingAdmission,
+				harnesses: new HarnessRunner(harnessesConfig, coolingAdmission),
 				atlasStore: store,
 				atlasQuery: new AtlasQueryService(store, { atlasDir: cfg.paths.atlas }),
 				github: () => ({ token: async () => undefined }) as unknown as GitHubPort,

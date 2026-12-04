@@ -9,7 +9,7 @@ import { STEP_OF } from "../review/progress.ts";
 
 const STEP: Record<StepNo, string> = { 1: "finding issues", 2: "checking them", 3: "merging" };
 const LABEL: Record<StageName, string> = {
-	ocr: "OCR",
+	precision: "precision",
 	checks: "checks",
 	design: "design",
 	hunt: "hunters",

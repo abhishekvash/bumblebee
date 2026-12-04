@@ -14,7 +14,9 @@ import { openHarness } from "../src/durable/harness.ts";
 import { route } from "../src/durable/router.ts";
 import { Workspace } from "../src/git/workspace.ts";
 import type { GitHubPort, PullInfo, ReviewInfo } from "../src/github/client.ts";
-import { buildRoles } from "../src/models/index.ts";
+import { defaultHarnessesConfig } from "../src/harnesses/config.ts";
+import { HarnessRunner } from "../src/harnesses/runner.ts";
+import { Admission } from "../src/models/admission.ts";
 import { setServices } from "../src/runtime.ts";
 
 /**
@@ -132,7 +134,7 @@ describe("ReviewTask end-to-end publish lifecycle (fake GitHubPort)", () => {
 				config,
 				log: silentLog,
 				models: createModels(),
-				roles: buildRoles(config.models),
+				harnesses: new HarnessRunner(defaultHarnessesConfig(), new Admission()),
 				admission: {} as never,
 				workspace: new Workspace(config.paths.mirrors, config.paths.worktrees),
 				scanners: {
@@ -342,7 +344,7 @@ describe("ReviewTask end-to-end publish lifecycle (fake GitHubPort)", () => {
 				config,
 				log: silentLog,
 				models: createModels(),
-				roles: buildRoles(config.models),
+				harnesses: new HarnessRunner(defaultHarnessesConfig(), new Admission()),
 				admission: {} as never,
 				workspace: new Workspace(config.paths.mirrors, config.paths.worktrees),
 				scanners: {
@@ -507,7 +509,7 @@ describe("ReviewTask end-to-end publish lifecycle (fake GitHubPort)", () => {
 				config,
 				log: pino({ level: "silent" }),
 				models: createModels(),
-				roles: buildRoles(config.models),
+				harnesses: new HarnessRunner(defaultHarnessesConfig(), new Admission()),
 				admission: {} as never,
 				workspace: new Workspace(config.paths.mirrors, config.paths.worktrees),
 				scanners: {
@@ -662,7 +664,7 @@ describe("ReviewTask end-to-end publish lifecycle (fake GitHubPort)", () => {
 				config,
 				log: pino({ level: "silent" }),
 				models: createModels(),
-				roles: buildRoles(config.models),
+				harnesses: new HarnessRunner(defaultHarnessesConfig(), new Admission()),
 				admission: {} as never,
 				workspace: new Workspace(config.paths.mirrors, config.paths.worktrees),
 				scanners: {
@@ -813,7 +815,7 @@ describe("ReviewTask end-to-end publish lifecycle (fake GitHubPort)", () => {
 				config,
 				log: pino({ level: "silent" }),
 				models: createModels(),
-				roles: buildRoles(config.models),
+				harnesses: new HarnessRunner(defaultHarnessesConfig(), new Admission()),
 				admission: {} as never,
 				workspace: new Workspace(config.paths.mirrors, config.paths.worktrees),
 				scanners: {
@@ -970,7 +972,7 @@ describe("ReviewTask end-to-end publish lifecycle (fake GitHubPort)", () => {
 				config,
 				log: pino({ level: "silent" }),
 				models: createModels(),
-				roles: buildRoles(config.models),
+				harnesses: new HarnessRunner(defaultHarnessesConfig(), new Admission()),
 				admission: {} as never,
 				workspace: new Workspace(config.paths.mirrors, config.paths.worktrees),
 				scanners: {

@@ -17,29 +17,30 @@ import type { MutableModels } from "@earendil-works/pi-ai/models";
 import { defineTask, type JsonObject, MemoryStorage, type Tx } from "@earendil-works/pi-durable";
 import { type Config, loadLocalConfig } from "../config/env.ts";
 import { errorMessage } from "../core/errors.ts";
-import { extLabel, RASTER_IMAGE } from "../core/files.ts";
 import { fingerprint, type Finding, isDeterministic, SEVERITY_RANK } from "../core/finding.ts";
 import { must } from "../core/must.ts";
 import { deepRedact, redactSecrets } from "../core/redact.ts";
 import { collect, merge, use } from "../durable/carry.ts";
 import { openHarness } from "../durable/harness.ts";
-import { clockTime, decideUnavailable, MAX_MODEL_RETRIES, RetryLater, waitOut } from "../durable/unavailable.ts";
+import { clockTime, decideUnavailable, RetryLater, waitOut } from "../durable/unavailable.ts";
 import type { AnyRuntime } from "../durable/util.ts";
 import { git, Workspace } from "../git/workspace.ts";
+import { loadHarnessesConfig, poolCapsFromConfig } from "../harnesses/config.ts";
+import { HarnessRunner } from "../harnesses/runner.ts";
+import type { HarnessAdapter, HarnessesConfig, HarnessKind } from "../harnesses/types.ts";
 import { log } from "../log.ts";
 import { Admission } from "../models/admission.ts";
-import { buildRoles, createBumblebeeModels } from "../models/index.ts";
+import { createBumblebeeModels } from "../models/index.ts";
 import type { Placed } from "../review/aggregate.ts";
 import { type Assessment, assess } from "../review/assess.ts";
 import type { ConfidenceCoverage, ConfidenceResult, HumanReviewTrigger } from "../review/confidence.ts";
-import { ocrMemoKey } from "../review/funnel.ts";
 import type { GateResult } from "../review/gate.ts";
-import type { OcrPreview } from "../review/ocr-review.ts";
 import { localCommit, type Prepared, prepare, releaseLocal, scan, scratchFor } from "../review/pipeline.ts";
 import { estimate, estimateSteps, planSettings, readableFiles } from "../review/plan.ts";
 import { type ProgressSnapshot, type ProgressTimings, withProgress } from "../review/progress.ts";
 import { sourceLabel } from "../review/render.ts";
 import type { FunnelSummary } from "../review/render.ts";
+import { makeSemanticGrouper } from "../review/semantic-group.ts";
 import { runStages, type SizeKind, type StageMemo, storableStage } from "../review/stages.ts";
 import { services, setServices } from "../runtime.ts";
 import { scannerSettingsFor } from "../scanners/registry.ts";
@@ -67,6 +68,10 @@ export type LocalReviewOptions = {
 	onSnapshot?: (s: ProgressSnapshot) => void;
 	/** Model providers to use instead of the configured ones (tests: a scripted provider, never a paid one). */
 	models?: MutableModels;
+	/** Optional harness adapters override (tests: scripted adapters without spawning real CLIs). */
+	adapters?: Partial<Record<HarnessKind, HarnessAdapter>>;
+	/** Optional harnesses config override (defaults to `harnesses.yml`). */
+	harnessesConfig?: HarnessesConfig;
 };
 
 export type LocalFinding = {
@@ -91,13 +96,6 @@ export type LocalReport = {
 	base: { ref: string; sha: string };
 	mergeBase: string;
 	files: number;
-	/**
-	 * What the changed files are, so the counts add up: read by OCR, then what OCR leaves out and why (images, deleted,
-	 * an extension it doesn't read…). Absent when OCR didn't run.
-	 */
-	fileKinds?: { label: string; count: number }[];
-	/** Changed code OCR doesn't read (an extension it doesn't support): the Opus hunter's to read, and what it read. */
-	ocrSkipped?: { paths: string[]; hunterRead: string[] };
 	plan: { units: number; lines: number; size: SizeKind; skipped: string[] };
 	gate: GateResult;
 	scans: { scanner: string; completion: string; security: boolean; findings: number; detail?: string }[];
@@ -185,7 +183,13 @@ export async function reviewLocal(o: LocalReviewOptions): Promise<LocalOutcome> 
 		mkdirSync(dir, { recursive: true });
 	mkdirSync(config.paths.auth, { recursive: true, mode: 0o700 });
 	const models = o.models ?? (await createBumblebeeModels(config));
-	const problems = await preflight(config, models, { ai: o.ai });
+	const harnessesConfig = o.harnessesConfig ?? loadHarnessesConfig(config.harnesses.configPath);
+	const admission = new Admission({
+		caps: poolCapsFromConfig(harnessesConfig),
+		geminiDailyCalls: config.embed.dailyCalls,
+	});
+	const harnesses = new HarnessRunner(harnessesConfig, admission, o.adapters);
+	const problems = await preflight(config, harnesses, { ai: o.ai });
 	if (problems.some((p) => p.level === "error")) return { kind: "blocked", problems };
 	if (problems.length) progress(`${problems.length} setup warning(s): see "Setup" at the end of the report`);
 
@@ -212,13 +216,20 @@ export async function reviewLocal(o: LocalReviewOptions): Promise<LocalOutcome> 
 		base,
 		ai: o.ai,
 		force: !!o.force,
-		settings: reviewSettings(config),
+		settings: reviewSettings(config, harnessesConfig),
 	});
 	if ("busy" in opened) return { kind: "running", pid: opened.busy.pid };
 	const run = opened;
 	runs.set(run.id, run);
 	try {
-		return await reviewRun(o, config, models, problems, { top, head, base, headLabel, baseLabel, run });
+		return await reviewRun(o, config, models, admission, harnesses, problems, {
+			top,
+			head,
+			base,
+			headLabel,
+			baseLabel,
+			run,
+		});
 	} finally {
 		run.close();
 		runs.delete(run.id);
@@ -229,11 +240,13 @@ async function reviewRun(
 	o: LocalReviewOptions,
 	config: Config,
 	models: MutableModels,
+	admission: Admission,
+	harnesses: HarnessRunner,
 	problems: Problem[],
 	r: { top: string; head: string; base: string; headLabel: string; baseLabel: string; run: LocalRun },
 ): Promise<LocalOutcome> {
 	const { top, head, base, headLabel, baseLabel, run } = r;
-	boot(config, models);
+	boot(config, models, admission, harnesses);
 	const harness = await openHarness(new MemoryStorage(), models, { tasks: [LocalReviewTask] });
 	harness.resume();
 	const input: LocalInput = {
@@ -279,14 +292,11 @@ async function reviewRun(
 const sourceOf = (i: LocalInput) => ({ kind: "local" as const, path: i.path, head: i.head, base: i.base, run: i.run });
 
 /**
- * What else decides a review's output besides the commits and flags: the models, modes and pipeline settings. A
- * stopped run's work is only picked up under the same ones (another OCR model's result is not this review's).
+ * What else decides a review's output besides the commits and flags: `harnesses.yml` digest and pipeline settings.
+ * A stopped run's work is only picked up under the same ones.
  */
-function reviewSettings(config: Config): string {
-	const { models, pipeline } = config;
-	// the pipeline settings too (unit planning decides what a stored stage covers); the OCR key only as on/off
-	const { ocrApiKey, ...rest } = pipeline;
-	return JSON.stringify({ models, pipeline: { ...rest, ocrApiKey: !!ocrApiKey } });
+function reviewSettings(config: Config, harnessesConfig: HarnessesConfig): string {
+	return JSON.stringify({ harnesses: harnessesConfig.digest, pipeline: config.pipeline });
 }
 
 /** origin's default branch (`origin/main`), else a local main or master. */
@@ -301,18 +311,13 @@ async function defaultBase(top: string): Promise<string> {
 }
 
 /** The services a review needs, without a GitHub App: anything that reaches for GitHub fails loudly. */
-function boot(config: Config, models: MutableModels): void {
-	const roles = buildRoles(config.models);
+function boot(config: Config, models: MutableModels, admission: Admission, harnesses: HarnessRunner): void {
 	setServices({
 		config,
 		log,
 		models,
-		roles,
-		admission: new Admission(models, {
-			roles,
-			disabledProviders: config.models.disabledProviders,
-			...(config.models.opusSlots ? { opusSlots: config.models.opusSlots } : {}),
-		}),
+		harnesses,
+		admission,
 		workspace: new Workspace(config.paths.mirrors, config.paths.worktrees),
 		scanners: scannerSettingsFor(config),
 		github: () => {
@@ -341,7 +346,7 @@ function memoFor(runtime: AnyRuntime, context: Context, carried?: Readonly<Recor
 }
 
 /** Hand what this run finished to the next run of the same review (best effort: a failure just doesn't). */
-async function keepCarry(runtime: AnyRuntime, run: LocalRun, p: Prepared, context: Context): Promise<void> {
+async function keepCarry(runtime: AnyRuntime, run: LocalRun, context: Context): Promise<void> {
 	try {
 		const c = await collect(
 			runtime,
@@ -350,7 +355,6 @@ async function keepCarry(runtime: AnyRuntime, run: LocalRun, p: Prepared, contex
 					const v = await runtime.memo<JsonObject>(`stage:${name}`, context);
 					return v ? JSON.stringify(v) : undefined;
 				},
-				ocrKey: ocrMemoKey(p),
 			},
 			context,
 		);
@@ -393,6 +397,12 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 					workspace: s.workspace,
 					atlasDir: s.config.paths.atlas,
 					planSettings: planSettings(s.config.pipeline),
+					...(i.ai
+						? {
+								semanticGroup: (worktree, concerns) =>
+									makeSemanticGrouper(runtime, { key: `local-${i.head.slice(0, 8)}`, worktree }, context)(concerns),
+							}
+						: {}),
 				});
 				started = prepared;
 				// the base turned Bumblebee off for this repository: as on GitHub, nothing runs
@@ -411,18 +421,13 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 				progress("running scanners…");
 				const scans = await scan(prepared, s.scanners, scratchFor(prepared.worktree, "scan"), runtime.signal);
 				const aiOn = i.ai && prepared.base.config.ai;
-				// on the slots this review really has (BB_OPUS_SLOTS; a forced oversized review takes one), not the plan's two;
-				// code units only (an aux unit is a focused check's, not the hunter's)
-				const slots = prepared.plan.size === "tooLarge" && i.force ? 1 : services().admission.width("hunt");
+				const slots =
+					prepared.plan.size === "tooLarge" && i.force ? 1 : services().harnesses.resolve("hunt").concurrency;
 				const codeUnits = prepared.plan.units.filter((u) => !u.aux).length;
 				const files = readableFiles(prepared.plan.units);
 				if (aiOn) {
 					const e = estimate(codeUnits, files, slots);
-					// a dollar figure only when the calls are billed (an API key): a subscription's calls cost nothing each
-					const billed = services().admission.billed("hunt");
-					progress(
-						`AI review: ~${e.low}–${e.high} min, ~${e.opus} Opus calls${billed ? ` (~$${e.usd} on the API key)` : ""}…`,
-					);
+					progress(`AI review: ~${e.low}–${e.high} min…`);
 				}
 				const title = await commitTitle(prepared);
 				const stages = () =>
@@ -436,13 +441,12 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 							aiOffReason: i.ai ? "AI review disabled in repo config" : "AI review not requested (--no-ai)",
 							forced: i.force,
 							memo: memoFor(runtime, context, carried?.stages),
-							acceptPartialOcr: waits >= MAX_MODEL_RETRIES,
 						},
 						context,
 					);
 				if (carried && aiOn && waits === 0)
 					progress(
-						`picking up where the last run of this review stopped (${Object.keys(carried.subagents).length + (carried.ocr ? 1 : 0)} finished job(s))…`,
+						`picking up where the last run of this review stopped (${Object.keys(carried.subagents).length} finished job(s))…`,
 					);
 				const live = snapshots;
 				// tracked whenever the AI runs, watched or not: the report says where the time went
@@ -479,8 +483,6 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 					base: { ref: i.baseLabel, sha: prepared.baseSha },
 					mergeBase: prepared.mergeBase,
 					files: prepared.changedPaths.length,
-					...(r.ocrPreview ? { fileKinds: fileKinds(prepared.changedPaths, r.ocrPreview) } : {}),
-					...(r.ocrPreview ? { ocrSkipped: ocrSkipped(prepared, r.ocrPreview, r.coverage.reread["ai:hunt"]) } : {}),
 					plan: {
 						units: prepared.plan.units.length,
 						lines: prepared.plan.totalLines,
@@ -556,7 +558,7 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 			} catch (e: unknown) {
 				// a run that ends here (cancelled, failed, stopped for a model) keeps what it finished for the next one;
 				// one that waits for a model reruns this phase and gets it back from its own memos
-				const keep = () => (started ? keepCarry(runtime, run, started, context) : Promise.resolve());
+				const keep = () => (started ? keepCarry(runtime, run, context) : Promise.resolve());
 				if (runtime.signal.aborted) {
 					await keep();
 					throw e;
@@ -595,39 +597,6 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 /** The newest commit's subject stands in for a PR title (the reviewers read it as the author's stated intent). */
 async function commitTitle(p: Prepared): Promise<string> {
 	return (await git(p.mirror, ["log", "-1", "--format=%s", p.headSha]).catch(() => "")).trim();
-}
-
-/** The changed files by what OCR does with them: read, or left out (and why), most common first. */
-export function fileKinds(paths: readonly string[], preview: OcrPreview): { label: string; count: number }[] {
-	const counts = new Map<string, number>();
-	const add = (label: string) => counts.set(label, (counts.get(label) ?? 0) + 1);
-	for (const p of paths) {
-		const f = preview[p];
-		if (!f) add("other");
-		else if (f.willReview) add("read by OCR");
-		else if (f.reason === "deleted") add("deleted");
-		else if (RASTER_IMAGE.test(p)) add("images");
-		else if (f.reason === "binary") add("binary");
-		else if (f.reason === "unsupported_ext") add(extLabel(p));
-		else if (f.reason === "user_exclude") add("excluded by config");
-		else add(f.reason?.replace(/_/g, " ") ?? "not read by OCR");
-	}
-	const ocr = counts.get("read by OCR");
-	counts.delete("read by OCR");
-	return [
-		...(ocr ? [{ label: "read by OCR", count: ocr }] : []),
-		...[...counts].sort((a, b) => b[1] - a[1]).map(([label, count]) => ({ label, count })),
-	];
-}
-
-/** Changed code (in a plan unit) with an extension OCR doesn't read, and which of it the hunter read. */
-function ocrSkipped(p: Prepared, preview: OcrPreview, hunted: readonly string[] | undefined) {
-	const code = new Set(p.plan.units.filter((u) => !u.aux).flatMap((u) => u.paths));
-	const paths = Object.entries(preview)
-		.filter(([path, f]) => !f.willReview && f.reason === "unsupported_ext" && code.has(path))
-		.map(([path]) => path);
-	const read = new Set(hunted ?? []);
-	return { paths, hunterRead: paths.filter((x) => read.has(x)) };
 }
 
 /** What Merge Confidence counts, most severe first, without the gate's blocking findings (listed on their own). */

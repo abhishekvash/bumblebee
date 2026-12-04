@@ -1,14 +1,9 @@
 /**
  * Per-task model concurrency for forced reviews (size policy): a review forced past the size ceiling runs at
- * most one Opus conversation at a time (and one Sol conversation), so the other admission slots stay free for other
- * PRs and replies. Reviews within the ceiling register nothing and are unaffected. In memory only: a restarted phase
- * registers its limit again before it starts any model work.
+ * most `n` concurrent job(s) per quota pool (`claude`, `antigravity`, ...), so other reviews and replies keep slots.
+ * Reviews within the ceiling register nothing and are unaffected.
  */
 import type { TaskId } from "@earendil-works/pi-durable";
-import type { Role } from "./index.ts";
-
-const OPUS_ROLES = new Set<Role>(["hunt", "verify", "consolidate", "describe", "main", "reply", "atlas"]);
-const familyOf = (role: Role) => (OPUS_ROLES.has(role) ? "opus" : "sol");
 
 class Semaphore {
 	#free: number;
@@ -28,18 +23,11 @@ class Semaphore {
 	}
 }
 
-const limits = new Map<TaskId, Map<string, Semaphore>>();
+const limits = new Map<TaskId, { max: number; pools: Map<string, Semaphore> }>();
 
-/** Limit task `taskId` to `n` concurrent conversations per model family (Opus, Sol). */
+/** Limit task `taskId` to `n` concurrent jobs per quota pool. */
 export function limitTask(taskId: TaskId, n = 1): void {
-	if (!limits.has(taskId))
-		limits.set(
-			taskId,
-			new Map([
-				["opus", new Semaphore(n)],
-				["sol", new Semaphore(n)],
-			]),
-		);
+	if (!limits.has(taskId)) limits.set(taskId, { max: n, pools: new Map() });
 }
 
 export function unlimitTask(taskId: TaskId): void {
@@ -50,8 +38,14 @@ export function isLimited(taskId: TaskId): boolean {
 	return limits.has(taskId);
 }
 
-/** Run `fn` (which takes an admission slot) under the task's limit for `role`, if the task has one. */
-export function withTaskLimit<T>(taskId: TaskId | undefined, role: Role, fn: () => Promise<T>): Promise<T> {
-	const sem = taskId === undefined ? undefined : limits.get(taskId)?.get(familyOf(role));
-	return sem ? sem.run(fn) : fn();
+/** Run `fn` under the task's per-pool limit, if the task has one. */
+export function withTaskLimit<T>(taskId: TaskId | undefined, pool: string, fn: () => Promise<T>): Promise<T> {
+	const entry = taskId === undefined ? undefined : limits.get(taskId);
+	if (!entry) return fn();
+	let sem = entry.pools.get(pool);
+	if (!sem) {
+		sem = new Semaphore(entry.max);
+		entry.pools.set(pool, sem);
+	}
+	return sem.run(fn);
 }

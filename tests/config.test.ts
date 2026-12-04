@@ -23,36 +23,28 @@ describe("config/env", () => {
 			BB_MAX_UNITS: "",
 			BB_NUDGE_UNITS: "   ",
 			BB_PLAN_CHARS: "",
-			BB_OCR_TIMEOUT_MIN: "",
 		});
 		assert.equal(cfg.BB_PORT, SERVER_DEFAULTS.port);
 		assert.equal(cfg.pipeline.maxUnits, PIPELINE_DEFAULTS.maxUnits);
 		assert.equal(cfg.pipeline.nudgeUnits, PIPELINE_DEFAULTS.nudgeUnits);
 		assert.equal(cfg.pipeline.planChars, PIPELINE_DEFAULTS.planChars);
-		assert.equal(cfg.pipeline.ocrTimeoutMin, undefined);
 		assert.equal(cfg.paths.lockDb, "/tmp/bb-test/run/server.lock.db");
 		assert.equal(cfg.paths.osvDb, "/tmp/bb-test/osv-db");
-		assert.equal(cfg.paths.jevCache, "/tmp/bb-test/jev-cache");
 	});
 
-	it("accepts explicit zero where zeroOff is enabled and derives OCR concurrency", () => {
-		const cfgSub = loadConfig({ BB_MAX_UNITS: "0", BB_NUDGE_UNITS: "0", BB_OCR_TIMEOUT_MIN: "0" });
+	it("accepts explicit zero where zeroOff is enabled and reads GEMINI_API_KEY", () => {
+		const cfgSub = loadConfig({ BB_MAX_UNITS: "0", BB_NUDGE_UNITS: "0" });
 		assert.equal(cfgSub.pipeline.maxUnits, 0);
 		assert.equal(cfgSub.pipeline.nudgeUnits, 0);
-		assert.equal(cfgSub.pipeline.ocrTimeoutMin, 0);
-		assert.equal(cfgSub.pipeline.ocrConcurrency, PIPELINE_DEFAULTS.ocrConcurrencySubscription);
 
-		const cfgApi = loadConfig({ OPENAI_RESPONSES_API_KEY: "sk-test", OCR_LLM_EXTRA_HEADERS: "" });
-		assert.equal(cfgApi.pipeline.ocrConcurrency, PIPELINE_DEFAULTS.ocrConcurrencyApi);
-		assert.equal(cfgApi.pipeline.ocrApiKey, "sk-test");
-		assert.equal(cfgApi.pipeline.ocrExtraHeaders, "");
+		const cfgGem = loadConfig({ GEMINI_API_KEY: "gem-test" });
+		assert.equal(cfgGem.embed.apiKey, "gem-test");
 	});
 
-	it("fails fast on invalid booleans, numbers, providers, and wildcard bot login", () => {
+	it("fails fast on invalid booleans, numbers, and wildcard bot login", () => {
 		assert.throws(() => loadConfig({ BB_PAUSED: "maybe" }));
 		assert.throws(() => loadConfig({ BB_PORT: "0" }));
 		assert.throws(() => loadConfig({ BB_PORT: "not-a-port" }));
-		assert.throws(() => loadConfig({ BB_DISABLE_PROVIDERS: "openai,bogus" }));
 		assert.throws(() => loadConfig({ BB_BOT_LOGIN: "*" }));
 		assert.throws(() => requireGitHub(loadConfig({})));
 	});
@@ -60,7 +52,6 @@ describe("config/env", () => {
 	it("provides lightweight non-throwing helpers for CLI, logger, and host env", () => {
 		assert.deepEqual(cliPaths({ BB_DATA_DIR: "/var/bb" }), {
 			adminSocket: "/var/bb/run/admin.sock",
-			loginSocket: "/var/bb/run/login.sock",
 		});
 		assert.equal(initialLogLevel({ BB_LOG_LEVEL: "debug" }), "debug");
 		assert.equal(initialLogLevel({ BB_LOG_LEVEL: "not-a-level" }), SERVER_DEFAULTS.logLevel);

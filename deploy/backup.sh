@@ -3,9 +3,9 @@
 # unreadable by bbtool), then streams the snapshot plus /data/auth and /data/atlas into a local
 # 0600 tarball.
 #
-# WARNING: This archive is PLAINTEXT — it contains OAuth subscription tokens (/data/auth) and PR
-# review conversations (bumblebee.sqlite). Encrypt it (e.g. age, restic, gpg) before transferring
-# it off-host. /data/ocr-home is not included; re-run `ocr auth login` after a restore.
+# WARNING: This archive is PLAINTEXT — it contains subscription auth state (/data/auth, including
+# Claude and Antigravity CLI logins) and PR review conversations (bumblebee.sqlite). Encrypt it
+# (e.g. age, restic, gpg) before transferring it off-host.
 #
 # Usage (cron-safe — no % escaping needed):
 #   0 3 * * * /path/to/bumblebee/deploy/backup.sh

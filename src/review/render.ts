@@ -42,16 +42,16 @@ const MAX_SUMMARY = 60_000;
 
 function aiLabel(f: Finding, reviewer: string): string {
 	const meta = f.meta;
-	if (meta?.agreedBy?.length === 2) return "AI review (Opus + Sol agree)";
+	if (meta?.agreedBy?.length === 2 || meta?.alsoFoundBy) return "AI review (precision + hunt agree)";
 	switch (reviewer) {
 		case "hunt":
-			return "AI review (Opus)";
+			return "AI review (hunter)";
+		case "precision":
 		case "ocr":
-			if (meta?.alsoFoundBy === "opus") return "AI review (Sol + Opus agree)";
-			if (meta?.verify === "confirmed") return "AI review (Sol, verified by Opus)";
-			return "AI review (Sol)";
+			if (meta?.verify === "confirmed") return "AI review (precision, verified)";
+			return "AI review (precision)";
 		default:
-			return "AI review (Sol)";
+			return `AI review (${reviewer})`;
 	}
 }
 
@@ -193,8 +193,6 @@ export type SummaryInput = {
 	size?: SizeNote;
 	/** Coverage gaps: units a stage should have read and didn't (review plan §3.3). */
 	gaps?: readonly { stage: string; units: number[]; paths: string[]; reason: string }[];
-	/** OCR exclusions the Opus hunter read instead (telemetry). */
-	ocrNotes?: readonly { path: string; reason: string }[];
 	areas?: readonly { name: string; files: number; lines: number }[];
 	/** Generated/lock/build files the AI reviewers skipped. */
 	skippedFiles?: readonly string[];
@@ -497,9 +495,8 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	const gapLines = gapSummary(s.gaps ?? []);
 	coverage.push(...gapLines.short);
 	if (d && (d.verifyStatus === "failed" || d.verifyStatus === "partial"))
-		coverage.push(`Opus verifier ${d.verifyStatus}: ${clean(d.verifyDetail ?? "")}`);
-	if (d?.unanswered)
-		coverage.push(`${d.unanswered} claim(s) the Opus verifier didn't answer (listed in the check run)`);
+		coverage.push(`Verifier ${d.verifyStatus}: ${clean(d.verifyDetail ?? "")}`);
+	if (d?.unanswered) coverage.push(`${d.unanswered} claim(s) the verifier didn't answer (listed in the check run)`);
 	if (s.checks?.failed.length)
 		coverage.push(`focused check(s) that didn't complete: ${s.checks.failed.map(clean).join(", ")}`);
 	if (s.design?.status === "failed" && !s.gaps?.some((g) => g.stage === "design review"))
@@ -509,7 +506,7 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	if (sizeLine) warnings.push(sizeLine);
 	if (coverage.length) warnings.push(`> ⚠️ **Not fully reviewed:** ${coverage.join("; ")}`);
 	if (d?.consolidateFailed)
-		warnings.push(`> ⚠️ Opus consolidation failed; findings placed by severity: ${clean(d.consolidateFailed)}`);
+		warnings.push(`> ⚠️ Consolidation failed; findings placed by severity: ${clean(d.consolidateFailed)}`);
 	// a failed focused check is named by the coverage line (and a blocking one by the gate)
 	if (s.stackNudge) warnings.push(`> 💡 ${clean(s.stackNudge)}`);
 	if (s.configErrors?.length)
@@ -559,23 +556,16 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	}
 	if (d?.claims)
 		ran.push(
-			`- Opus checked ${d.claims} claim(s) from OCR, checks and linters against the code: ${d.confirmed} confirmed, ${d.unverified} unverified, ${d.refutedCount} refuted with quotes.`,
+			`- Verifier checked ${d.claims} claim(s) from precision, checks and linters against the code: ${d.confirmed} confirmed, ${d.unverified} unverified, ${d.refutedCount} refuted with quotes.`,
 		);
 	if (d && (d.hunted || d.huntOverlap))
 		ran.push(
-			`- Opus independent review${d.huntAreas ? ` (${d.huntAreas} areas${d.huntUnits && d.huntUnits > d.huntAreas ? `, ${d.huntUnits} units` : ""})` : ""}: ${d.hunted} finding(s), ${d.huntOverlap} also reported by OCR.${d.slicesCut ? ` ${d.slicesCut} interface list(s) were cut at their size limit; the rest were named for the reviewer to grep.` : ""}`,
+			`- Independent hunter${d.huntAreas ? ` (${d.huntAreas} areas${d.huntUnits && d.huntUnits > d.huntAreas ? `, ${d.huntUnits} units` : ""})` : ""}: ${d.hunted} finding(s), ${d.huntOverlap} also reported by precision.${d.slicesCut ? ` ${d.slicesCut} interface list(s) were cut at their size limit; the rest were named for the reviewer to grep.` : ""}`,
 		);
 	if (d?.merged) ran.push(`- ${d.merged} duplicate finding(s) merged across reviewers.`);
 	if (s.checks?.ran.length) ran.push(`- Focused checks: ${s.checks.ran.map((c) => `✅ ${clean(c)}`).join(", ")}`);
 	if (s.design?.status === "degraded" && s.design.detail)
 		ran.push(`- Design review degraded: ${clean(s.design.detail)}`);
-	if (s.ocrNotes?.length)
-		ran.push(
-			`- OCR skipped ${s.ocrNotes.length} file(s) the Opus hunter read: ${s.ocrNotes
-				.slice(0, 5)
-				.map((n) => `${code(n.path)} (${clean(n.reason)})`)
-				.join(", ")}${s.ocrNotes.length > 5 ? `, +${s.ocrNotes.length - 5} more` : ""}.`,
-		);
 	ran.push(
 		coverage.length
 			? `- Coverage: not fully reviewed:\n${coverage.map((c) => `  - ${c}`).join("\n")}`
@@ -595,10 +585,7 @@ export function renderSummary(s: SummaryInput): { summary: string; checkText: st
 	if (s.threadsUnavailable) {
 		ran.push("- Note: could not read PR review threads; thread resolutions treated conservatively as open.");
 	}
-	if (s.cost)
-		ran.push(
-			`- Cost: ${s.cost.tokens.toLocaleString()} tokens${s.cost.usd >= 0.01 ? ` · ~$${s.cost.usd.toFixed(2)} billed to API keys (all models)` : ""} · ${s.cost.models.join(", ")}${s.cost.fallbackUsed ? " · ⚠️ API-key fallback used" : ""}`,
-		);
+	if (s.cost) ran.push(`- Usage: ${s.cost.tokens.toLocaleString()} tokens · ${s.cost.models.join(", ")}`);
 	const telemetry = ["<details><summary>How this review ran</summary>", "", ...ran, "", "</details>"];
 	const footer = [
 		`<sub>Reviewed: ${s.reviewedShas.map((x) => `\`${x.slice(0, 7)}\``).join(" → ")} · run ${s.runId}</sub>`,

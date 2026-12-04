@@ -31,7 +31,7 @@ import {
 import type { Coverage } from "../../review/coverage.ts";
 import { chooseDescribeMode, type DescribeOutcome, describeBranch, pruneOverviewPaths } from "../../review/describe.ts";
 import type { DesignOutcome } from "../../review/design/task.ts";
-import { type FunnelWork, ocrMemoKey } from "../../review/funnel.ts";
+import type { FunnelWork } from "../../review/funnel.ts";
 import type { GateResult } from "../../review/gate.ts";
 import type { HuntOutcome } from "../../review/hunt.ts";
 import { mergeConcurrentLedger } from "../../review/ledger.ts";
@@ -48,6 +48,7 @@ import {
 import { estimate, planSettings, readableFiles } from "../../review/plan.ts";
 import { type RecheckOutcome, recheckOpenFindings, selectRecheckCandidates } from "../../review/recheck.ts";
 import { renderCheck, renderComment, renderDescription, renderSummary, type SizeNote } from "../../review/render.ts";
+import { makeSemanticGrouper } from "../../review/semantic-group.ts";
 import { runStages, storableStage } from "../../review/stages.ts";
 import type { PathTopic } from "../../review/topics.ts";
 import { services } from "../../runtime.ts";
@@ -378,6 +379,7 @@ function carryScope(input: ReviewInput, w: Work, p: Prepared, st: PrState | unde
 		configSha: p.defaultSha,
 		aiOn: !input.gateOnly && input.aiEnabled && p.base.config.ai,
 		forced: !!input.force || (!!st?.forceLabel && !!w.forceLabelLive),
+		planDigest: p.plan.digest,
 	};
 }
 
@@ -415,7 +417,6 @@ async function stopForModel(
 					{
 						stageOutput: async (name) =>
 							(await runtime.snapshot(WorkDoc, runtime.taskId, `stage:${name}`, context))?.json,
-						ocrKey: ocrMemoKey(p),
 					},
 					context,
 				)
@@ -527,6 +528,16 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				workspace: s.workspace,
 				atlasDir: s.config.paths.atlas,
 				planSettings: planSettings(s.config.pipeline),
+				...(input.aiEnabled && !input.gateOnly
+					? {
+							semanticGroup: (worktree, concerns) =>
+								makeSemanticGrouper(
+									runtime,
+									{ key: `pr-${input.generation}-${input.headSha.slice(0, 8)}`, worktree, title: st?.title ?? "" },
+									context,
+								)(concerns),
+						}
+					: {}),
 			});
 			const pub = publisherFor(runtime, input, context);
 			const checkRunId = prepared.base.config.enabled
@@ -623,8 +634,6 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 								: "AI review disabled",
 						forced: !!forcedBy,
 						memo: (name, run) => stage(runtime, name, context, run, carried?.stages),
-						// the last try takes what OCR produced instead of stopping for its usage limit again
-						acceptPartialOcr: (input.retry ?? 0) >= MAX_MODEL_RETRIES,
 						recheck: (stage1Findings) => recheckLedger(runtime, input, p, pr, st, stage1Findings, context),
 						describe: (pool, hunted) =>
 							describeOverview(runtime, input.reason, p, pr, prevOv, summariesWith(hunted), pool, context),
@@ -633,7 +642,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 				),
 			);
 			const mergedSummaries = summariesWith(r.hunted);
-			// the same for the hunter's topics: a push that reads a few files keeps the other files' topics
+			// the same for stage-1 topics: a push that reads a few files keeps the other files' topics
 			const mergedTopics: Record<string, string> = {};
 			for (const [path, t] of Object.entries(ovDoc?.topicsByPath ?? {}))
 				if (changedSet.has(path)) mergedTopics[path] = t;
@@ -815,7 +824,6 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 					: {}),
 				...(w.checks ? { checks: { ran: w.checks.ran, failed: w.checks.failed } } : {}),
 				...(w.coverage?.gaps.length ? { gaps: w.coverage.gaps } : {}),
-				...(w.coverage?.ocrNotes.length ? { ocrNotes: w.coverage.ocrNotes } : {}),
 				...(fsum ? { funnel: fsum } : {}),
 				confidence,
 				showConfidence: p.base.config.confidence.show,
@@ -1292,7 +1300,7 @@ function sizeNoteFor(w: Work, p: Prepared, usd: number): SizeNote | undefined {
 		...(p.plan.deletedShare !== undefined ? { deletedShare: p.plan.deletedShare } : {}),
 		...(w.size?.forcedBy ? { forcedBy: w.size.forcedBy } : {}),
 		...(sk === "forced" && w.startedAt ? { actual: { minutes: (Date.now() - w.startedAt) / 60_000, usd } } : {}),
-		billed: services().admission.billed("hunt"),
+		billed: false,
 	};
 }
 

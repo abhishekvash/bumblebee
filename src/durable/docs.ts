@@ -177,13 +177,16 @@ export type StageCarry = {
 	headSha: string;
 	deltaFrom: string;
 	configSha: string;
-	/** The review's scope (AI on, forced): outputs from another scope don't apply. */
+	/** The review's scope (AI on, forced, plan digest): outputs from another scope don't apply. */
 	scope: string;
+	/** Digest of the ReviewPlan so carried unit results never mismatch a regrouped plan. */
+	planDigest?: string;
 	/** Stage name → its stored output (JSON). */
 	stages: Record<string, string>;
 	/** Subagent key → its finished result. */
 	subagents: Record<string, JsonObject>;
-	ocr: JsonObject | null;
+	/** Legacy unused field retained for schema compatibility with existing SQLite snapshots. */
+	ocr?: JsonObject | null;
 };
 export const StageCarryDoc = defineDocFamily<StageCarry, null>({
 	kind: "bb.stageCarry",
@@ -196,6 +199,7 @@ export const StageCarryDoc = defineDocFamily<StageCarry, null>({
 		deltaFrom: "",
 		configSha: "",
 		scope: "",
+		planDigest: "",
 		stages: {},
 		subagents: {},
 		ocr: null,

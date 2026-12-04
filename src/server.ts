@@ -1,7 +1,7 @@
 /**
  * Boot: services → Harness (all task kinds registered) → repair → reconciler task → HTTP + admin sockets.
  */
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { Server as HttpServer } from "node:http";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -10,12 +10,11 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
-import { serveLogin } from "./admin/login.ts";
 import { acquireInstanceLock, serveAdmin } from "./admin/socket.ts";
 import { createAtlasHttpApp } from "./atlas/mcp.ts";
 import { AtlasQueryService } from "./atlas/query.ts";
 import { AtlasStore } from "./atlas/store.ts";
-import { type ProviderId, SENTRY_DEFAULTS, SERVER_DEFAULTS } from "./config/constants.ts";
+import { PROVIDER_IDS, SENTRY_DEFAULTS, SERVER_DEFAULTS } from "./config/constants.ts";
 import { type Config, requireGitHub } from "./config/env.ts";
 import { AppError, errorCode, errorMessage, NotFoundError, serializeError } from "./core/errors.ts";
 import { redactSecrets } from "./core/redact.ts";
@@ -28,16 +27,18 @@ import { Workspace } from "./git/workspace.ts";
 import { GitHubApp } from "./github/app.ts";
 import { reconcilePass } from "./github/reconcile.ts";
 import { mountWebhooks, runEffect } from "./github/webhooks.ts";
+import { killAllAgyChildren } from "./harnesses/agy.ts";
+import { loadHarnessesConfig, poolCapsFromConfig } from "./harnesses/config.ts";
+import { HarnessRunner } from "./harnesses/runner.ts";
 import { log } from "./log.ts";
 import { Admission } from "./models/admission.ts";
-import { buildRoles, createBumblebeeModels, LOGIN_PROVIDERS } from "./models/index.ts";
+import { createBumblebeeModels } from "./models/index.ts";
 import { ROOT, setServices } from "./runtime.ts";
 import { refreshOsvDb } from "./scanners/osv.ts";
 import { binResolver, osvDbStatus, scannerSettingsFor } from "./scanners/registry.ts";
 import { captureDegraded, captureError, clearDegraded, closeSentry, initSentry, sentryStatus } from "./sentry.ts";
 import { prepareDataDir, runasHelper, selfCheck } from "./tooluser.ts";
 
-const STATUS_PROVIDERS: readonly ProviderId[] = ["openai-codex", "claude-code", "openai", "anthropic"];
 const LISTEN_FATAL_CODES = new Set<string | number>(["EADDRINUSE", "EACCES", "EADDRNOTAVAIL"]);
 
 function safeHttpStatus(status: number): 400 | 403 | 404 | 409 | 500 | 503 {
@@ -83,7 +84,6 @@ export async function startServer(config: Config): Promise<void> {
 	let server: ReturnType<typeof serve> | undefined;
 	let mcpServer: ReturnType<typeof serve> | undefined;
 	let admin: ReturnType<typeof serveAdmin> | undefined;
-	let login: ReturnType<typeof serveLogin> | undefined;
 	let stopping = false;
 	let finalExitCode = 0;
 
@@ -98,12 +98,13 @@ export async function startServer(config: Config): Promise<void> {
 		if (stopping) return;
 		stopping = true;
 		log.info({ signal, exitCode: finalExitCode }, "shutting down");
+		killAllAgyChildren();
 		// stop accepting, let in-flight requests finish (bounded), then close storage and flush Sentry
 		const closed = (s: { close(cb: (err?: Error) => void): unknown }) =>
 			new Promise<void>((r) => {
 				s.close(() => r());
 			});
-		const socketsToClose = [server, mcpServer, admin, login].filter((s): s is NonNullable<typeof s> => s !== undefined);
+		const socketsToClose = [server, mcpServer, admin].filter((s): s is NonNullable<typeof s> => s !== undefined);
 		if (socketsToClose.length > 0) {
 			const drain = Promise.all(socketsToClose.map(closed));
 			const deadline = new Promise<void>((r) => setTimeout(r, SERVER_DEFAULTS.shutdownDrainMs).unref());
@@ -157,10 +158,9 @@ export async function startServer(config: Config): Promise<void> {
 		mkdirSync(dir, { recursive: true });
 	mkdirSync(config.paths.auth, { recursive: true, mode: 0o700 });
 	// with a tool user: umask, ownership and modes so tools can read checkouts but nothing private (src/tooluser.ts)
-	const ocrHome = config.pipeline.ocrHome ? [config.pipeline.ocrHome] : [];
 	const toolDirs = {
 		readable: [config.paths.mirrors, config.paths.worktrees],
-		writable: [config.paths.osvDb, config.paths.jevCache, ...ocrHome],
+		writable: [config.paths.osvDb],
 	};
 	prepareDataDir(config.BB_DATA_DIR, {
 		db: config.paths.db,
@@ -182,12 +182,12 @@ export async function startServer(config: Config): Promise<void> {
 	const gh = requireGitHub(config);
 	const app = new GitHubApp(gh);
 	const models = await createBumblebeeModels(config);
-	const roles = buildRoles(config.models);
-	const admission = new Admission(models, {
-		roles,
-		disabledProviders: config.models.disabledProviders,
-		...(config.models.opusSlots ? { opusSlots: config.models.opusSlots } : {}),
+	const harnessesConfig = loadHarnessesConfig(config.harnesses.configPath);
+	const admission = new Admission({
+		caps: poolCapsFromConfig(harnessesConfig),
+		geminiDailyCalls: config.embed.dailyCalls,
 	});
+	const harnesses = new HarnessRunner(harnessesConfig, admission);
 	const settings: RouteSettings & { debounceMs: number; atlasEnabled: boolean } = {
 		maxReviews: config.BB_MAX_REVIEWS,
 		paused: config.BB_PAUSED,
@@ -206,7 +206,7 @@ export async function startServer(config: Config): Promise<void> {
 		config,
 		log,
 		models,
-		roles,
+		harnesses,
 		admission,
 		workspace,
 		scanners: scannerSettingsFor(config),
@@ -315,32 +315,42 @@ export async function startServer(config: Config): Promise<void> {
 		status: async () => {
 			const insp = await harness.inspect(ctx);
 			const providers = await Promise.all(
-				STATUS_PROVIDERS.map(async (id) => ({
+				PROVIDER_IDS.map(async (id) => ({
 					id,
 					configured: (await models.checkAuth(id).catch(() => undefined)) !== undefined,
 				})),
 			);
+			const readiness = await harnesses.checkReadiness(undefined, config.toolsDir);
 			const kinds: Record<string, number> = {};
 			for (const t of insp.tasks) kinds[t.record.kind] = (kinds[t.record.kind] ?? 0) + 1;
-			const ocrHomeDir = config.pipeline.ocrHome ?? null;
-			const ocrDir = ocrHomeDir ? join(ocrHomeDir, ".opencodereview") : null;
 			const atlasFeatures = config.atlas.enabled ? (await atlasStore.listFeatures().catch(() => [])).length : 0;
 			return {
 				paused: settings.paused,
 				scheduling: insp.scheduling,
 				liveTasks: kinds,
 				providers,
+				harnesses: readiness.map((r) => ({
+					kind: r.harness,
+					pool: harnessesConfig.harnesses[r.harness].pool,
+					concurrency: harnessesConfig.harnesses[r.harness].concurrency,
+					ready: r.status.ok,
+					...(r.status.ok ? {} : { detail: r.status.what }),
+				})),
+				roles: Object.fromEntries(
+					Object.entries(harnessesConfig.roles).map(([role, cfg]) => [
+						role,
+						{
+							harness: cfg.harness,
+							...(cfg.model ? { model: cfg.model } : {}),
+							effort: cfg.effort,
+							...(cfg.stage1 ? { stage1: true } : {}),
+						},
+					]),
+				),
 				admission: admission.snapshot(),
 				osvDb: osvDbStatus(osv.dbDir),
-				ocr: {
-					home: ocrHomeDir,
-					apiKeyConfigured: Boolean(config.pipeline.ocrApiKey),
-					homeInitialized: Boolean(ocrDir && existsSync(ocrDir)),
-					configPresent: Boolean(ocrDir && existsSync(join(ocrDir, "config.json"))),
-				},
 				keys: {
-					openaiEmbeddings: Boolean(config.embed.apiKey),
-					typesafe: Boolean(config.TYPESAFE_API_KEY),
+					gemini: Boolean(config.embed.apiKey),
 				},
 				atlas: {
 					enabled: config.atlas.enabled,
@@ -355,8 +365,6 @@ export async function startServer(config: Config): Promise<void> {
 			reconcilePass(harness, app, settings, (e) => runEffect(app, harness, ctx, e), { atlasStore }),
 	});
 	attachServerErrorHandler(admin, "admin");
-	login = serveLogin(config.paths.loginSocket, models, LOGIN_PROVIDERS, (p) => admission.authorized(p));
-	attachServerErrorHandler(login, "login");
 
 	const http = new Hono();
 	http.get("/healthz", async (c) => {

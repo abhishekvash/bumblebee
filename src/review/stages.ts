@@ -1,19 +1,20 @@
 /**
  * The AI review of a prepared change, stage by stage (src/review/funnel.ts has the stages themselves):
  *
- *   stage 1, in parallel: native OCR (Sol), focused checks, design review, the blind Opus hunter;
- *   stage 2, in parallel: the Opus verifier over the claims, and (with PR history) the recheck of open findings;
- *   stage 3, in parallel: the Opus consolidator, and (with PR history) the branch-overview narrator;
+ *   stage 1, in parallel: precision reviewer, independent blind hunter, focused checks, design review;
+ *   stage 2, in parallel: verifier over the claims, and (with PR history) recheck of open findings;
+ *   stage 3, in parallel: consolidator, and (with PR history) branch-overview narrator;
  *
  * plus the size policy (above the ceiling only a forced review reads code), the review plan's coverage and whether
  * the AI review covered the change fully. The GitHub review task and the local CLI both run it; what only a PR has
  * (open findings to recheck, an overview to update) comes in as callbacks.
  */
 import type { Context } from "@earendil-works/chord/context";
-import { settleAll } from "../agents/subagent.ts";
 import { matchesAny } from "../config/repo-config.ts";
+import { settleAll } from "../core/async.ts";
 import type { Finding } from "../core/finding.ts";
 import type { AnyRuntime } from "../durable/util.ts";
+import { stage1Roles } from "../harnesses/config.ts";
 import { limitTask, unlimitTask } from "../models/task-limit.ts";
 import { services } from "../runtime.ts";
 import { astGrepBin } from "../scanners/registry.ts";
@@ -30,12 +31,13 @@ import {
 	type FunnelWork,
 	funnelOutcome,
 	huntStage,
-	ocrStage,
+	precisionStage,
+	prepareStage1Units,
 	verifyStage,
 } from "./funnel.ts";
 import type { HuntOutcome } from "./hunt.ts";
-import type { OcrPreview } from "./ocr-review.ts";
 import { type AiOutcome, type Prepared, runChecks, scratchFor } from "./pipeline.ts";
+import type { PrecisionOutcome } from "./precision.ts";
 import { inStage, progressCached, type StageName } from "./progress.ts";
 import type { RecheckOutcome } from "./recheck.ts";
 
@@ -60,11 +62,9 @@ export type StagesInput = {
 	aiOn: boolean;
 	/** Why it doesn't, for the coverage note (e.g. "AI review skipped for bot PR"). */
 	aiOffReason?: string;
-	/** A writer forced the review: above the size ceiling it still reads code (one Opus, one Sol at a time). */
+	/** A writer forced the review: above the size ceiling it still reads code (one active slot per pool). */
 	forced: boolean;
 	memo: StageMemo;
-	/** The review's last try: take OCR's partial result instead of stopping for its usage limit again. */
-	acceptPartialOcr?: boolean;
 	/** PR history: recheck the PR's open findings, given stage 1's findings. */
 	recheck?: (stage1: readonly Finding[]) => Promise<RecheckOutcome>;
 	/** PR history: update the branch overview, given the funnel's findings and the hunter's unit summaries. */
@@ -75,6 +75,7 @@ export type StagesOutcome = {
 	ai: AiOutcome;
 	checks: ChecksOutcome;
 	design: DesignOutcome;
+	precision: PrecisionOutcome | null;
 	hunted: HuntOutcome | null;
 	funnel: FunnelWork;
 	recheck: RecheckOutcome | null;
@@ -82,8 +83,6 @@ export type StagesOutcome = {
 	coverage: Coverage;
 	aiCoverage: ConfidenceCoverage;
 	size: SizeKind;
-	/** Which changed files OCR reads, and why it leaves the rest out (when its preview ran). */
-	ocrPreview?: OcrPreview;
 };
 
 const TOO_LARGE = "the PR is too large for an automatic review";
@@ -103,8 +102,8 @@ export async function runStages(runtime: AnyRuntime, i: StagesInput, context: Co
 			if (!ran) progressCached();
 			return out;
 		});
-	// the size policy (plan §3.8): above the ceiling, no per-unit AI stage runs unless a writer forced the review; a
-	// forced review takes at most one Opus and one Sol conversation at a time, so other reviews keep a slot
+	// the size policy: above the ceiling, no per-unit AI stage runs unless a writer forced the review; a forced review
+	// takes at most one conversation per quota pool at a time, so other reviews keep a slot
 	const tooLarge = p.plan.size === "tooLarge";
 	// the refusal (and its headline) only applies when AI would run: with AI off, forcing changes nothing
 	const refused = aiOn && tooLarge && !i.forced;
@@ -143,9 +142,14 @@ export async function runStages(runtime: AnyRuntime, i: StagesInput, context: Co
 		};
 		// stage 1 in parallel; scanners already ran
 		const readers = aiOn && !refused;
-		const [ocr, checks, design, hunted] = await settleAll([
-			readers
-				? inStage("ocr", () => ocrStage(runtime, p, context, i.acceptPartialOcr ? { acceptPartial: true } : {}))
+		const activeStage1 = new Set(stage1Roles(s.harnesses.config));
+		const runPrecision = readers && activeStage1.has("precision");
+		const runHunt = readers && activeStage1.has("hunt");
+		const stage1Prep = runPrecision || runHunt ? await prepareStage1Units(p) : undefined;
+
+		const [precision, checks, design, hunted] = await settleAll([
+			runPrecision
+				? memo("precision", () => precisionStage(runtime, p, pr, context, stage1Prep))
 				: Promise.resolve(null),
 			memo("checks", () => runChecks(runtime, checksInput, context)),
 			refused
@@ -153,28 +157,28 @@ export async function runStages(runtime: AnyRuntime, i: StagesInput, context: Co
 				: p.base.config.checks.design === false || !aiOn
 					? i.memo("design", (): Promise<DesignOutcome> => Promise.resolve({ status: "disabled", findings: [] }))
 					: memo("design", () => runDesignCheck(runtime, p, context)),
-			readers ? memo("hunt", () => huntStage(runtime, p, pr, context)) : Promise.resolve(null),
+			runHunt ? memo("hunt", () => huntStage(runtime, p, pr, context, stage1Prep)) : Promise.resolve(null),
 		]);
 		// stage 2 in parallel: the verifier for new claims, the recheck for open ledger entries
-		const claims = claimsFor(i.scans, ocr, checks);
+		const claims = claimsFor(i.scans, precision, checks);
 		const recheck = i.recheck;
 		const [verified, rechecked] = aiOn
 			? await settleAll([
 					memo("verify", () => verifyStage(runtime, p, pr, claims, context)),
 					readers && recheck
 						? memo("recheck", () =>
-								recheck([...(ocr?.findings ?? []), ...(checks.findings ?? []), ...(hunted?.findings ?? [])]),
+								recheck([...(precision?.findings ?? []), ...(checks.findings ?? []), ...(hunted?.findings ?? [])]),
 							)
 						: Promise.resolve(null),
 				])
 			: ([null, null] as const);
-		const fw: FunnelWork = { verify: verified, hunt: hunted };
+		const fw: FunnelWork = { verify: verified, hunt: hunted, precision };
 		const nonSecurity = i.scans
 			.filter((sc) => !sc.security)
 			.flatMap((sc) => sc.findings)
 			.filter((f) => f.meta?.preexisting !== true);
 		const pool = aiOn
-			? finalizeFunnel([...(ocr?.findings ?? []), ...checks.findings, ...design.findings, ...nonSecurity], fw)
+			? finalizeFunnel([...(precision?.findings ?? []), ...checks.findings, ...design.findings, ...nonSecurity], fw)
 			: [];
 
 		// stage 3 in parallel: consolidation, the branch overview
@@ -187,29 +191,36 @@ export async function runStages(runtime: AnyRuntime, i: StagesInput, context: Co
 		]);
 		if (consolidated) fw.consolidate = consolidated;
 
-		const ocrModelId = s.roles.ocr.chain[0]?.modelId;
 		const ai: AiOutcome = refused
-			? { ...funnelOutcome(null, fw, ocrModelId), status: "skipped" as const, detail: TOO_LARGE }
-			: { ...funnelOutcome(ocr, fw, ocrModelId), findings: [...(ocr?.findings ?? [])] };
-		// every model stage that ran, so the review's cost line is its whole bill (OCR's dollars are in funnelOutcome)
+			? { ...funnelOutcome(null, fw), status: "skipped" as const, detail: TOO_LARGE }
+			: { ...funnelOutcome(precision, fw), findings: [...(precision?.findings ?? [])] };
 		for (const extra of [rechecked, described, consolidated, design]) {
 			if (!extra) continue;
 			ai.tokens += extra.tokens ?? 0;
-			ai.usd += extra.usd ?? 0;
 		}
+		ai.usd = 0;
+
+		const stageStateOf = (enabled: boolean, outcome: PrecisionOutcome | HuntOutcome | null) =>
+			!aiOn
+				? ({ kind: "off", why: "AI off" } as const)
+				: refused
+					? ({ kind: "skipped", why: "too large" } as const)
+					: !enabled
+						? ({ kind: "off", why: "not configured as stage1" } as const)
+						: !outcome || outcome.status === "skipped"
+							? ({ kind: "skipped", why: outcome?.detail ?? "nothing to read" } as const)
+							: ({ kind: "ran" } as const);
 
 		const coverage = planCoverage({
 			plan: p.plan,
 			aiOn,
 			refused,
+			precision: {
+				state: stageStateOf(runPrecision, precision),
+				...(precision?.unitReads ? { reads: precision.unitReads } : {}),
+			},
 			hunt: {
-				state: !aiOn
-					? { kind: "off", why: "AI off" }
-					: refused
-						? { kind: "skipped", why: "too large" }
-						: !hunted || hunted.status === "skipped"
-							? { kind: "skipped", why: hunted?.detail ?? "nothing to read" }
-							: { kind: "ran" },
+				state: stageStateOf(runHunt, hunted),
 				...(hunted?.unitReads ? { reads: hunted.unitReads } : {}),
 			},
 			design: {
@@ -231,7 +242,6 @@ export async function runStages(runtime: AnyRuntime, i: StagesInput, context: Co
 					...(checks.scanned?.[origin] ? { scanned: checks.scanned[origin] } : {}),
 				}),
 			),
-			ocr,
 		});
 
 		const reasons: string[] = [];
@@ -243,8 +253,7 @@ export async function runStages(runtime: AnyRuntime, i: StagesInput, context: Co
 				if (g.stage === "design review") continue;
 				reasons.push(`${g.stage} missed ${g.paths.length} file(s)`);
 			}
-			if (verified?.status === "failed" || verified?.status === "partial")
-				reasons.push(`Opus verifier ${verified.status}`);
+			if (verified?.status === "failed" || verified?.status === "partial") reasons.push(`Verifier ${verified.status}`);
 			if (coverage.unread.length > 0) reasons.push(`${coverage.unread.length} file(s) not read by AI`);
 		}
 		const aiCoverage = { full: reasons.length === 0, reasons: [...new Set(reasons)] };
@@ -253,6 +262,7 @@ export async function runStages(runtime: AnyRuntime, i: StagesInput, context: Co
 			ai,
 			checks,
 			design,
+			precision,
 			hunted,
 			funnel: fw,
 			recheck: rechecked,
@@ -260,7 +270,6 @@ export async function runStages(runtime: AnyRuntime, i: StagesInput, context: Co
 			coverage,
 			aiCoverage,
 			size,
-			...(ocr?.preview ? { ocrPreview: ocr.preview } : {}),
 		};
 	} finally {
 		unlimitTask(runtime.taskId);

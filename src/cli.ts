@@ -1,25 +1,23 @@
 /**
- * bumblebee CLI. Talks to the running server over unix sockets (admin/login) or HTTP (Atlas MCP/sync), never opening
- * the server's SQLite storage. `review` runs a local review in this process (src/local/review.ts), on in-memory
- * storage and the local data dir; `login` and `refresh-osv` run here too when no server is listening.
+ * bumblebee CLI. Talks to the running server over unix socket (admin) or HTTP (Atlas MCP/sync), never opening
+ * the server's SQLite storage. `review`, `status`, `index`, and `refresh-osv` also work locally when no server
+ * is running.
  *
  *   bumblebee review [--base <ref>] [--head <ref>] [--repo <path>] [--no-ai] [--force] [--wait]
  *                    [--format text|md|json] [--out <file>]
+ *   bumblebee index [path] [--ref <ref>]
  *   bumblebee status
  *   bumblebee refresh-osv
  *   bumblebee reconcile
- *   bumblebee login <provider>
  *   bumblebee atlas <validate|push|pull|list|show|refresh|log|revert>
  */
 import "./cli-preamble.ts";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface } from "node:readline/promises";
-import { loginDirect, type LoginEvent, type LoginPrompt, runLogin } from "./admin/login.ts";
 import { callAdmin } from "./admin/socket.ts";
 import { readLocalBundle, writeLocalBundle } from "./atlas/bundle.ts";
 import { AtlasBundleSchema, type JournalEntry, toAtlasBundle } from "./atlas/schema.ts";
-import { ADMIN_DEFAULTS, LOGIN_PROVIDERS } from "./config/constants.ts";
+import { ADMIN_DEFAULTS } from "./config/constants.ts";
 import { cliAtlasHeaders, cliAtlasUrl, cliPaths, loadLocalConfig } from "./config/env.ts";
 import { errorMessage, isRecord } from "./core/errors.ts";
 import { redactSecrets } from "./core/redact.ts";
@@ -348,11 +346,109 @@ async function runReviewCommand(list: readonly string[]): Promise<void> {
 	}
 }
 
+async function runIndexCommand(list: readonly string[]): Promise<void> {
+	const refPick = takeFlag(list, "--ref");
+	const ref = refPick.value ?? "HEAD";
+	const repoPath = refPick.rest[0] ?? ".";
+	const config = loadLocalConfig();
+	if (!config.embed.apiKey) {
+		throw new Error("GEMINI_API_KEY (or GOOGLE_API_KEY) is required to build the Gemini embedding index");
+	}
+	const { git, Workspace } = await import("./git/workspace.ts");
+	const { localCommit, localRepoId } = await import("./review/pipeline.ts");
+	const { buildSnapshot } = await import("./index/embed.ts");
+
+	const top = (await git(repoPath, ["rev-parse", "--show-toplevel"]).catch(() => "")).trim();
+	if (!top) throw new Error(`${repoPath} is not inside a git repository`);
+	const realTop = realpathSync(top);
+	const sha = await localCommit(realTop, ref, "ref");
+	const repoId = localRepoId(realTop);
+
+	for (const dir of [config.paths.mirrors, config.paths.worktrees, config.paths.index]) {
+		mkdirSync(dir, { recursive: true });
+	}
+	const workspace = new Workspace(config.paths.mirrors, config.paths.worktrees);
+	const mirror = await workspace.fetch(repoId, realTop, undefined, [
+		"+HEAD:refs/bb/local/fetched/HEAD",
+		"+refs/heads/*:refs/bb/local/fetched/heads/*",
+		"+refs/remotes/*:refs/bb/local/fetched/remotes/*",
+	]);
+	const repoDir = join(config.paths.index, repoId.replace("/", "__"));
+	const r = await buildSnapshot(mirror, sha, repoDir, {
+		cacheDir: join(config.paths.index, "cache"),
+		config: config.embed,
+	});
+	console.log(
+		JSON.stringify(
+			{
+				repo: repoId,
+				ref,
+				sha: sha.slice(0, 12),
+				model: config.embed.model,
+				dims: config.embed.dims,
+				...r,
+			},
+			null,
+			2,
+		),
+	);
+}
+
+async function localStatus() {
+	const config = loadLocalConfig();
+	const { loadHarnessesConfig, poolCapsFromConfig } = await import("./harnesses/config.ts");
+	const { HarnessRunner } = await import("./harnesses/runner.ts");
+	const { Admission } = await import("./models/admission.ts");
+	const { osvDbStatus } = await import("./scanners/registry.ts");
+
+	const harnessesConfig = loadHarnessesConfig(config.harnesses.configPath);
+	const admission = new Admission({
+		caps: poolCapsFromConfig(harnessesConfig),
+		geminiDailyCalls: config.embed.dailyCalls,
+	});
+	const runner = new HarnessRunner(harnessesConfig, admission);
+	const readiness = await runner.checkReadiness(undefined, config.toolsDir);
+	return {
+		mode: "local",
+		harnessesConfig: harnessesConfig.sourcePath ?? "defaults",
+		harnesses: readiness.map((r) => ({
+			kind: r.harness,
+			pool: harnessesConfig.harnesses[r.harness].pool,
+			concurrency: harnessesConfig.harnesses[r.harness].concurrency,
+			ready: r.status.ok,
+			...(r.status.ok ? {} : { detail: r.status.what, fix: r.status.fix }),
+		})),
+		roles: Object.fromEntries(
+			Object.entries(harnessesConfig.roles).map(([role, cfg]) => [
+				role,
+				{
+					harness: cfg.harness,
+					...(cfg.model ? { model: cfg.model } : {}),
+					effort: cfg.effort,
+					...(cfg.stage1 ? { stage1: true } : {}),
+				},
+			]),
+		),
+		keys: {
+			gemini: Boolean(config.embed.apiKey),
+		},
+		osvDb: osvDbStatus(config.paths.osvDb),
+	};
+}
+
 async function main(): Promise<void> {
 	const sockets = cliPaths();
 	switch (command) {
 		case "status": {
-			console.log(JSON.stringify(await callAdmin(sockets.adminSocket, "status"), null, 2));
+			if (existsSync(sockets.adminSocket)) {
+				console.log(JSON.stringify(await callAdmin(sockets.adminSocket, "status"), null, 2));
+			} else {
+				console.log(JSON.stringify(await localStatus(), null, 2));
+			}
+			return;
+		}
+		case "index": {
+			await runIndexCommand(args);
 			return;
 		}
 		case "refresh-osv": {
@@ -391,63 +487,16 @@ async function main(): Promise<void> {
 			process.exitCode = r.failed.length > 0 ? 1 : 0;
 			return;
 		}
-		case "login": {
-			const provider = args[0];
-			if (!provider) throw new Error("usage: bumblebee login <provider>   (e.g. openai-codex)");
-			const rl = createInterface({ input: process.stdin, output: process.stdout });
-			const io = {
-				print: (e: LoginEvent) => {
-					switch (e.type) {
-						case "auth_url":
-							console.log(`\nOpen this URL to sign in:\n  ${e.url}\n${e.instructions ?? ""}`);
-							break;
-						case "device_code":
-							console.log(`\nGo to ${e.verificationUri} and enter code: ${e.userCode}\n`);
-							break;
-						case "message":
-							console.log(e.text);
-							break;
-					}
-				},
-				ask: async (p: LoginPrompt) => {
-					if (p.type === "select") {
-						for (const [i, o] of p.options.entries()) console.log(`  ${i + 1}. ${o.label}`);
-						const n = Number(await rl.question(`${p.message} [1-${p.options.length}]: `));
-						const chosen = p.options[n - 1] ?? p.options[0];
-						return chosen?.id ?? "";
-					}
-					return rl.question(`${p.message} `);
-				},
-			};
-			try {
-				if (existsSync(sockets.loginSocket)) await runLogin(sockets.loginSocket, provider, io);
-				else {
-					// no server here: log in for local reviews (the local data dir's credential store)
-					const known = LOGIN_PROVIDERS.find((x) => x === provider);
-					if (!known) throw new Error(`login not supported for ${provider} (try: ${LOGIN_PROVIDERS.join(", ")})`);
-					const { createBumblebeeModels } = await import("./models/index.ts");
-					const config = loadLocalConfig();
-					const { mkdirSync } = await import("node:fs");
-					mkdirSync(config.paths.auth, { recursive: true, mode: 0o700 });
-					console.error(`no server running; logging in for local reviews (${config.paths.credentials})`);
-					await loginDirect(await createBumblebeeModels(config), known, io);
-				}
-				console.log(`✓ logged in to ${provider}`);
-			} finally {
-				rl.close();
-			}
-			return;
-		}
 		case "atlas": {
 			await runAtlasCommand(args);
 			return;
 		}
 		case undefined:
-			console.log("usage: bumblebee <review|status|refresh-osv|reconcile|login <provider>|atlas ...>");
+			console.log("usage: bumblebee <review|index|status|refresh-osv|reconcile|atlas ...>");
 			process.exitCode = 0;
 			return;
 		default:
-			console.log("usage: bumblebee <review|status|refresh-osv|reconcile|login <provider>|atlas ...>");
+			console.log("usage: bumblebee <review|index|status|refresh-osv|reconcile|atlas ...>");
 			process.exitCode = 1;
 	}
 }

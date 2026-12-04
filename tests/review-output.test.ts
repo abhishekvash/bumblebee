@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { parseSubagentDone } from "../src/agents/subagent.ts";
 import { extLabel } from "../src/core/files.ts";
 import type { Finding } from "../src/core/finding.ts";
 import type { LedgerEntry } from "../src/durable/docs.ts";
 import { AnchorMap } from "../src/github/diff.ts";
 import { humanLog, progressLine } from "../src/local/progress-view.ts";
-import { fileKinds } from "../src/local/review.ts";
 import { aggregate } from "../src/review/aggregate.ts";
 import { countsTowardMerge, scoreConfidence } from "../src/review/confidence.ts";
 import { planCoverage } from "../src/review/coverage.ts";
@@ -180,31 +178,13 @@ describe("hunter batches", () => {
 			hunt: { state: { kind: "ran" }, reads: { 0: { failed: "src, batch 2 of 2: turn_limit", unread: ["c.ts"] } } },
 			design: { state: { kind: "off", why: "" } },
 			checks: [],
-			ocr: null,
 		});
 		assert.deepEqual(cov.reread["ai:hunt"], ["a.ts", "b.ts"]);
-		assert.deepEqual(cov.gaps.find((g) => g.stage === "Opus hunter")?.paths, ["c.ts"]);
+		assert.deepEqual(cov.gaps.find((g) => g.stage === "Hunter")?.paths, ["c.ts"]);
 	});
 });
 
 describe("what the report says about files", () => {
-	it("splits the changed files the way OCR sees them, so its count adds up", () => {
-		const preview = {
-			"a.ts": { willReview: true },
-			"b.ts": { willReview: true },
-			"art/1.webp": { willReview: false, reason: "binary" },
-			"art/2.webp": { willReview: false, reason: "binary" },
-			"prompts/x.txt": { willReview: false, reason: "unsupported_ext" },
-			"gone.ts": { willReview: false, reason: "deleted" },
-		};
-		assert.deepEqual(fileKinds(Object.keys(preview), preview), [
-			{ label: "read by OCR", count: 2 },
-			{ label: "images", count: 2 },
-			{ label: ".txt", count: 1 },
-			{ label: "deleted", count: 1 },
-		]);
-	});
-
 	it("names what an owner's files change, and counts the rest by kind and place", () => {
 		const topics = reviewTopics(
 			["src/about/Bio.tsx", "src/about/Links.tsx", "public/art/1.webp", "public/art/2.webp", "src/hero/Avatar.tsx"],
@@ -292,23 +272,6 @@ describe("small things a person reads", () => {
 			msg: "subagent unanswered",
 		});
 		assert.equal(humanLog(key), "⚠ verify conversation ran out of turns\n");
-	});
-
-	it("bills nothing for a stored result of a subscription's conversation", () => {
-		const stored = (provider: string) => ({
-			status: "done",
-			findings: [],
-			model: { provider, modelId: "m" },
-			fallback: false,
-			usage: { tokens: 10, usd: 2.5 },
-			reported: true,
-			notes: [],
-			calls: 1,
-			reads: [],
-			conversationId: 1,
-		});
-		assert.equal(parseSubagentDone(stored("claude-code"))?.usage.usd, 0);
-		assert.equal(parseSubagentDone(stored("anthropic"))?.usage.usd, 2.5);
 	});
 });
 

@@ -16,11 +16,11 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 
-export type StageName = "ocr" | "checks" | "design" | "hunt" | "verify" | "recheck" | "consolidate" | "describe";
+export type StageName = "precision" | "checks" | "design" | "hunt" | "verify" | "recheck" | "consolidate" | "describe";
 /** The funnel's three steps: find (stage 1), check (stage 2), merge (stage 3). */
 export type StepNo = 1 | 2 | 3;
 export const STEP_OF: Record<StageName, StepNo> = {
-	ocr: 1,
+	precision: 1,
 	checks: 1,
 	design: 1,
 	hunt: 1,

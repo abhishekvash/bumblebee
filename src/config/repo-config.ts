@@ -1,7 +1,7 @@
 /**
  * Per-repo configuration, always read from the PR's BASE/default commit, so a PR can't weaken its own review:
  *   .bumblebee/config.yml, .bumblebee/review.md, .bumblebee/learnings.md, .bumblebee/checks/*.md (+ their rule files),
- *   .opencodereview/rule.json, and scanner config/ignore files.
+ *   and scanner config/ignore files.
  */
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
@@ -33,7 +33,6 @@ const SCANNER_FILES = [
 /** Sensitive policy/config paths always surfaced in "Needs human review" (cannot be removed by repo config). */
 export const BUILTIN_POLICY_PATHS: readonly string[] = [
 	".bumblebee/**",
-	".opencodereview/**",
 	".github/workflows/**",
 	".github/actions/**",
 	"CODEOWNERS",
@@ -167,7 +166,6 @@ export type BaseConfig = {
 	readonly reviewMd?: string;
 	readonly learningsMd?: string;
 	readonly checks: CheckDef[];
-	readonly ocrRuleJson?: string;
 	readonly codeowners?: string;
 	/** Scanner config files from base, by repo path (e.g. ".gitleaks.toml"). */
 	readonly scannerFiles: Record<string, string>;
@@ -278,7 +276,6 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 	}
 	const reviewMd = await read(".bumblebee/review.md");
 	const learningsMd = await read(".bumblebee/learnings.md");
-	const ocrRuleJson = await showFile(mirror, baseSha, ".opencodereview/rule.json");
 	const codeowners =
 		(await read(".github/CODEOWNERS")) ?? (await read("CODEOWNERS")) ?? (await read("docs/CODEOWNERS"));
 	return {
@@ -287,7 +284,6 @@ export async function loadBaseConfig(mirror: string, baseSha: string): Promise<B
 		...(reviewMd !== undefined ? { reviewMd } : {}),
 		...(learningsMd !== undefined ? { learningsMd } : {}),
 		checks,
-		...(ocrRuleJson !== undefined ? { ocrRuleJson } : {}),
 		...(codeowners !== undefined ? { codeowners } : {}),
 		scannerFiles,
 	};
@@ -362,26 +358,3 @@ export function globToRegExp(glob: string): RegExp {
 }
 
 export const matchesAny = (path: string, globs: readonly string[]) => globs.some((g) => globToRegExp(g).test(path));
-
-/**
- * `{a,b}` alternatives as separate globs (every brace group, not nested), for tools without brace support: OCR's
- * `--exclude` takes a comma-separated list and no braces, so `{a/**,b/**}` would reach it as two broken patterns.
- */
-export function expandBraces(glob: string): string[] {
-	const open = glob.indexOf("{");
-	const close = open < 0 ? -1 : glob.indexOf("}", open);
-	if (close < 0) return [glob];
-	const pre = glob.slice(0, open);
-	const alts = glob.slice(open + 1, close);
-	const post = glob.slice(close + 1);
-	return alts.split(",").flatMap((alt) => expandBraces(`${pre}${alt}${post}`));
-}
-
-/**
- * The repo's `exclude` for OCR's `--exclude`: braces expanded; a glob that still holds a comma (a literal comma in a
- * name) can't be expressed there and is left out, and OCR's output is filtered with `matchesAny` afterwards.
- */
-export function ocrExcludeArg(exclude: readonly string[]): string[] {
-	const globs = exclude.flatMap(expandBraces).filter((g) => g && !g.includes(","));
-	return globs.length ? ["--exclude", globs.join(",")] : [];
-}

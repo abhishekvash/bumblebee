@@ -11,12 +11,14 @@ import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { z } from "zod";
 import { untrusted } from "../agents/prompts.ts";
-import { pool, runSubagent } from "../agents/subagent.ts";
+import { ReportedFindingSchema } from "../agents/tools.ts";
 import { PIPELINE_DEFAULTS } from "../config/constants.ts";
 import { type CheckDef, matchesAny } from "../config/repo-config.ts";
+import { pool } from "../core/async.ts";
 import type { Finding } from "../core/finding.ts";
 import { must } from "../core/must.ts";
 import type { AnyRuntime } from "../durable/util.ts";
+import { services } from "../runtime.ts";
 import { exportBase, regularFiles } from "../scanners/export.ts";
 import { POLICIES } from "../scanners/policy.ts";
 import { exec } from "../scanners/types.ts";
@@ -63,6 +65,10 @@ export type CheckState = {
 	skippedFiles: number;
 	unplacedHits: number;
 };
+
+const CheckFindingsSchema = z.object({
+	findings: z.array(ReportedFindingSchema).default([]),
+});
 
 const SgMatchSchema = z.object({
 	file: z.string(),
@@ -318,20 +324,23 @@ export async function runChecks(
 				st.jobs.length > 1
 					? `\n\nThis check's input is too large for one prompt, so it runs in ${st.jobs.length} parts; this is part ${j + 1}. Examine all of it.`
 					: "";
-			const tier = check.model === "deep" ? ("main" as const) : ("check" as const);
+			const role = check.model === "deep" ? ("check_deep" as const) : ("check" as const);
 			const instructions = checkInstructions(check);
 			const input =
 				reviewerInput({ title: a.title, body: a.body, files: job.paths, diff: job.diff }) + hitNote + partNote;
-			const r = await runSubagent(
+			const allowed = new Set(st.files);
+			const r = await services().harnesses.run(
 				runtime,
 				{
 					// keyed by everything the conversation reads: a rerun that built different jobs never gets this answer
-					key: `check-${check.name}-${createHash("sha256").update(`${tier}\0${instructions}\0${input}`).digest("hex").slice(0, 16)}`,
-					tier,
+					key: `check-${check.name}-${createHash("sha256").update(`${role}\0${instructions}\0${input}`).digest("hex").slice(0, 16)}`,
+					role,
 					instructions,
 					input,
 					worktree: a.worktree,
-					allowedPaths: new Set(st.files),
+					schema: CheckFindingsSchema,
+					allowedPaths: allowed,
+					found: (data) => data.findings.filter((f) => allowed.has(f.path)).length,
 					maxTurns: 20,
 				},
 				context,
@@ -339,21 +348,23 @@ export async function runChecks(
 			job.result =
 				r.status === "done"
 					? {
-							tokens: r.usage.tokens,
-							usd: r.usage.usd,
-							findings: r.findings.map((f): Finding => ({
-								origin: { kind: "check", check: check.name, deterministic: false },
-								rule: check.name,
-								path: f.path,
-								startLine: f.startLine,
-								endLine: f.endLine,
-								severity: check.severity,
-								category: "check",
-								title: f.title,
-								body: f.body,
-								...(f.suggestion ? { suggestion: f.suggestion } : {}),
-								blocking: false,
-							})),
+							tokens: r.tokens,
+							usd: 0,
+							findings: r.data.findings
+								.filter((f) => allowed.has(f.path) && f.startLine >= 1 && f.endLine >= f.startLine)
+								.map((f): Finding => ({
+									origin: { kind: "check", check: check.name, deterministic: false },
+									rule: check.name,
+									path: f.path,
+									startLine: f.startLine,
+									endLine: f.endLine,
+									severity: check.severity,
+									category: "check",
+									title: f.title,
+									body: f.body,
+									...(f.suggestion ? { suggestion: f.suggestion } : {}),
+									blocking: false,
+								})),
 						}
 					: { failed: st.jobs.length > 1 ? `part ${j + 1}/${st.jobs.length}: ${r.detail}` : r.detail };
 		};

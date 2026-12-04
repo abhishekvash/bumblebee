@@ -1,235 +1,50 @@
 /**
  * The review funnel:
- *   stage 1, in parallel: scanners (scan phase), native OCR review (Sol), focused checks, design review, and the
- *            Opus hunter (independent, blind to OCR);
- *   stage 2: the Opus verifier checks OCR, check and linter claims against the code (facts, quotes, reach × impact).
+ *   stage 1, in parallel: scanners (scan phase), precision reviewer, independent blind hunter, focused checks,
+ *            and design review;
+ *   stage 2: the verifier checks precision, focused-check and advisory-linter claims against the code
+ *            (facts, quotes, reach × impact);
+ *   stage 3: the consolidator merges cross-reviewer duplicates and selects inline vs. summary placement.
  * Placement: confirmed at or above minSeverity → inline; confirmed below it or unverified → the summary's review list;
  * refuted with checked quotes → filtered, listed with the quote. Security and blocking findings bypass stage 2.
  */
 import type { Context } from "@earendil-works/chord/context";
-import { calculateCost } from "@earendil-works/pi-ai/models";
-import type { JsonObject } from "@earendil-works/pi-durable";
-import { MODEL_DEFAULTS, PIPELINE_DEFAULTS } from "../config/constants.ts";
-import { matchesAny } from "../config/repo-config.ts";
-import { errorMessage } from "../core/errors.ts";
 import { type Finding, fingerprint, isDeterministic, SEVERITY_RANK, type Severity } from "../core/finding.ts";
 import { must } from "../core/must.ts";
-import { carriedOcr } from "../durable/carry.ts";
 import type { AnyRuntime } from "../durable/util.ts";
 import { commitMessages, prDiff } from "../git/workspace.ts";
 import { AnchorMap } from "../github/diff.ts";
 import { graphFor } from "../index/imports.ts";
-import { RetryLater } from "../models/admission.ts";
-import { DEFAULT_ROLES } from "../models/index.ts";
 import { services } from "../runtime.ts";
-import { binResolver } from "../scanners/registry.ts";
 import type { ScanResult } from "../scanners/types.ts";
 import type { ChecksOutcome } from "./checks.ts";
 import { applyConsolidation, type ConsolidateOutcome, consolidate } from "./consolidate.ts";
-import { type HuntOutcome, type HuntUnit, hunt } from "./hunt.ts";
+import { type HuntOutcome, hunt } from "./hunt.ts";
 import { interfaceSlices } from "./interfaces.ts";
-import {
-	ocrFilesDone,
-	type OcrEnvOptions,
-	ocrMode,
-	type OcrPreview,
-	type OcrReviewOutcome,
-	ocrPreview,
-	ocrReview,
-	ocrUsage,
-} from "./ocr-review.ts";
 import type { AiOutcome, Prepared } from "./pipeline.ts";
-import { scratchFor } from "./pipeline.ts";
 import { unitDiff } from "./plan.ts";
-import { progressCached, progressFiles, progressJob } from "./progress.ts";
+import { type PrecisionOutcome, precisionReview } from "./precision.ts";
 import { type FunnelRow, type FunnelSummary, sourceLabel } from "./render.ts";
+import type { Stage1Unit } from "./stage1-runner.ts";
 import { type VerifyOutcome, verifyClaims } from "./verify.ts";
 
 export type FunnelWork = {
 	verify: VerifyOutcome | null;
 	hunt: HuntOutcome | null;
+	precision?: PrecisionOutcome | null;
 	consolidate?: ConsolidateOutcome | null;
 };
 
 const diffFor = (p: Prepared) => (paths: readonly string[]) => prDiff(p.mirror, p.deltaFrom, p.headSha, paths);
 
-/**
- * OCR's task budget: 30 min plus 3 per unit, at most 180 (plan §3.6; big4's measured OCR stage took 26 min).
- * `override` (from BB_OCR_TIMEOUT_MIN) overrides it; 0 means unlimited.
- */
-export function ocrTimeoutMin(units: number, override?: number): number {
-	if (override !== undefined) return override;
-	return Math.min(
-		PIPELINE_DEFAULTS.ocrMaxTimeoutMin,
-		Math.max(
-			PIPELINE_DEFAULTS.ocrBaseTimeoutMin,
-			PIPELINE_DEFAULTS.ocrBaseTimeoutMin + PIPELINE_DEFAULTS.ocrPerUnitTimeoutMin * units,
-		),
-	);
-}
+export type Stage1Prep = {
+	units: Stage1Unit[];
+	areas: { name: string; paths: string[] }[];
+	slicesCut: number;
+};
 
-/** Where a task keeps OCR's result for `p`'s delta. */
-export const ocrMemoKey = (p: Prepared) => `ocr:${p.deltaFrom.slice(0, 12)}..${p.headSha.slice(0, 12)}`;
-
-/**
- * Native OCR review of the delta. Memoized per task, so a rerun after a crash doesn't pay for it twice.
- * A usage limit stops the stage with `RetryLater` (the caller decides: wait, or stop and come back) unless
- * `acceptPartial` is set (the review's last try): then it goes on with what OCR produced, marked as such.
- */
-export async function ocrStage(
-	runtime: AnyRuntime,
-	p: Prepared,
-	context: Context,
-	opts: { acceptPartial?: boolean } = {},
-): Promise<OcrReviewOutcome> {
-	const s = services();
-	const ocrEnvOpts: OcrEnvOptions = {
-		...(s.config.pipeline.ocrHome ? { home: s.config.pipeline.ocrHome } : {}),
-		...(s.config.pipeline.ocrApiKey ? { apiKey: s.config.pipeline.ocrApiKey } : {}),
-		extraHeaders: s.config.pipeline.ocrExtraHeaders,
-	};
-	// the tools dir first (a pinned or stub binary), then PATH
-	const ocrBin = binResolver(s.scanners.toolsDir)("ocr");
-	const key = ocrMemoKey(p);
-	// OCR is told to skip excluded paths; a comment on one anyway is dropped (stored results stay raw)
-	const exclude = p.base.config.exclude;
-	const kept = (r: OcrReviewOutcome): OcrReviewOutcome =>
-		exclude.length ? { ...r, findings: r.findings.filter((f) => !matchesAny(f.path, exclude)) } : r;
-	// the preview (no LLM) says which files OCR will review and why it excludes the rest: the expected set for coverage
-	const previewKey = `ocr-preview:${p.deltaFrom.slice(0, 12)}..${p.headSha.slice(0, 12)}`;
-	let preview = (await runtime.memo<{ files: OcrPreview }>(previewKey, context))?.files;
-	let previewError: string | undefined;
-	if (!preview)
-		try {
-			preview = await ocrPreview({
-				bin: ocrBin,
-				...(s.roles.ocr.chain[0] ? { model: s.roles.ocr.chain[0].modelId } : {}),
-				worktree: p.worktree,
-				from: p.deltaFrom,
-				to: p.headSha,
-				...(p.base.ocrRuleJson !== undefined ? { baseRuleJson: p.base.ocrRuleJson } : {}),
-				exclude: p.base.config.exclude,
-				scratch: scratchFor(p.worktree, "ocr"),
-				ocrEnv: ocrEnvOpts,
-				signal: runtime.signal,
-			});
-			await runtime.memo(previewKey, { files: preview }, context);
-		} catch (e) {
-			if (runtime.signal?.aborted) throw e;
-			previewError = errorMessage(e).slice(0, 200);
-		}
-	const withPreview = (r: OcrReviewOutcome): OcrReviewOutcome => ({
-		...r,
-		...(preview ? { preview } : {}),
-		...(previewError ? { previewError } : {}),
-	});
-	const job = progressJob("ocr");
-	// a result stored before cost meant "billed" priced the ChatGPT login's calls too
-	const billedOnly = (r: OcrReviewOutcome): OcrReviewOutcome =>
-		ocrMode(ocrEnvOpts) === "api" || !r.usd ? r : { ...r, usd: 0 };
-	const reused = (r0: OcrReviewOutcome, source: "replayed" | "carried") => {
-		const r = billedOnly(r0);
-		progressCached();
-		job.settle(r.status === "failed" ? "failed" : "done", { source, findings: r.findings.length });
-		return r;
-	};
-	const memo = (await runtime.memo(key, context)) as OcrReviewOutcome | undefined;
-	if (memo) return reused(kept(withPreview(memo)), "replayed");
-	// OCR's result from the rate-limited review this one replaces (src/durable/carry.ts)
-	const carried = carriedOcr(runtime.taskId);
-	if (carried) {
-		await runtime.memo(key, carried, context);
-		return reused(kept(withPreview(carried as unknown as OcrReviewOutcome)), "carried");
-	}
-	const ocrPrimary = must(s.roles.ocr.chain[0], "ocr role chain is empty");
-	// live progress: OCR reports nothing until it ends, but its session list counts finished files
-	job.running();
-	const expected = preview ? Object.values(preview).filter((f) => f.willReview).length : undefined;
-	const poll = setInterval(() => {
-		void ocrFilesDone(ocrBin, p.worktree, p.deltaFrom, p.headSha, ocrPrimary.modelId, runtime.signal, ocrEnvOpts)
-			.then((n) => {
-				if (n !== undefined) progressFiles(expected ? Math.min(n, expected) : n, expected);
-			})
-			.catch(() => undefined);
-	}, 20_000);
-	poll.unref();
-	const startedAt = Date.now();
-	const r = await ocrReview({
-		bin: ocrBin,
-		worktree: p.worktree,
-		from: p.deltaFrom,
-		to: p.headSha,
-		model: ocrPrimary.modelId,
-		effort: s.roles.ocr.thinking,
-		concurrency: s.config.pipeline.ocrConcurrency,
-		timeoutMin: ocrTimeoutMin(p.plan.units.filter((u) => !u.aux).length, s.config.pipeline.ocrTimeoutMin),
-		ocrEnv: ocrEnvOpts,
-		...(p.base.ocrRuleJson !== undefined ? { baseRuleJson: p.base.ocrRuleJson } : {}),
-		exclude: p.base.config.exclude,
-		scratch: scratchFor(p.worktree, "ocr"),
-		...(p.base.config.background ? { background: p.base.config.background } : {}),
-		signal: runtime.signal,
-	}).finally(() => clearInterval(poll));
-	// OCR's calls at list price when they are billed (API mode), like every other stage's; on the ChatGPT login they
-	// cost nothing per call
-	const usage =
-		ocrMode(ocrEnvOpts) === "api"
-			? await ocrUsage(ocrBin, p.worktree, p.deltaFrom, p.headSha, startedAt, ocrEnvOpts).catch(() => undefined)
-			: undefined;
-	const priced = usage && s.models.getModel(ocrPrimary.provider, ocrPrimary.modelId);
-	if (usage && priced)
-		r.usd = calculateCost(priced, {
-			input: usage.input,
-			output: usage.output,
-			cacheRead: usage.cacheRead,
-			cacheWrite: 0,
-			totalTokens: usage.input + usage.cacheRead + usage.output,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		}).total;
-	if (!r.quota || opts.acceptPartial)
-		job.settle(r.status === "failed" ? "failed" : "done", { findings: r.findings.length });
-	// usage limit: stop and come back (a rerun resumes OCR's session) instead of trusting a partial pass. OCR gives no
-	// reset time, so the retry time is a guess
-	if (r.quota && !opts.acceptPartial)
-		throw new RetryLater(Date.now() + PIPELINE_DEFAULTS.ocrQuotaWaitMs, r.detail ?? "OCR usage limit reached", {
-			model: `ocr/${ocrPrimary.modelId}`,
-			estimated: true,
-		});
-	// pilot logging: the envelope's keys and coverage counts confirm OCR's output shape (no comment text)
-	s.log.info(
-		{
-			repo: p.repo,
-			ocr: {
-				keys: r.envelopeKeys,
-				terminal: r.manifest?.terminal,
-				counts: r.manifest
-					? {
-							selected: r.manifest.selected.length,
-							completed: r.manifest.completed.length,
-							reused: r.manifest.reused.length,
-							failed: r.manifest.failed.length,
-							waived: r.manifest.waived.length,
-							excluded: r.manifest.excluded?.length ?? null,
-						}
-					: null,
-				preview: preview ? Object.keys(preview).length : previewError,
-			},
-		},
-		"ocr envelope",
-	);
-	// a result cut short by a momentary rate limit isn't kept (nor handed to another run): the session resumes cheaply
-	if (r.status !== "failed" && !r.quota && !r.throttledOut)
-		await runtime.memo(key, JSON.parse(JSON.stringify(r)) as JsonObject, context);
-	return kept(withPreview(r));
-}
-
-/** The hunter over the plan's code units: one conversation per unit, each with its interface slice. */
-export async function huntStage(
-	runtime: AnyRuntime,
-	p: Prepared,
-	pr: { title: string; body: string },
-	context: Context,
-) {
+/** Prepare the plan's code units and cross-unit interface slices once, shared by `precisionStage` and `huntStage`. */
+export async function prepareStage1Units(p: Prepared): Promise<Stage1Prep> {
 	const plan = p.plan;
 	const codeAreas = plan.areas.map((x, k) => ({ x, k })).filter(({ x }) => !x.aux);
 	const areaIndex = new Map(codeAreas.map(({ k }, i) => [k, i]));
@@ -253,7 +68,7 @@ export async function huntStage(
 			}
 		}
 	}
-	const units: HuntUnit[] = plan.units.flatMap((u, index) => {
+	const units: Stage1Unit[] = plan.units.flatMap((u, index) => {
 		const area = areaIndex.get(u.area);
 		if (u.aux || area === undefined) return [];
 		const slice = slices.get(index);
@@ -270,28 +85,72 @@ export async function huntStage(
 			},
 		];
 	});
+	return {
+		units,
+		areas: codeAreas.map(({ x }) => ({ name: x.name, paths: x.paths })),
+		slicesCut,
+	};
+}
+
+/** Primary Stage-1 precision reviewer over the plan's code units. */
+export async function precisionStage(
+	runtime: AnyRuntime,
+	p: Prepared,
+	pr: { title: string; body: string },
+	context: Context,
+	prep?: Stage1Prep,
+): Promise<PrecisionOutcome> {
+	const stage1 = prep ?? (await prepareStage1Units(p));
+	return precisionReview(
+		runtime,
+		{
+			units: stage1.units,
+			areas: stage1.areas,
+			commits: () => commitMessages(p.mirror, p.deltaFrom, p.headSha),
+			title: pr.title,
+			body: pr.body,
+			worktree: p.worktree,
+			...(p.base.reviewMd ? { reviewMd: p.base.reviewMd } : {}),
+			...(p.base.learningsMd ? { learningsMd: p.base.learningsMd } : {}),
+			...(p.base.config.background ? { background: p.base.config.background } : {}),
+			exclude: p.base.config.exclude,
+			...(stage1.slicesCut ? { slicesCut: stage1.slicesCut } : {}),
+		},
+		context,
+	);
+}
+
+/** Independent blind hunter over the plan's code units. */
+export async function huntStage(
+	runtime: AnyRuntime,
+	p: Prepared,
+	pr: { title: string; body: string },
+	context: Context,
+	prep?: Stage1Prep,
+): Promise<HuntOutcome> {
+	const stage1 = prep ?? (await prepareStage1Units(p));
 	return hunt(
 		runtime,
 		{
-			units,
-			areas: codeAreas.map(({ x }) => ({ name: x.name, paths: x.paths })),
+			units: stage1.units,
+			areas: stage1.areas,
 			commits: () => commitMessages(p.mirror, p.deltaFrom, p.headSha),
 			title: pr.title,
 			body: pr.body,
 			worktree: p.worktree,
 			...(p.base.reviewMd ? { reviewMd: p.base.reviewMd } : {}),
 			exclude: p.base.config.exclude,
-			...(slicesCut ? { slicesCut } : {}),
+			...(stage1.slicesCut ? { slicesCut: stage1.slicesCut } : {}),
 			parallel: services().config.pipeline.huntParallel,
 		},
 		context,
 	);
 }
 
-/** What the verifier checks: OCR claims, non-blocking check findings, advisory linter findings at medium or above. */
+/** What the verifier checks: precision claims, non-blocking check findings, advisory linter findings at medium+. */
 export function claimsFor(
 	scans: readonly ScanResult[],
-	ocr: OcrReviewOutcome | null,
+	precision: { findings: readonly Finding[] } | null,
 	checks: ChecksOutcome | null,
 ): Finding[] {
 	const advisory = scans
@@ -300,7 +159,7 @@ export function claimsFor(
 		.filter((f) => f.meta?.preexisting !== true && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.medium);
 	// pre-existing focused-check matches (already on the merge base) are never shown, so they aren't claims either
 	return [
-		...(ocr?.findings ?? []),
+		...(precision?.findings ?? []),
 		...(checks?.findings ?? []).filter((f) => !f.blocking && f.meta?.preexisting !== true),
 		...advisory,
 	];
@@ -359,7 +218,8 @@ const HUNT_CAP_PER_AREA = { confirmed: 16, unverified: 8 };
 
 /**
  * Apply verifier checks to stage-1 findings (rewrites keep the original fingerprint via meta.fpTitle) and add the
- * hunter's findings that OCR didn't already report (an overlap marks the OCR finding as found by both).
+ * hunter's findings that the precision reviewer didn't already report (an overlap marks the precision finding as
+ * found by both).
  */
 function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null | undefined): Finding[] {
 	if (!fw) return [...findings];
@@ -383,7 +243,6 @@ function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null | undef
 			...(c.status === "unverified" && c.title ? { verifierTitle: true } : {}),
 			...(c.evidence[0] ? { quote: `${c.evidence[0].path}:${c.evidence[0].startLine} ${c.evidence[0].quote}` } : {}),
 		};
-		// an unverified claim keeps its body, but takes the verifier's title (OCR's own "title" is its first sentence)
 		if (c.status !== "confirmed")
 			return {
 				...f,
@@ -404,21 +263,18 @@ function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null | undef
 	});
 	const added: Finding[] = [];
 	for (const h of fw.hunt?.findings ?? []) {
-		// a refuted OCR claim nearby is not the same finding: the hunter's stays (the consolidator merges real duplicates)
-		// the same issue, not just nearby: overlapping lines AND titles that share most of their words (categories are
-		// free text from two vocabularies). A distinct bug a few lines away stays its own finding; the consolidator
-		// merges real duplicates this can't tell apart.
+		// a refuted precision claim nearby is not the same finding: the hunter's stays (the consolidator merges real duplicates)
 		const twin = out.findIndex(
 			(o) =>
 				o.origin.kind === "ai" &&
-				o.origin.reviewer === "ocr" &&
+				(o.origin.reviewer === "precision" || o.origin.reviewer === "ocr") &&
 				o.meta?.verify !== "refuted" &&
 				overlaps(o, h) &&
 				similarTitles(o.title, h.title),
 		);
 		if (twin >= 0) {
 			const o = out[twin];
-			if (o) out[twin] = { ...o, meta: { ...o.meta, alsoFoundBy: "opus" } };
+			if (o) out[twin] = { ...o, meta: { ...o.meta, alsoFoundBy: "hunt" } };
 			continue;
 		}
 		added.push(h);
@@ -441,7 +297,7 @@ function applyFunnel(findings: readonly Finding[], fw: FunnelWork | null | undef
 }
 
 /**
- * Stage 3: the Opus consolidator over everything non-blocking and not from a security scanner (verified OCR, hunter,
+ * Stage 3: the consolidator over everything non-blocking and not from a security scanner (verified precision, hunter,
  * checks, design, linters), after verification. Returns the placements to apply at publish time.
  */
 export function consolidateStage(
@@ -492,12 +348,8 @@ export function finalizeFunnel(findings: readonly Finding[], fw: FunnelWork | nu
 }
 
 /** The AI section of the work product for a funnel run. */
-export function funnelOutcome(
-	ocr: OcrReviewOutcome | null,
-	fw: FunnelWork,
-	ocrModelId: string = DEFAULT_ROLES.ocr.chain[0]?.modelId ?? MODEL_DEFAULTS.ocrModel,
-): AiOutcome {
-	if (!ocr && !fw.hunt)
+export function funnelOutcome(precision: PrecisionOutcome | null, fw: FunnelWork): AiOutcome {
+	if (!precision && !fw.hunt)
 		return {
 			status: "disabled",
 			findings: [],
@@ -511,24 +363,29 @@ export function funnelOutcome(
 	const v = fw.verify;
 	const h = fw.hunt;
 	const detail = [
-		ocr?.detail,
-		v && v.status !== "done" && v.status !== "skipped" ? `Opus verifier ${v.status}: ${v.detail ?? ""}` : "",
-		h && h.status !== "done" && h.status !== "skipped" ? `Opus hunter ${h.status}: ${h.detail ?? ""}` : "",
+		precision && precision.status !== "done" && precision.status !== "skipped"
+			? `Precision reviewer ${precision.status}: ${precision.detail ?? ""}`
+			: "",
+		v && v.status !== "done" && v.status !== "skipped" ? `Verifier ${v.status}: ${v.detail ?? ""}` : "",
+		h && h.status !== "done" && h.status !== "skipped" ? `Hunter ${h.status}: ${h.detail ?? ""}` : "",
 	]
 		.filter(Boolean)
 		.join("; ");
 	const ok = (s?: string) => s === "done" || s === "partial";
 	return {
-		status: ocr?.status === "failed" && !ok(h?.status) ? "failed" : "done",
+		status: precision?.status === "failed" && !ok(h?.status) ? "failed" : "done",
 		...(detail ? { detail } : {}),
-		findings: ocr?.findings ?? [],
-		reviewers: (ok(ocr?.status) ? 1 : 0) + (ok(h?.status) ? 1 : 0) + (ok(v?.status) ? 1 : 0),
-		tokens: (ocr?.tokens ?? 0) + (v?.tokens ?? 0) + (h?.tokens ?? 0),
-		usd: (ocr?.usd ?? 0) + (v?.usd ?? 0) + (h?.usd ?? 0),
-		models: [`ocr/${ocrModelId}`, ...new Set([v?.model, h?.model].filter((x): x is string => !!x))],
+		findings: precision?.findings ?? [],
+		reviewers: (ok(precision?.status) ? 1 : 0) + (ok(h?.status) ? 1 : 0) + (ok(v?.status) ? 1 : 0),
+		tokens: (precision?.tokens ?? 0) + (v?.tokens ?? 0) + (h?.tokens ?? 0),
+		usd: 0,
+		models: [...new Set([precision?.model, v?.model, h?.model].filter((x): x is string => !!x))],
 		fallbackUsed: false,
 		// only a complete pass re-reviewed every delta path; a partial one must not mark absent findings possibly fixed
-		ranOrigins: [...(ocr?.status === "done" ? ["ai:ocr"] : []), ...(h?.status === "done" ? ["ai:hunt"] : [])],
+		ranOrigins: [
+			...(precision?.status === "done" ? ["ai:precision"] : []),
+			...(h?.status === "done" ? ["ai:hunt"] : []),
+		],
 	};
 }
 
@@ -610,7 +467,7 @@ export function funnelSummary(
 		...(fw.hunt?.areas && fw.hunt.areas > 1 ? { huntAreas: fw.hunt.areas } : {}),
 		...(fw.hunt?.units && fw.hunt.areas && fw.hunt.units > fw.hunt.areas ? { huntUnits: fw.hunt.units } : {}),
 		...(fw.hunt?.slicesCut ? { slicesCut: fw.hunt.slicesCut } : {}),
-		huntOverlap: findings.filter((f) => f.meta?.alsoFoundBy === "opus").length,
+		huntOverlap: findings.filter((f) => Boolean(f.meta?.alsoFoundBy)).length,
 		merged: findings.filter((f) => f.meta?.placement === "merged").length,
 		...(fw.consolidate && fw.consolidate.status === "failed"
 			? { consolidateFailed: fw.consolidate.detail ?? "failed" }

@@ -22,9 +22,9 @@ import {
 } from "../src/durable/unavailable.ts";
 import { Workspace } from "../src/git/workspace.ts";
 import type { GitHubPort, PullInfo } from "../src/github/client.ts";
-import type { Admission } from "../src/models/admission.ts";
-import { RetryLater } from "../src/models/admission.ts";
-import { buildRoles } from "../src/models/index.ts";
+import { defaultHarnessesConfig, poolCapsFromConfig } from "../src/harnesses/config.ts";
+import { HarnessRunner } from "../src/harnesses/runner.ts";
+import { Admission, RetryLater } from "../src/models/admission.ts";
 import { setServices } from "../src/runtime.ts";
 
 describe("model unavailable: the decision and its words", () => {
@@ -151,15 +151,13 @@ describe("ReviewTask stops for an unavailable model and requeues itself", () => 
 				},
 				findCheckRun: async () => undefined,
 			};
-			// every model role is cooling down for an hour (longer than the in-process wait)
+			// every quota pool is cooling down for an hour (longer than the in-process wait)
 			const until = Date.now() + 3600_000;
-			const admission = {
-				pick: async () => ({
-					unavailable: "claude-code: cooling down",
-					retryAt: until,
-					model: "claude-code/claude-opus-5-5",
-				}),
-			} as unknown as Admission;
+			const harnessesConfig = defaultHarnessesConfig();
+			const admission = new Admission({ caps: poolCapsFromConfig(harnessesConfig) });
+			admission.report("antigravity", { ok: false, message: "429 rate limit", resetAt: until });
+			admission.report("claude", { ok: false, message: "429 rate limit", resetAt: until });
+			const harnesses = new HarnessRunner(harnessesConfig, admission);
 
 			const config = loadConfig({ BB_DATA_DIR: dataDir, BB_DEBOUNCE_MS: "0", BB_TOOLS_DIR: toolsDir });
 			const settings = { maxReviews: 1, paused: false, debounceMs: 0 };
@@ -167,7 +165,7 @@ describe("ReviewTask stops for an unavailable model and requeues itself", () => 
 				config,
 				log: pino({ level: "silent" }),
 				models: createModels(),
-				roles: buildRoles(config.models),
+				harnesses,
 				admission,
 				workspace: new Workspace(config.paths.mirrors, config.paths.worktrees),
 				scanners: {
@@ -223,7 +221,7 @@ describe("ReviewTask stops for an unavailable model and requeues itself", () => 
 			const paused = checks.at(-1);
 			assert.equal(paused?.conclusion, "failure");
 			assert.equal(paused?.title, "Bumblebee paused: a model is unavailable");
-			assert.match(paused?.summary ?? "", /^ocr\/\S+ hit its usage limit; retrying after ~/);
+			assert.match(paused?.summary ?? "", /is unavailable until/);
 			assert.match(paused?.summary ?? "", /retry 1 of 6/);
 
 			// the slot is free and nothing is pending: the re-review is the requeue task's job
@@ -330,7 +328,7 @@ describe("ReviewTask stops for an unavailable model and requeues itself", () => 
 			await h.waitForTask(second, ctx);
 			assert.match(checks.at(-1)?.summary ?? "", /retry 2 of 6/);
 
-			// the last try takes OCR's partial result, and when the hunter still can't run it asks for a manual review
+			// the last try gives up and asks for a manual review
 			assert.equal(await requeue(pending(MAX_MODEL_RETRIES)), "queued");
 			const last = (await h.snapshot(PrStateDoc, PR, ctx))?.active?.taskId;
 			assert.ok(last);
@@ -338,7 +336,7 @@ describe("ReviewTask stops for an unavailable model and requeues itself", () => 
 			await h.waitForTask(last, ctx);
 			const gaveUp = checks.at(-1);
 			assert.equal(gaveUp?.conclusion, "failure");
-			assert.match(gaveUp?.summary ?? "", /^claude-code\/claude-opus-5-5 is unavailable until/);
+			assert.match(gaveUp?.summary ?? "", /is unavailable until/);
 			assert.match(gaveUp?.summary ?? "", /stopped after 6 retries\. Comment `@bumblebee review`/);
 			const afterCount = (await h.inspect(ctx)).tasks.filter((t) => t.record.kind === "bb.review.requeue").length;
 			assert.equal(afterCount, before, "no further re-review is scheduled");

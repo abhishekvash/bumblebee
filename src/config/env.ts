@@ -14,14 +14,8 @@ import {
 	EMBED_DEFAULTS,
 	LOG_LEVELS,
 	type LogLevel,
-	MODEL_DEFAULTS,
 	PIPELINE_DEFAULTS,
-	PROVIDER_IDS,
-	type ProviderId,
 	SERVER_DEFAULTS,
-	THINKING_LEVELS,
-	VENDOR_MODES,
-	type VendorMode,
 	TOOL_USER_DEFAULTS,
 } from "./constants.ts";
 
@@ -101,29 +95,6 @@ const ToolUserEnvSchema = z.object({
 	BB_TOOL_HOME: nonEmpty(z.string().default(TOOL_USER_DEFAULTS.home)),
 });
 
-const ProviderEnum = z.enum(PROVIDER_IDS);
-const ThinkingEnum = z.enum(THINKING_LEVELS);
-
-const DisabledProvidersSchema = z
-	.string()
-	.optional()
-	.transform((v, ctx): readonly ProviderId[] => {
-		const raw = (v ?? "")
-			.split(",")
-			.map((s) => s.trim())
-			.filter(Boolean);
-		const out: ProviderId[] = [];
-		for (const p of raw) {
-			const parsed = ProviderEnum.safeParse(p);
-			if (!parsed.success) {
-				ctx.addIssue({ code: "custom", message: `BB_DISABLE_PROVIDERS contains unknown provider "${p}"` });
-				return z.NEVER;
-			}
-			out.push(parsed.data);
-		}
-		return out;
-	});
-
 const EnvSchema = z.object({
 	BB_DATA_DIR: nonEmpty(z.string().default(SERVER_DEFAULTS.dataDir)),
 	BB_PORT: strictPort(SERVER_DEFAULTS.port),
@@ -146,39 +117,25 @@ const EnvSchema = z.object({
 	BB_COMMAND: nonEmpty(z.string().default(SERVER_DEFAULTS.command)),
 	BB_CREDENTIALS: optionalString(),
 	BB_TOOLS_DIR: optionalString(),
-	BB_OCR_HOME: optionalString(),
 
-	// GitHub App + classifier + external keys
+	// Harnesses config & persistent CLI auth homes
+	BB_HARNESS_CONFIG: optionalString(),
+	BB_AGY_HOME: optionalString(),
+	/** Override concurrency slots for the Claude subscription pool; unset uses harnesses.yml. */
+	BB_OPUS_SLOTS: optionalStrictInt(1),
+
+	// GitHub App
 	GITHUB_APP_ID: optionalString(),
 	GITHUB_PRIVATE_KEY: optionalString(),
 	GITHUB_WEBHOOK_SECRET: optionalString(),
-	TYPESAFE_API_KEY: optionalString(),
-	TYPESAFE_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.typesafeModel)),
-	TYPESAFE_BASE_URL: optionalString(),
-	OPENAI_API_KEY: optionalString(),
-	OPENAI_RESPONSES_API_KEY: optionalString(),
-	ANTHROPIC_API_KEY: optionalString(),
-	// how each vendor's models are reached (src/config/constants.ts VENDOR_MODES)
-	BB_ANTHROPIC_MODE: nonEmpty(z.enum(VENDOR_MODES).default("auto")),
-	BB_OPENAI_MODE: nonEmpty(z.enum(VENDOR_MODES).default("auto")),
-	// empty string explicitly disables the extra header; only undefined uses the default
-	OCR_LLM_EXTRA_HEADERS: z.string().default(PIPELINE_DEFAULTS.ocrExtraHeaders),
 
-	// Models & providers
-	BB_OPUS_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.opusModel)),
-	BB_SOL_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.solModel)),
-	BB_ASTRA_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.astraModel)),
-	// unset: follows BB_OPENAI_MODE (`api` → openai, otherwise openai-codex)
-	BB_DESIGN_PROVIDER: nonEmpty(ProviderEnum.optional()),
-	BB_DESIGN_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.designModel)),
-	BB_DESIGN_EFFORT: nonEmpty(ThinkingEnum.default(MODEL_DEFAULTS.designEffort)),
-	BB_OCR_MODEL: nonEmpty(z.string().default(MODEL_DEFAULTS.ocrModel)),
-	BB_OCR_EFFORT: nonEmpty(ThinkingEnum.default(MODEL_DEFAULTS.ocrEffort)),
-	BB_DISABLE_PROVIDERS: DisabledProvidersSchema,
-
-	// Embeddings index
+	// Gemini API — strictly for Design Review embeddings (gemini-embedding-2) and decisions (gemini-decision-1)
+	GEMINI_API_KEY: optionalString(),
+	GEMINI_BASE_URL: nonEmpty(z.string().default(EMBED_DEFAULTS.geminiBaseUrl)),
 	BB_EMBED_MODEL: nonEmpty(z.string().default(EMBED_DEFAULTS.model)),
 	BB_EMBED_DIMS: strictInt({ min: 1, def: EMBED_DEFAULTS.dims }),
+	BB_DECISION_MODEL: nonEmpty(z.string().default(EMBED_DEFAULTS.decisionModel)),
+	BB_GEMINI_DAILY_CALLS: strictInt({ min: 1, def: EMBED_DEFAULTS.geminiDailyCalls }),
 	BB_INDEX_MAX_CHUNKS: strictInt({ min: 1, def: EMBED_DEFAULTS.maxChunks }),
 	BB_EMBED_CACHE_MAX_BYTES: strictInt({ min: 1, def: EMBED_DEFAULTS.cacheMaxBytes }),
 
@@ -187,12 +144,8 @@ const EnvSchema = z.object({
 	BB_NUDGE_UNITS: strictInt({ min: 1, def: PIPELINE_DEFAULTS.nudgeUnits, zeroOff: true }),
 	BB_MAX_UNITS: strictInt({ min: 1, def: PIPELINE_DEFAULTS.maxUnits, zeroOff: true }),
 	BB_HUNT_PARALLEL: strictInt({ min: 1, def: PIPELINE_DEFAULTS.huntParallel }),
-	/** Opus conversations at once (hunters, verifier, consolidator) on either route; unset keeps the provider caps. */
-	BB_OPUS_SLOTS: optionalStrictInt(1),
 	BB_DESIGN_PARALLEL: strictInt({ min: 1, def: PIPELINE_DEFAULTS.designParallel }),
 	BB_CHECK_PARALLEL: strictInt({ min: 1, def: PIPELINE_DEFAULTS.checkParallel }),
-	BB_OCR_CONCURRENCY: optionalStrictInt(1),
-	BB_OCR_TIMEOUT_MIN: optionalStrictInt(0),
 
 	// Atlas + MCP
 	BB_ATLAS_ENABLED: strictBool("BB_ATLAS_ENABLED", false),
@@ -205,9 +158,6 @@ const EnvSchema = z.object({
 	BB_ATLAS_AUTO_UPDATE: nonEmpty(z.enum(ATLAS_AUTO_UPDATE_MODES).default(ATLAS_DEFAULTS.autoUpdate)),
 	BB_ATLAS_DEBOUNCE_MS: strictInt({ min: 0, def: ATLAS_DEFAULTS.debounceMs }),
 	BB_ATLAS_STALE_TOUCHES: strictInt({ min: 1, def: ATLAS_DEFAULTS.staleAfterTouches }),
-	BB_ATLAS_PROVIDER: nonEmpty(ProviderEnum.optional()),
-	BB_ATLAS_MODEL: optionalString(),
-	BB_ATLAS_EFFORT: nonEmpty(ThinkingEnum.default(ATLAS_DEFAULTS.effort)),
 
 	// Sentry error reporting (disabled when SENTRY_DSN / SENTRY_DSN_FILE is unset)
 	SENTRY_DSN: optionalString(),
@@ -224,25 +174,10 @@ export type ToolUserConfig = {
 	readonly home: string;
 };
 
-export type ModelConfig = {
-	readonly anthropicMode: VendorMode;
-	readonly openaiMode: VendorMode;
-	readonly opusModel: string;
-	readonly solModel: string;
-	readonly astraModel: string;
-	readonly designProvider: ProviderId;
-	readonly designModel: string;
-	readonly designEffort: (typeof THINKING_LEVELS)[number];
-	readonly ocrModel: string;
-	readonly ocrEffort: (typeof THINKING_LEVELS)[number];
-	readonly atlasProvider?: ProviderId;
-	readonly atlasModel?: string;
-	readonly atlasEffort: (typeof THINKING_LEVELS)[number];
-	readonly disabledProviders: readonly ProviderId[];
-	/** Opus conversations at once on whichever route Opus takes (BB_OPUS_SLOTS); unset keeps the provider caps. */
+export type HarnessEnvConfig = {
+	readonly configPath?: string;
+	readonly agyHome?: string;
 	readonly opusSlots?: number;
-	readonly typesafeModel: string;
-	readonly typesafeBaseUrl?: string;
 };
 
 export type AtlasConfig = {
@@ -261,6 +196,9 @@ export type AtlasConfig = {
 export type EmbedConfig = {
 	readonly model: string;
 	readonly dims: number;
+	readonly decisionModel: string;
+	readonly baseUrl: string;
+	readonly dailyCalls: number;
 	readonly maxChunks: number;
 	readonly cacheMaxBytes: number;
 	readonly apiKey?: string;
@@ -273,11 +211,6 @@ export type PipelineConfig = {
 	readonly huntParallel: number;
 	readonly designParallel: number;
 	readonly checkParallel: number;
-	readonly ocrConcurrency: number;
-	readonly ocrTimeoutMin?: number;
-	readonly ocrHome?: string;
-	readonly ocrApiKey?: string;
-	readonly ocrExtraHeaders: string;
 	readonly codemode: boolean;
 	readonly debugReport: boolean;
 	readonly debounceAll: boolean;
@@ -305,10 +238,9 @@ export type Config = {
 	readonly GITHUB_APP_ID?: string;
 	readonly GITHUB_PRIVATE_KEY?: string;
 	readonly GITHUB_WEBHOOK_SECRET?: string;
-	readonly TYPESAFE_API_KEY?: string;
 	readonly toolsDir?: string;
 	readonly secretFiles: readonly string[];
-	readonly models: ModelConfig;
+	readonly harnesses: HarnessEnvConfig;
 	readonly embed: EmbedConfig;
 	readonly pipeline: PipelineConfig;
 	readonly atlas: AtlasConfig;
@@ -324,9 +256,7 @@ export type Config = {
 		readonly run: string;
 		readonly lockDb: string;
 		readonly adminSocket: string;
-		readonly loginSocket: string;
 		readonly osvDb: string;
-		readonly jevCache: string;
 	};
 };
 
@@ -347,33 +277,17 @@ function repoToolsDir(): string | undefined {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+	const geminiKey = readSecret(env, "GEMINI_API_KEY") ?? readSecret(env, "GOOGLE_API_KEY");
 	const parsed = EnvSchema.parse({
 		...env,
 		GITHUB_PRIVATE_KEY: readSecret(env, "GITHUB_PRIVATE_KEY"),
 		GITHUB_WEBHOOK_SECRET: readSecret(env, "GITHUB_WEBHOOK_SECRET"),
-		TYPESAFE_API_KEY: readSecret(env, "TYPESAFE_API_KEY"),
+		GEMINI_API_KEY: geminiKey,
 		SENTRY_DSN: readSecret(env, "SENTRY_DSN"),
 	});
 	const d = parsed.BB_DATA_DIR;
 	const run = join(d, "run");
 	const toolsDir = parsed.BB_TOOLS_DIR;
-	// a mode that needs a key fails here, at startup, not halfway through a review
-	if (parsed.BB_ANTHROPIC_MODE === "api" && !parsed.ANTHROPIC_API_KEY)
-		throw new Error("BB_ANTHROPIC_MODE=api needs ANTHROPIC_API_KEY");
-	if (parsed.BB_OPENAI_MODE === "api" && !parsed.OPENAI_API_KEY)
-		throw new Error("BB_OPENAI_MODE=api needs OPENAI_API_KEY");
-	// OCR on the API (src/review/ocr-review.ts ocrMode): never with `subscription`; with `api`, on
-	// OPENAI_RESPONSES_API_KEY or else OPENAI_API_KEY; with `auto`, only when OPENAI_RESPONSES_API_KEY is set
-	const ocrApiKey =
-		parsed.BB_OPENAI_MODE === "subscription"
-			? undefined
-			: parsed.BB_OPENAI_MODE === "api"
-				? (parsed.OPENAI_RESPONSES_API_KEY ?? parsed.OPENAI_API_KEY)
-				: parsed.OPENAI_RESPONSES_API_KEY;
-	// on the API, OCR gets a home of Bumblebee's own (unless BB_OCR_HOME names one): its config must declare the
-	// `openai-responses` provider (src/review/ocr-review.ts ensureApiProvider), and the user's own OCR config and
-	// login are left alone
-	const ocrHome = parsed.BB_OCR_HOME ?? (ocrApiKey ? join(d, "ocr-api-home") : undefined);
 	const atlasEnabled = parsed.BB_ATLAS_ENABLED;
 	const mcpEnabled = atlasEnabled && (parsed.BB_MCP_ENABLED ?? true);
 	if (mcpEnabled && parsed.BB_MCP_PORT === parsed.BB_PORT) {
@@ -382,7 +296,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 	const secretFiles = [
 		env.GITHUB_PRIVATE_KEY_FILE?.trim(),
 		env.GITHUB_WEBHOOK_SECRET_FILE?.trim(),
-		env.TYPESAFE_API_KEY_FILE?.trim(),
+		env.GEMINI_API_KEY_FILE?.trim(),
 		env.SENTRY_DSN_FILE?.trim(),
 	].filter((f): f is string => Boolean(f));
 	const sentryEnvironment = parsed.SENTRY_ENVIRONMENT ?? (env.NODE_ENV?.trim() || "development");
@@ -401,34 +315,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 		...(parsed.GITHUB_APP_ID ? { GITHUB_APP_ID: parsed.GITHUB_APP_ID } : {}),
 		...(parsed.GITHUB_PRIVATE_KEY ? { GITHUB_PRIVATE_KEY: parsed.GITHUB_PRIVATE_KEY } : {}),
 		...(parsed.GITHUB_WEBHOOK_SECRET ? { GITHUB_WEBHOOK_SECRET: parsed.GITHUB_WEBHOOK_SECRET } : {}),
-		...(parsed.TYPESAFE_API_KEY ? { TYPESAFE_API_KEY: parsed.TYPESAFE_API_KEY } : {}),
 		...(toolsDir ? { toolsDir } : {}),
 		secretFiles,
-		models: {
-			anthropicMode: parsed.BB_ANTHROPIC_MODE,
-			openaiMode: parsed.BB_OPENAI_MODE,
-			opusModel: parsed.BB_OPUS_MODEL,
-			solModel: parsed.BB_SOL_MODEL,
-			astraModel: parsed.BB_ASTRA_MODEL,
-			designProvider: parsed.BB_DESIGN_PROVIDER ?? (parsed.BB_OPENAI_MODE === "api" ? "openai" : "openai-codex"),
-			designModel: parsed.BB_DESIGN_MODEL,
-			designEffort: parsed.BB_DESIGN_EFFORT,
-			ocrModel: parsed.BB_OCR_MODEL,
-			ocrEffort: parsed.BB_OCR_EFFORT,
-			...(parsed.BB_ATLAS_PROVIDER ? { atlasProvider: parsed.BB_ATLAS_PROVIDER } : {}),
-			...(parsed.BB_ATLAS_MODEL ? { atlasModel: parsed.BB_ATLAS_MODEL } : {}),
-			atlasEffort: parsed.BB_ATLAS_EFFORT,
-			disabledProviders: parsed.BB_DISABLE_PROVIDERS,
+		harnesses: {
+			...(parsed.BB_HARNESS_CONFIG ? { configPath: parsed.BB_HARNESS_CONFIG } : {}),
+			...(parsed.BB_AGY_HOME ? { agyHome: parsed.BB_AGY_HOME } : {}),
 			...(parsed.BB_OPUS_SLOTS !== undefined ? { opusSlots: parsed.BB_OPUS_SLOTS } : {}),
-			typesafeModel: parsed.TYPESAFE_MODEL,
-			...(parsed.TYPESAFE_BASE_URL ? { typesafeBaseUrl: parsed.TYPESAFE_BASE_URL } : {}),
 		},
 		embed: {
 			model: parsed.BB_EMBED_MODEL,
 			dims: parsed.BB_EMBED_DIMS,
+			decisionModel: parsed.BB_DECISION_MODEL,
+			baseUrl: parsed.GEMINI_BASE_URL.replace(/\/+$/, ""),
+			dailyCalls: parsed.BB_GEMINI_DAILY_CALLS,
 			maxChunks: parsed.BB_INDEX_MAX_CHUNKS,
 			cacheMaxBytes: parsed.BB_EMBED_CACHE_MAX_BYTES,
-			...(parsed.OPENAI_API_KEY ? { apiKey: parsed.OPENAI_API_KEY } : {}),
+			...(parsed.GEMINI_API_KEY ? { apiKey: parsed.GEMINI_API_KEY } : {}),
 		},
 		pipeline: {
 			planChars: parsed.BB_PLAN_CHARS,
@@ -437,13 +339,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 			huntParallel: parsed.BB_HUNT_PARALLEL,
 			designParallel: parsed.BB_DESIGN_PARALLEL,
 			checkParallel: parsed.BB_CHECK_PARALLEL,
-			ocrConcurrency:
-				parsed.BB_OCR_CONCURRENCY ??
-				(ocrApiKey ? PIPELINE_DEFAULTS.ocrConcurrencyApi : PIPELINE_DEFAULTS.ocrConcurrencySubscription),
-			...(parsed.BB_OCR_TIMEOUT_MIN !== undefined ? { ocrTimeoutMin: parsed.BB_OCR_TIMEOUT_MIN } : {}),
-			...(ocrHome ? { ocrHome } : {}),
-			...(ocrApiKey ? { ocrApiKey } : {}),
-			ocrExtraHeaders: parsed.OCR_LLM_EXTRA_HEADERS,
 			codemode: parsed.BB_CODEMODE,
 			debugReport: parsed.BB_DEBUG_REPORT,
 			debounceAll: parsed.BB_DEBOUNCE_ALL,
@@ -479,9 +374,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 			run,
 			lockDb: join(run, "server.lock.db"),
 			adminSocket: join(run, "admin.sock"),
-			loginSocket: join(run, "login.sock"),
 			osvDb: join(d, "osv-db"),
-			jevCache: join(d, "jev-cache"),
 		},
 	};
 }
@@ -496,10 +389,10 @@ export function requireGitHub(config: Config): { appId: string; privateKey: stri
 }
 
 /** Lightweight socket paths for the CLI (must not read server secret files or validate unrelated server settings). */
-export function cliPaths(env: NodeJS.ProcessEnv = process.env): { adminSocket: string; loginSocket: string } {
+export function cliPaths(env: NodeJS.ProcessEnv = process.env): { adminSocket: string } {
 	const dataDir = env.BB_DATA_DIR?.trim() || SERVER_DEFAULTS.dataDir;
 	const run = join(dataDir, "run");
-	return { adminSocket: join(run, "admin.sock"), loginSocket: join(run, "login.sock") };
+	return { adminSocket: join(run, "admin.sock") };
 }
 
 /** Optional default Atlas HTTP base URL for CLI remote commands (`BB_ATLAS_URL`). */
@@ -524,6 +417,18 @@ export function initialLogLevel(env: NodeJS.ProcessEnv = process.env): LogLevel 
 /** Log to stderr instead of stdout: set by commands that print a report on stdout (`bumblebee review`). */
 export function logToStderr(env: NodeJS.ProcessEnv = process.env): boolean {
 	return env.BB_LOG_STDERR === "1";
+}
+
+/**
+ * Load `.env.local` then `.env` from Bumblebee's own installation root (never from an arbitrary target repo cwd),
+ * using Node's built-in `process.loadEnvFile` which never overwrites variables already present in `process.env`.
+ */
+export function loadDotEnvFiles(): void {
+	const root = fileURLToPath(new URL("../..", import.meta.url));
+	for (const name of [".env.local", ".env"]) {
+		const path = join(root, name);
+		if (existsSync(path)) process.loadEnvFile(path);
+	}
 }
 
 /**

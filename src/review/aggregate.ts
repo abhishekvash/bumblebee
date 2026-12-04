@@ -193,8 +193,11 @@ export function aggregate(input: AggregateInput): Aggregated {
 		const wasReread =
 			!e.deterministic &&
 			(rereadBy
-				? (rereadBy.get(e.origin)?.has(e.path) ?? false)
-				: input.deltaPaths.has(e.path) && input.reranOrigins.has(e.origin));
+				? (rereadBy.get(e.origin)?.has(e.path) ??
+					(e.origin === "ai:ocr" ? rereadBy.get("ai:precision")?.has(e.path) : false) ??
+					false)
+				: input.deltaPaths.has(e.path) &&
+					(input.reranOrigins.has(e.origin) || (e.origin === "ai:ocr" && input.reranOrigins.has("ai:precision"))));
 
 		if (recheck?.status === "fixed") {
 			if (!e.deterministic && SEVERITY_RANK[e.severity] >= SEVERITY_RANK.high && !wasReread && !gone) {

@@ -144,7 +144,7 @@ export type PlanFile = { path: string; lines: number; size: number };
 export function planAreas(
 	files: readonly PlanFile[],
 	edges: ReadonlyMap<string, readonly string[]>,
-	opts: { budget: number },
+	opts: { budget: number; extraGroups?: readonly (readonly string[])[] },
 ): AreaPlan {
 	const budget = Math.max(1, opts.budget);
 	const byPath = new Map(files.map((f) => [f.path, f]));
@@ -169,6 +169,10 @@ export function planAreas(
 		if (ra !== rb) parent.set(ra, rb);
 	};
 	for (const [f, deps] of edges) for (const d of deps) union(f, d);
+	for (const group of opts.extraGroups ?? []) {
+		const first = group[0];
+		if (first) for (const member of group.slice(1)) union(first, member);
+	}
 	const byDir = new Map<string, string>();
 	for (const f of files) {
 		const d = dirOf(f.path);

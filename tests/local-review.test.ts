@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
-import { must } from "../src/core/must.ts";
+import type { HarnessAdapter } from "../src/harnesses/types.ts";
 import { renderLocal } from "../src/local/render.ts";
 import { reviewLocal } from "../src/local/review.ts";
 import { localRepoId } from "../src/review/pipeline.ts";
@@ -112,7 +112,7 @@ describe("local review", () => {
 							totalMs: 65 * 60_000,
 							stages: [
 								{
-									name: "ocr",
+									name: "precision",
 									state: "done",
 									startMs: 0,
 									endMs: 34 * 60_000,
@@ -149,7 +149,7 @@ describe("local review", () => {
 				},
 				"text",
 			);
-			assert.match(gapped, /Time: 65m of AI review \(ocr 0–34m · verify 34–55m\); 4m paused for rate limits/);
+			assert.match(gapped, /Time: 65m of AI review \(precision 0–34m · verify 34–55m\); 4m paused for rate limits/);
 			assert.match(
 				gapped,
 				/Verifier: 142 claim\(s\) in 19 chunk\(s\), 2 rerun; 4 verdict\(s\) quoted no code from a related file/,
@@ -215,7 +215,6 @@ describe("local review", () => {
 		async () => {
 			const faux = fauxProvider({ provider: "claude-code", models: [{ id: "claude-opus-5-5" }] });
 			const seen: string[] = [];
-			/** The tools offered so far: system messages add and remove them. */
 			const toolsOf = (messages: readonly unknown[]): string[] => {
 				const names = new Set<string>();
 				for (const m of messages as {
@@ -231,12 +230,14 @@ describe("local review", () => {
 			};
 			const respond = (names: readonly string[]) => {
 				seen.push(names.join(","));
-				if (names.includes("submit_hunt"))
+				if (names.includes("submit_result"))
 					return fauxAssistantMessage(
-						fauxToolCall("submit_hunt", {
-							summary: "Adds a sum helper.",
-							ledger: [{ item: "sum", kind: "symbol", invariant: "returns a + b", holds: "yes" }],
-							findings: [],
+						fauxToolCall("submit_result", {
+							result: {
+								summary: "Adds a sum helper.",
+								ledger: [{ item: "sum", kind: "symbol", invariant: "returns a + b", holds: "yes" }],
+								findings: [],
+							},
 						}),
 						{ stopReason: "toolUse" },
 					);
@@ -245,12 +246,24 @@ describe("local review", () => {
 			faux.setResponses(Array.from({ length: 20 }, () => (ctx) => respond(toolsOf(ctx.messages))));
 			const models = createModels();
 			models.setProvider(faux.provider);
+			const failingAgy: HarnessAdapter = {
+				kind: "agy",
+				tracksReads: true,
+				checkReady: async () => ({ ok: true }),
+				run: async () => ({ status: "failed", failureKind: "other", detail: "agy: stubbed out" }),
+			};
 			const snaps: ProgressSnapshot[] = [];
-			const out = await reviewLocal({ repo, base: "main", ai: true, models, onSnapshot: (x) => snaps.push(x) });
+			const out = await reviewLocal({
+				repo,
+				base: "main",
+				ai: true,
+				models,
+				adapters: { agy: failingAgy },
+				onSnapshot: (x) => snaps.push(x),
+			});
 			assert.equal(out.kind, "done", JSON.stringify(out));
 			if (out.kind !== "done") return;
 			const r = out.report;
-			// live progress: the hunter's one unit was planned and settled, OCR ran (and failed), and it ended
 			const last = snaps.at(-1);
 			assert.ok(last?.finished, "the last snapshot is the finished one");
 			const hunt = last.stages.find((x) => x.name === "hunt");
@@ -260,22 +273,21 @@ describe("local review", () => {
 				settled: 1,
 				failed: 0,
 			});
-			assert.equal(last.stages.find((x) => x.name === "ocr")?.failed, 1);
+			assert.equal(last.stages.find((x) => x.name === "precision")?.failed, 1);
 			assert.ok(
 				snaps.some((x) => x.stages.some((st) => st.name === "hunt" && st.state === "running")),
 				"the hunter was seen running",
 			);
 			assert.ok(
-				seen.some((s) => s.includes("submit_hunt")),
+				seen.some((s) => s.includes("submit_result")),
 				`the hunter ran: ${seen.join(" | ")}`,
 			);
 			assert.equal(r.ai.status, "done", JSON.stringify(r.ai));
-			assert.ok(r.ai.models.includes("claude-code/claude-opus-5-5"), JSON.stringify(r.ai.models));
+			assert.ok(r.ai.models.includes("pi-claude-code/claude-opus-5-5"), JSON.stringify(r.ai.models));
 			assert.equal(r.inline.length, 0);
-			// OCR is stubbed out, so the review is not full and says which stage missed what
 			assert.equal(r.aiCoverage.full, false);
 			assert.ok(
-				r.gaps.some((g) => /OCR/i.test(g.stage)),
+				r.gaps.some((g) => /precision/i.test(g.stage)),
 				JSON.stringify(r.gaps),
 			);
 		},
@@ -284,20 +296,19 @@ describe("local review", () => {
 		"stops with a note when a model is rate-limited, cleans up, and the next run picks up what it finished",
 		{ timeout: 90_000 },
 		async () => {
-			// OCR reports its usage limit this time
-			stub("ocr", 'echo "Error: usage limit reached for this model" >&2\nexit 1');
 			let hunts = 0;
 			const faux = fauxProvider({ provider: "claude-code", models: [{ id: "claude-opus-5-5" }] });
-			// the hunter submits (and is counted); anything else just answers
 			faux.setResponses(
 				Array.from({ length: 40 }, () => (ctx) => {
 					const offered = (ctx.messages as { role?: string; toolsAdded?: { name: string }[] }[]).some(
-						(m) => m.role === "system" && (m.toolsAdded ?? []).some((t) => t.name === "submit_hunt"),
+						(m) => m.role === "system" && (m.toolsAdded ?? []).some((t) => t.name === "submit_result"),
 					);
 					if (!offered) return fauxAssistantMessage("ok");
 					hunts++;
 					return fauxAssistantMessage(
-						fauxToolCall("submit_hunt", { summary: "Adds a sum helper.", ledger: [], findings: [] }),
+						fauxToolCall("submit_result", {
+							result: { summary: "Adds a sum helper.", ledger: [], findings: [] },
+						}),
 						{ stopReason: "toolUse" },
 					);
 				}),
@@ -305,135 +316,130 @@ describe("local review", () => {
 			const models = createModels();
 			models.setProvider(faux.provider);
 			const runs = join(root, "data", "local-runs");
-			try {
-				const out = await reviewLocal({ repo, base: "main", ai: true, models });
-				assert.equal(out.kind, "unavailable", JSON.stringify(out));
-				if (out.kind !== "unavailable") return;
-				assert.match(out.note, /^ocr\/\S+ hit its usage limit; retrying after ~/);
-				assert.equal(out.gaveUp, false);
-				assert.ok((out.retryAt ?? 0) > Date.now());
-				assert.deepEqual(readdirSync(join(root, "data", "worktrees")), [], "the stopped run cleaned up");
-				assert.equal(hunts, 1, "the hunter finished before the run stopped");
-				assert.equal(readdirSync(runs).length, 1, "the stopped run kept its finished work");
+			const rateLimitedAgy: HarnessAdapter = {
+				kind: "agy",
+				tracksReads: true,
+				checkReady: async () => ({ ok: true }),
+				run: async () => ({
+					status: "failed",
+					failureKind: "rate_limit",
+					detail: "agy usage limit reached",
+					retryAt: Date.now() + 3600_000,
+				}),
+			};
+			const okAgy: HarnessAdapter = {
+				kind: "agy",
+				tracksReads: true,
+				checkReady: async () => ({ ok: true }),
+				run: async (_rt, req) => ({
+					status: "done",
+					data: req.schema.parse({ findings: [] }),
+					harness: "agy",
+					model: "gemini-4-neon",
+					tokens: 50,
+					reads: [],
+					tracksReads: true,
+					calls: 1,
+				}),
+			};
+			const out = await reviewLocal({ repo, base: "main", ai: true, models, adapters: { agy: rateLimitedAgy } });
+			assert.equal(out.kind, "unavailable", JSON.stringify(out));
+			if (out.kind !== "unavailable") return;
+			assert.match(out.note, /agy\/gemini-4-neon is unavailable until/);
+			assert.equal(out.gaveUp, false);
+			assert.ok((out.retryAt ?? 0) > Date.now());
+			assert.deepEqual(readdirSync(join(root, "data", "worktrees")), [], "the stopped run cleaned up");
+			assert.equal(hunts, 1, "the hunter finished before the run stopped");
+			assert.equal(readdirSync(runs).length, 1, "the stopped run kept its finished work");
 
-				// OCR is back (failing without a limit): the next run of the same review doesn't hunt again
-				stub("ocr", 'echo "ocr: stubbed out" >&2\nexit 1');
-				const lines: string[] = [];
-				const again = await reviewLocal({ repo, base: "main", ai: true, models, onProgress: (l) => lines.push(l) });
-				assert.equal(again.kind, "done", JSON.stringify(again));
-				assert.equal(hunts, 1, "the hunter's finished unit was reused");
-				assert.ok(
-					lines.some((l) => /picking up where the last run of this review stopped/.test(l)),
-					lines.join("\n"),
-				);
-				assert.deepEqual(readdirSync(runs), [], "a finished review drops what was kept");
-			} finally {
-				stub("ocr", 'echo "ocr: stubbed out" >&2\nexit 1');
-			}
-		},
-	);
-	it(
-		"resumes OCR's unfinished session on the next run of a stopped review: same worktree, --resume",
-		{ timeout: 90_000 },
-		async () => {
-			const state = join(root, "ocr-state.json");
-			const calls = join(root, "ocr-calls.log");
-			const ok = join(root, "ocr-ok");
-			rmSync(state, { force: true });
-			writeFileSync(calls, "");
-			// `session list` shows the session the last review call left (unfinished); a review call records its argv and
-			// stops on a usage limit, until `ok` exists (then it fails plainly); the preview just fails
-			stub(
-				"ocr",
-				[
-					`if [ "$1" = "session" ]; then cat "${state}" 2>/dev/null || echo '[]'; exit 0; fi`,
-					// anything but a review (auth status, the preview) just fails
-					'if [ "$1" != "review" ] || [ "$2" = "--preview" ]; then echo "ocr: stubbed out" >&2; exit 1; fi',
-					`echo "$*" >> "${calls}"`,
-					"from=; to=; model=",
-					'while [ "$#" -gt 0 ]; do case "$1" in --from) from=$2; shift;; --to) to=$2; shift;; --model) model=$2; shift;; esac; shift; done',
-					`printf '[{"session_id":"s1","diff_from":"%s","diff_to":"%s","model":"%s","completed_files":3,"end_time":"0001-01-01T00:00:00Z","aborted":true}]' "$from" "$to" "$model" > "${state}"`,
-					`if [ -f "${ok}" ]; then echo "ocr: stubbed out" >&2; exit 1; fi`,
-					'echo "Error: usage limit reached for this model" >&2',
-					"exit 1",
-				].join("\n"),
+			const lines: string[] = [];
+			const again = await reviewLocal({
+				repo,
+				base: "main",
+				ai: true,
+				models,
+				adapters: { agy: okAgy },
+				onProgress: (l) => lines.push(l),
+			});
+			assert.equal(again.kind, "done", JSON.stringify(again));
+			assert.equal(hunts, 1, "the hunter's finished unit was reused");
+			assert.ok(
+				lines.some((l) => /picking up where the last run of this review stopped/.test(l)),
+				lines.join("\n"),
 			);
-			const faux = fauxProvider({ provider: "claude-code", models: [{ id: "claude-opus-5-5" }] });
-			faux.setResponses(Array.from({ length: 40 }, () => fauxAssistantMessage("ok")));
-			const models = createModels();
-			models.setProvider(faux.provider);
-			try {
-				const first = await reviewLocal({ repo, base: "main", ai: true, models });
-				assert.equal(first.kind, "unavailable", JSON.stringify(first));
-				writeFileSync(ok, "");
-				const second = await reviewLocal({ repo, base: "main", ai: true, models });
-				assert.equal(second.kind, "done", JSON.stringify(second));
-				const reviews = readFileSync(calls, "utf8").trim().split("\n");
-				const repoOf = (line: string) => /--repo (\S+)/.exec(line)?.[1];
-				assert.ok(reviews.length >= 2, reviews.join("\n"));
-				const firstCall = must(reviews[0]);
-				const resumed = reviews.slice(1).find((l) => l.includes("--resume s1"));
-				assert.ok(!firstCall.includes("--resume"), firstCall);
-				assert.ok(resumed, `the next run resumed OCR's session:\n${reviews.join("\n")}`);
-				assert.equal(repoOf(resumed), repoOf(firstCall), "at the same worktree path");
-				// finished: the next run of it is a new review (no record left to resume from)
-				assert.deepEqual(readdirSync(join(root, "data", "local-runs")), []);
-			} finally {
-				rmSync(ok, { force: true });
-				stub("ocr", 'echo "ocr: stubbed out" >&2\nexit 1');
-			}
+			assert.deepEqual(readdirSync(runs), [], "a finished review drops what was kept");
 		},
 	);
 	it(
 		"keeps what it finished when it's cancelled while waiting for a model (--wait), for the next run",
 		{ timeout: 90_000 },
 		async () => {
-			stub("ocr", 'echo "Error: usage limit reached for this model" >&2\nexit 1');
 			let hunts = 0;
 			const faux = fauxProvider({ provider: "claude-code", models: [{ id: "claude-opus-5-5" }] });
 			faux.setResponses(
 				Array.from({ length: 40 }, () => (ctx) => {
 					const offered = (ctx.messages as { role?: string; toolsAdded?: { name: string }[] }[]).some(
-						(m) => m.role === "system" && (m.toolsAdded ?? []).some((t) => t.name === "submit_hunt"),
+						(m) => m.role === "system" && (m.toolsAdded ?? []).some((t) => t.name === "submit_result"),
 					);
 					if (!offered) return fauxAssistantMessage("ok");
 					hunts++;
 					return fauxAssistantMessage(
-						fauxToolCall("submit_hunt", { summary: "Adds a sum helper.", ledger: [], findings: [] }),
+						fauxToolCall("submit_result", {
+							result: { summary: "Adds a sum helper.", ledger: [], findings: [] },
+						}),
 						{ stopReason: "toolUse" },
 					);
 				}),
 			);
 			const models = createModels();
 			models.setProvider(faux.provider);
-			try {
-				const stop = new AbortController();
-				const out = await reviewLocal({
-					repo,
-					base: "main",
-					ai: true,
-					wait: true,
-					models,
-					signal: stop.signal,
-					// cancelled as soon as it starts waiting for OCR's limit
-					onProgress: (l) => {
-						if (/waiting \(until/.test(l)) stop.abort();
-					},
-				});
-				assert.equal(out.kind, "cancelled", JSON.stringify(out));
-				assert.equal(hunts, 1);
-				stub("ocr", 'echo "ocr: stubbed out" >&2\nexit 1');
-				const again = await reviewLocal({ repo, base: "main", ai: true, models });
-				assert.equal(again.kind, "done", JSON.stringify(again));
-				assert.equal(hunts, 1, "the hunter's work from the cancelled run was reused");
-			} finally {
-				stub("ocr", 'echo "ocr: stubbed out" >&2\nexit 1');
-			}
+			const rateLimitedAgy: HarnessAdapter = {
+				kind: "agy",
+				tracksReads: true,
+				checkReady: async () => ({ ok: true }),
+				run: async () => ({
+					status: "failed",
+					failureKind: "rate_limit",
+					detail: "agy usage limit reached",
+					retryAt: Date.now() + 3600_000,
+				}),
+			};
+			const okAgy: HarnessAdapter = {
+				kind: "agy",
+				tracksReads: true,
+				checkReady: async () => ({ ok: true }),
+				run: async (_rt, req) => ({
+					status: "done",
+					data: req.schema.parse({ findings: [] }),
+					harness: "agy",
+					model: "gemini-4-neon",
+					tokens: 50,
+					reads: [],
+					tracksReads: true,
+					calls: 1,
+				}),
+			};
+			const stop = new AbortController();
+			const out = await reviewLocal({
+				repo,
+				base: "main",
+				ai: true,
+				wait: true,
+				models,
+				adapters: { agy: rateLimitedAgy },
+				signal: stop.signal,
+				onProgress: (l) => {
+					if (/waiting \(until/.test(l)) stop.abort();
+				},
+			});
+			assert.equal(out.kind, "cancelled", JSON.stringify(out));
+			assert.equal(hunts, 1);
+			const again = await reviewLocal({ repo, base: "main", ai: true, models, adapters: { agy: okAgy } });
+			assert.equal(again.kind, "done", JSON.stringify(again));
+			assert.equal(hunts, 1, "the hunter's work from the cancelled run was reused");
 		},
 	);
 	it("sits out a per-minute rate limit in the design review and retries the job", { timeout: 120_000 }, async () => {
-		// a base with the design review on, and a branch on it (the suite's own base turns design off)
-		// (built in a worktree of its own: the suite's checkout has an uncommitted edit)
 		const side = join(root, "design-side");
 		git("worktree", "add", "-q", "-b", "dmain", side, "main");
 		const sideGit = (...args: string[]) =>
@@ -455,43 +461,73 @@ describe("local review", () => {
 		sideGit("add", ".");
 		sideGit("commit", "-q", "-m", "add mul");
 		git("worktree", "remove", "--force", side);
-		// no Typesafe triage (tier full) and no embeddings (the index is degraded): nothing leaves the machine
-		const keys = ["TYPESAFE_API_KEY", "OPENAI_API_KEY", "OPENAI_RESPONSES_API_KEY", "BB_OPENAI_MODE"] as const;
+		const keys = ["GEMINI_API_KEY", "GOOGLE_API_KEY"] as const;
 		const kept = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
 		for (const k of keys) delete process.env[k];
-		process.env.BB_DESIGN_PROVIDER = "openai-codex";
-		const offered = (ctx: { messages: readonly unknown[] }, tool: string) =>
-			(ctx.messages as { role?: string; toolsAdded?: { name: string }[] }[]).some(
-				(m) => m.role === "system" && (m.toolsAdded ?? []).some((t) => t.name === tool),
-			);
 		let designCalls = 0;
-		const sol = fauxProvider({ provider: "openai-codex", models: [{ id: "gpt-6.2-sol" }] });
-		sol.setResponses(
-			Array.from({ length: 20 }, () => (ctx) => {
-				if (!offered(ctx, "submit_design")) return fauxAssistantMessage("ok");
-				designCalls++;
-				// the first design turn hits OpenAI's per-minute cap (which mentions billing: not a billing stop)
-				if (designCalls === 1)
-					return fauxAssistantMessage("", {
-						stopReason: "error",
-						errorMessage:
-							"Rate limit reached for gpt-6.2-sol on tokens per min (TPM): Limit 1000000, Used 968765, Requested 63107. Please try again in 1.913s. You can increase your rate limit by adding a payment method to your account at https://platform.openai.com/account/billing.",
-					});
-				return fauxAssistantMessage(
-					fauxToolCall("submit_design", { report: "Clean: nothing to restructure.", findings: [] }),
-					{ stopReason: "toolUse" },
-				);
-			}),
-		);
+		const agyAdapter: HarnessAdapter = {
+			kind: "agy",
+			tracksReads: true,
+			checkReady: async () => ({ ok: true }),
+			run: async (_rt, req) => {
+				if (req.role === "design") {
+					designCalls++;
+					if (designCalls === 1) {
+						return {
+							status: "failed",
+							failureKind: "rate_limit",
+							detail: "429 Rate limit reached on tokens per min (TPM). Please try again in 1.5s.",
+							retryAt: Date.now() + 1500,
+						};
+					}
+					const payload = req.key.startsWith("design-q-")
+						? { queries: [], literals: [] }
+						: { report: "Clean: nothing to restructure.", findings: [] };
+					return {
+						status: "done",
+						data: req.schema.parse(payload),
+						harness: "agy",
+						model: "gemini-4-neon",
+						tokens: 100,
+						reads: [],
+						tracksReads: true,
+						calls: 1,
+					};
+				}
+				return {
+					status: "done",
+					data: req.schema.parse({ findings: [] }),
+					harness: "agy",
+					model: "gemini-4-neon",
+					tokens: 50,
+					reads: [],
+					tracksReads: true,
+					calls: 1,
+				};
+			},
+		};
 		const opus = fauxProvider({ provider: "claude-code", models: [{ id: "claude-opus-5-5" }] });
-		opus.setResponses(Array.from({ length: 20 }, () => fauxAssistantMessage("ok")));
+		opus.setResponses(
+			Array.from({ length: 20 }, () =>
+				fauxAssistantMessage(
+					fauxToolCall("submit_result", { result: { summary: "Adds mul.", ledger: [], findings: [] } }),
+					{ stopReason: "toolUse" },
+				),
+			),
+		);
 		const models = createModels();
-		models.setProvider(sol.provider);
 		models.setProvider(opus.provider);
 		try {
-			const out = await reviewLocal({ repo, base: "dmain", head: "dfeat", ai: true, models });
+			const out = await reviewLocal({
+				repo,
+				base: "dmain",
+				head: "dfeat",
+				ai: true,
+				models,
+				adapters: { agy: agyAdapter },
+			});
 			assert.equal(out.kind, "done", JSON.stringify(out));
-			assert.equal(designCalls, 2, "the rate-limited design job ran again after the cooldown");
+			assert.equal(designCalls, 3, "Turn 1 retried after cooldown (2 calls) + Turn 2 judge (1 call)");
 			if (out.kind !== "done") return;
 			assert.ok(
 				!out.report.gaps.some((g) => /design/i.test(g.stage)),
@@ -501,7 +537,6 @@ describe("local review", () => {
 			for (const k of keys)
 				if (kept[k] === undefined) delete process.env[k];
 				else process.env[k] = kept[k];
-			delete process.env.BB_DESIGN_PROVIDER;
 		}
 	});
 });

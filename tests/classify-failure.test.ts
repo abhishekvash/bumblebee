@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createModels } from "@earendil-works/pi-ai";
 import { loadConfig } from "../src/config/env.ts";
+import { defaultHarnessesConfig, poolCapsFromConfig } from "../src/harnesses/config.ts";
 import { Admission, classifyFailure, IN_PROCESS_WAIT_MS, rateLimitBackoff } from "../src/models/admission.ts";
-import { buildRoles } from "../src/models/index.ts";
 
 /** A per-minute rate limit is a short cooldown; only an exhausted balance or quota is a (6-hour) billing stop. */
 describe("failure classification", () => {
@@ -38,32 +37,25 @@ describe("failure classification", () => {
 		// never past the in-process wait: a rate limit is sat out, not a stop
 		for (let n = 1; n <= 10; n++) assert.ok(rateLimitBackoff(n, () => 0.999) <= IN_PROCESS_WAIT_MS);
 
-		const roles = buildRoles(loadConfig({ BB_DATA_DIR: "/tmp/bb-backoff" }).models);
-		const a = new Admission(createModels(), { roles });
-		const tpm = "429 Rate limit reached for gpt-6.2-sol on tokens per min (TPM). Please try again in 1.913s.";
-		const wait = () => (a.coolingUntil("openai") ?? 0) - Date.now();
+		const a = new Admission({ caps: poolCapsFromConfig(defaultHarnessesConfig()) });
+		const tpm = "429 Rate limit reached for gemini-4-neon on tokens per min (TPM). Please try again in 1.913s.";
+		const wait = () => (a.coolingUntil("antigravity") ?? 0) - Date.now();
 		// four calls refused in the same window are one rate limit
-		for (let k = 0; k < 4; k++) a.report("openai", { ok: false, message: tpm });
+		for (let k = 0; k < 4; k++) a.report("antigravity", { ok: false, message: tpm });
 		assert.ok(wait() > 11_000 && wait() <= 15_000, `a burst: ${wait()}`);
 		// a success resets the streak (the cooldown already open stays)
-		a.report("openai", { ok: true });
-		a.report("anthropic", { ok: false, message: tpm });
-		assert.ok((a.coolingUntil("anthropic") ?? 0) - Date.now() <= 18_000);
+		a.report("antigravity", { ok: true });
+		a.report("claude", { ok: false, message: tpm });
+		assert.ok((a.coolingUntil("claude") ?? 0) - Date.now() <= 18_000);
 	});
 
-	it("runs a role's pool as wide as its provider's slots; BB_OPUS_SLOTS sets Opus's on both routes", () => {
-		const login = loadConfig({ BB_DATA_DIR: "/tmp/bb-slots", BB_ANTHROPIC_MODE: "subscription" });
-		const roles = buildRoles(login.models);
-		assert.equal(new Admission(createModels(), { roles }).width("verify"), 2, "the Claude login's default");
-		assert.equal(login.models.opusSlots, undefined);
-		const four = loadConfig({ BB_DATA_DIR: "/tmp/bb-slots", BB_ANTHROPIC_MODE: "subscription", BB_OPUS_SLOTS: "4" });
-		assert.equal(four.models.opusSlots, 4);
-		const a = new Admission(createModels(), { roles, opusSlots: 4 });
-		assert.deepEqual([a.width("hunt"), a.width("verify"), a.width("consolidate")], [4, 4, 4]);
-		const api = buildRoles(
-			loadConfig({ BB_DATA_DIR: "/tmp/bb-slots", BB_ANTHROPIC_MODE: "api", ANTHROPIC_API_KEY: "sk-test" }).models,
-		);
-		assert.equal(new Admission(createModels(), { roles: api, opusSlots: 3 }).width("verify"), 3);
+	it("tracks pool caps from harnesses config and validates BB_OPUS_SLOTS", () => {
+		const def = loadConfig({ BB_DATA_DIR: "/tmp/bb-slots" });
+		assert.equal(def.harnesses.opusSlots, undefined);
+		const four = loadConfig({ BB_DATA_DIR: "/tmp/bb-slots", BB_OPUS_SLOTS: "4" });
+		assert.equal(four.harnesses.opusSlots, 4);
+		const caps = poolCapsFromConfig(defaultHarnessesConfig());
+		assert.ok((caps.claude ?? 0) >= 1 && (caps.antigravity ?? 0) >= 1);
 		assert.throws(() => loadConfig({ BB_DATA_DIR: "/tmp/bb-slots", BB_OPUS_SLOTS: "0" }));
 	});
 });

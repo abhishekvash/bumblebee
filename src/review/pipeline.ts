@@ -16,7 +16,7 @@ import type { ScanResult } from "../scanners/types.ts";
 import { toolDir } from "../tooluser.ts";
 import { fileWeights, hugeNonCode } from "./areas.ts";
 import { runChecks } from "./checks.ts";
-import { buildPlan, type PlanSettings, type ReviewPlan } from "./plan.ts";
+import { buildPlan, type PlanInput, type PlanSettings, type ReviewPlan } from "./plan.ts";
 
 /**
  * Changed paths from Git's NUL-delimited inventory (new path for renames, old path for deletions). Unlike the patch
@@ -103,8 +103,8 @@ export type ReviewSource =
 			head: string;
 			base: string;
 			/**
-			 * Names the run's worktree and refs. OCR resumes a session by worktree path, so a stopped review's next run
-			 * reuses it (src/local/run.ts), and only one process runs a review at a time; a new review gets a new one.
+			 * Names the run's worktree and refs. A stopped review's next run reuses it (src/local/run.ts), and only one
+			 * process runs a review at a time; a new review gets a new one.
 			 */
 			run: string;
 	  };
@@ -118,6 +118,11 @@ export type PrepareInput = {
 	workspace: Workspace;
 	atlasDir: string;
 	planSettings?: PlanSettings;
+	/** Optional semantic grouping callback for multi-unit PRs (called with the checked-out worktree + concerns). */
+	semanticGroup?: (
+		worktree: string,
+		concerns: Parameters<NonNullable<PlanInput["semanticGroup"]>>[0],
+	) => ReturnType<NonNullable<PlanInput["semanticGroup"]>>;
 };
 
 /** A source, fetched into its mirror: what the rest of `prepare` reviews. */
@@ -289,6 +294,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 	// paths no reviewer read last time are reviewed whole (from the merge base), also when this push touches them again:
 	// their earlier changes were never read. A full review reads everything anyway
 	const carried = incremental ? [...new Set(i.unreadPaths ?? [])].filter((p) => changedPaths.includes(p)) : [];
+	const semanticGroup = i.semanticGroup;
 	const plan = await buildPlan({
 		mirror: co.mirror,
 		mergeBase: co.mergeBase,
@@ -302,6 +308,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		bigNonCode,
 		// the import graph is built at head (new files link too); a full-repo parse costs ~30s on a monorepo
 		graph: () => graphFor(co.mirror, at.headSha, at.repo, i.atlasDir),
+		...(semanticGroup ? { semanticGroup: (concerns) => semanticGroup(co.worktree, concerns) } : {}),
 		...(i.planSettings ? { settings: i.planSettings } : {}),
 	});
 	return {

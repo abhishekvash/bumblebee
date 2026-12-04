@@ -1,8 +1,7 @@
 /**
  * One local review across runs: the same repository, commits and options. A run that stops (a model's limit, a
- * failure, Ctrl-C) keeps what it finished and its run id; the next run of the same review gets both back. The id names
- * the review's worktree, so OCR finds its unfinished session at the same path and resumes it. A review that finishes
- * drops the record: running it again starts fresh, with a new id and a fresh OCR pass.
+ * failure, Ctrl-C) keeps what it finished and its run id; the next run of the same review gets both back. A review
+ * that finishes drops the record: running it again starts fresh, with a new id.
  *
  *   const run = openRun(dir, identity);     // or { busy: { pid } }: the same review is running elsewhere
  *   run.id, run.carried                      // the id for the worktree; what a stopped run finished
@@ -59,7 +58,7 @@ export function openRun(dir: string, who: RunIdentity, now = Date.now()): LocalR
 		writeFileSync(tmp, JSON.stringify({ id, ...(carried ? { carried } : {}) }), { mode: 0o600 });
 		renameSync(tmp, file);
 	};
-	// the id is kept from the start: a run that stops before finishing anything still has an OCR session to resume
+	// the id is kept from the start so a run that stops mid-flight reuses its worktree on resume
 	try {
 		write(prior?.carried);
 	} catch (e: unknown) {
@@ -179,6 +178,6 @@ function parseCarried(raw: unknown): Carried | undefined {
 	for (const [k, v] of Object.entries(raw.stages)) if (typeof v === "string") stages[k] = v;
 	const subagents: Record<string, JsonObject> = {};
 	for (const [k, v] of Object.entries(raw.subagents)) if (isRecord(v)) subagents[k] = v as JsonObject;
-	const empty = !Object.keys(stages).length && !Object.keys(subagents).length && !isRecord(raw.ocr);
-	return empty ? undefined : { stages, subagents, ocr: isRecord(raw.ocr) ? (raw.ocr as JsonObject) : null };
+	const empty = !Object.keys(stages).length && !Object.keys(subagents).length;
+	return empty ? undefined : { stages, subagents };
 }

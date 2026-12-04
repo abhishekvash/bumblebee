@@ -82,14 +82,11 @@ RUN pnpm install --frozen-lockfile --prod
 FROM node:${NODE_VERSION}-bookworm-slim
 # git for mirrors/worktrees, ripgrep for literal search, tini for signal handling
 RUN apt-get update && apt-get install -y --no-install-recommends git ripgrep ca-certificates tini && rm -rf /var/lib/apt/lists/*
-# OCR + Claude Code CLI, pinned. Claude auto-update is disabled at runtime (DISABLE_AUTOUPDATER=1).
-ARG OCR_VERSION=1.13.13
+# Claude Code CLI, pinned. Claude auto-update is disabled at runtime (DISABLE_AUTOUPDATER=1).
 ARG CLAUDE_CODE_VERSION=2.1.328
-RUN npm install -g "@alibaba-group/open-code-review@${OCR_VERSION}" "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && npm cache clean --force
-# python3 runs the vendored jev.py (design-check symbol/literal extract)
-RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
+RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && npm cache clean --force
 COPY --from=scanners /out/ /usr/local/bin/
-# `bumblebee` runs the server. Everything that reads PR content (scanners, OCR, ast-grep, rg, jev.py) runs as
+# `bumblebee` runs the server. Everything that reads PR content (scanners, ast-grep, rg) runs as
 # `bbtool` through the setuid helper bb-runas, which only `bumblebee` may execute. bbtool can read mirrors and
 # worktrees but not /data/auth, the DB, the index/atlas or the App key; the server checks this at startup
 # (src/tooluser.ts). Don't run the container with no-new-privileges: it disables the helper and the server won't start.
@@ -103,18 +100,18 @@ RUN mkdir -p /data && chown bumblebee:bbtool /data && chmod 0750 /data
 WORKDIR /app
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=deps /app/vendor ./vendor
-COPY package.json tsconfig.json ./
+COPY package.json tsconfig.json harnesses.yml ./
 COPY src ./src
 COPY rules ./rules
 ARG SENTRY_RELEASE=""
 ENV NODE_ENV=production \
     BB_DATA_DIR=/data \
     CLAUDE_CONFIG_DIR=/data/auth/claude \
+    BB_AGY_HOME=/data/auth/agy \
     DISABLE_AUTOUPDATER=1 \
     DO_NOT_TRACK=1 \
     BB_TOOL_RUNAS=/usr/local/bin/bb-runas \
     BB_TOOL_HOME=/home/bbtool \
-    BB_OCR_HOME=/data/ocr-home \
     SENTRY_RELEASE=${SENTRY_RELEASE}
 VOLUME ["/data"]
 USER bumblebee

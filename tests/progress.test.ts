@@ -122,12 +122,12 @@ describe("review progress", () => {
 		);
 	});
 
-	it("tracks OCR by files, and two reviews never see each other's progress", async () => {
+	it("tracks stage files, and two reviews never see each other's progress", async () => {
 		const a = tracked();
 		const b = tracked();
 		await Promise.all([
 			withProgress(a.opts, () =>
-				inStage("ocr", async () => {
+				inStage("precision", async () => {
 					await new Promise((r) => setTimeout(r, 5));
 					progressFiles(12, 40);
 				}),
@@ -136,7 +136,7 @@ describe("review progress", () => {
 		]);
 		assert.deepEqual(
 			a.snaps.flatMap((s) => s.stages.map((x) => x.name)).filter((n, i, all) => all.indexOf(n) === i),
-			["ocr"],
+			["precision"],
 		);
 		assert.ok(a.snaps.some((s) => s.stages[0]?.files?.done === 12 && s.stages[0].files.total === 40));
 		assert.deepEqual(
@@ -160,7 +160,7 @@ describe("review progress", () => {
 			elapsedMs: 18 * 60_000,
 			step: 1,
 			stages: [
-				{ name: "ocr", state: "running", settled: 0, running: 1, failed: 0, files: { done: 76, total: 120 } },
+				{ name: "precision", state: "running", settled: 0, running: 1, failed: 0, files: { done: 76, total: 120 } },
 				{ name: "hunt", state: "running", total: 8, settled: 3, running: 2, failed: 0 },
 				{ name: "checks", state: "done", total: 4, settled: 4, running: 0, failed: 1 },
 				{ name: "design", state: "cached", settled: 0, running: 0, failed: 0 },
@@ -174,7 +174,7 @@ describe("review progress", () => {
 		});
 		assert.equal(
 			line,
-			"[18m] │ step 1/3 finding issues: OCR 76/120 files · hunters 3/8 (2 running) · checks 4/4 ✓, 1 failed · design ✓ (stored) │ 41 candidates so far · ~$4.10 · ~40–55m left │ reading …/voice/providers/livekit_provider_registry.py",
+			"[18m] │ step 1/3 finding issues: precision 76/120 files · hunters 3/8 (2 running) · checks 4/4 ✓, 1 failed · design ✓ (stored) │ 41 candidates so far · ~$4.10 · ~40–55m left │ reading …/voice/providers/livekit_provider_registry.py",
 		);
 		const paused = progressLine({
 			elapsedMs: 61 * 60_000,

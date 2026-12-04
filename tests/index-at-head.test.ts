@@ -7,7 +7,15 @@ import { after, describe, it } from "node:test";
 import { buildSnapshot, chunkFile, indexRows, loadSnapshot, type SearchIndex, snapshotAt } from "../src/index/embed.ts";
 
 const dims = 8;
-const config = { model: "test-embed", dims, maxChunks: 10_000, cacheMaxBytes: 1 << 30 };
+const config = {
+	model: "test-embed",
+	dims,
+	decisionModel: "gemini-decision-1",
+	baseUrl: "https://generativelanguage.googleapis.com",
+	dailyCalls: 5000,
+	maxChunks: 10_000,
+	cacheMaxBytes: 1 << 30,
+};
 const root = mkdtempSync(join(tmpdir(), "bb-index-at-head-"));
 after(() => rmSync(root, { recursive: true, force: true }));
 const repo = join(root, "repo");

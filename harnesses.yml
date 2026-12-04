@@ -1,0 +1,83 @@
+# Declarative harness configuration for every Bumblebee AI role.
+# Swap any role between `agy` (Antigravity CLI) and `pi-claude-code` (Claude Code CLI via pi-durable)
+# by editing this file (or pointing BB_HARNESS_CONFIG to another YAML file).
+# All LLM roles run strictly on subscriptions — zero paid LLM API billing.
+
+harnesses:
+  agy:
+    bin: agy
+    pool: antigravity
+    concurrency: 4
+    timeoutMin: 15
+  pi-claude-code:
+    pool: claude
+    concurrency: 4
+
+roles:
+  # Optional single-shot semantic grouping of delta concerns on multi-unit PRs
+  plan_group:
+    harness: agy
+    model: gemini-4-neon
+    effort: high
+
+  # Stage 1 independent reviewers (roles with `stage1: true` run in parallel per chunk)
+  precision:
+    harness: agy
+    stage1: true
+    model: gemini-4-neon
+    effort: high
+  hunt:
+    harness: pi-claude-code
+    stage1: true
+    model: claude-opus-5-5
+    effort: high
+
+  # Stage 1 Design Review (host Gemini embeddings+decisions + 2-turn judge)
+  design:
+    harness: agy
+    model: gemini-4-neon
+    effort: high
+
+  # Stage 1 per-repo focused checks (.bumblebee/checks/*.md)
+  check:
+    harness: pi-claude-code
+    model: claude-opus-5-5
+    effort: high
+    concurrency: 1
+  check_deep:
+    harness: pi-claude-code
+    model: claude-opus-5-5
+    effort: high
+    concurrency: 1
+
+  # Stage 2 verification & GitHub incremental recheck
+  verify:
+    harness: pi-claude-code
+    model: claude-opus-5-5
+    effort: high
+  recheck:
+    harness: agy
+    model: gemini-4-neon
+    effort: high
+
+  # Stage 3 consolidation & GitHub PR overview narrator
+  consolidate:
+    harness: pi-claude-code
+    model: claude-opus-5-5
+    effort: high
+  describe:
+    harness: agy
+    model: gemini-4-neon
+    effort: high
+
+  # Cross-repo Atlas living product map updater
+  atlas:
+    harness: agy
+    model: gemini-4-neon
+    effort: high
+
+  # Interactive PR thread replies (requires in-process ReplyTools)
+  reply:
+    harness: pi-claude-code
+    model: claude-opus-5-5
+    effort: high

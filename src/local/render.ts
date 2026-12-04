@@ -2,7 +2,6 @@
  * A local review's report as text for a terminal, markdown for a file, or JSON for tools. Nothing here talks about
  * pushing or commenting: a local review's next step is to fix and run it again.
  */
-import { extLabel } from "../core/files.ts";
 import { redactSecrets } from "../core/redact.ts";
 import { type FunnelRow, plainText } from "../review/render.ts";
 import type { LocalFinding, LocalReport } from "./review.ts";
@@ -27,7 +26,7 @@ function render(r: LocalReport, format: LocalFormat): string {
 		md
 			? `# Bumblebee review: ${code(r.head.ref)} (${short(r.head.sha)}) against ${code(r.base.ref)} (${short(r.base.sha)})`
 			: `Bumblebee review: ${r.head.ref} (${short(r.head.sha)}) against ${r.base.ref} (${short(r.base.sha)})`,
-		`${r.files} file(s)${r.fileKinds?.length ? ` (${r.fileKinds.map((k) => `${k.count} ${k.label}`).join(" · ")})` : ""} · ${r.plan.units} unit(s) · ${r.plan.lines} line(s)${r.plan.size !== "normal" ? ` · size: ${r.plan.size}` : ""}`,
+		`${r.files} file(s) · ${r.plan.units} unit(s) · ${r.plan.lines} line(s)${r.plan.size !== "normal" ? ` · size: ${r.plan.size}` : ""}`,
 		"",
 	);
 
@@ -104,14 +103,14 @@ function render(r: LocalReport, format: LocalFormat): string {
 			`  ${s.scanner}${s.security ? " (security)" : ""}: ${s.completion}${s.findings ? `, ${s.findings} finding(s)` : ""}${s.completion !== "ok" && s.detail ? `: ${s.detail}` : ""}`,
 		);
 	out.push(
-		`  AI: ${r.ai.status}${r.ai.detail ? ` (${r.ai.detail})` : ""}${r.ai.models.length ? `; ${r.ai.models.join(", ")}` : ""}${r.ai.tokens ? `; ${r.ai.tokens} tokens` : ""}${r.ai.usd >= 0.01 ? `; $${r.ai.usd.toFixed(2)} billed to API keys (all models)` : ""}`,
+		`  AI: ${r.ai.status}${r.ai.detail ? ` (${r.ai.detail})` : ""}${r.ai.models.length ? `; ${r.ai.models.join(", ")}` : ""}${r.ai.tokens ? `; ${r.ai.tokens} tokens` : ""}`,
 	);
 	const t = r.measured?.timings;
 	if (t?.stages.length) {
 		const min = (ms: number) => Math.round(ms / 60_000);
 		const spans = t.stages
 			// a stage with nothing to do (no focused checks configured) is noise
-			.filter((s) => s.startMs !== undefined && s.state !== "cached" && (s.jobs > 0 || s.name === "ocr"))
+			.filter((s) => s.startMs !== undefined && s.state !== "cached" && s.jobs > 0)
 			.map((s) => `${s.name} ${min(s.startMs ?? 0)}–${min(s.endMs ?? t.totalMs)}m`);
 		const paused = t.pauses.reduce((n, p) => n + p.ms, 0);
 		out.push(
@@ -131,13 +130,6 @@ function render(r: LocalReport, format: LocalFormat): string {
 		out.push(
 			`  ${g.stage} didn't read ${g.paths.length} file(s) (${g.paths.slice(0, 5).join(", ")}${g.paths.length > 5 ? `, +${g.paths.length - 5} more` : ""}): ${g.reason.replace(/\s+/g, " ").slice(0, 240)}`,
 		);
-	const sk = r.ocrSkipped;
-	if (sk?.paths.length) {
-		const unread = sk.paths.filter((p) => !sk.hunterRead.includes(p));
-		out.push(
-			`  OCR doesn't read ${sk.paths.length} of the changed code file(s) (${exts(sk.paths)}); the Opus hunter covers them: ${unread.length ? `read ${sk.hunterRead.length}, missed ${unread.slice(0, 5).join(", ")}${unread.length > 5 ? `, +${unread.length - 5} more` : ""}` : "read all of them"}`,
-		);
-	}
 	if (r.plan.skipped.length) out.push(`  Not reviewed (generated, lock or excluded): ${r.plan.skipped.length} file(s)`);
 	for (const e of r.configErrors) out.push(`  config: ${e}`);
 	if (r.problems.length) {
@@ -148,19 +140,9 @@ function render(r: LocalReport, format: LocalFormat): string {
 	return `${out.join("\n")}\n`;
 }
 
-/** ".txt ×5, .svg ×2" */
-function exts(paths: readonly string[]): string {
-	const n = new Map<string, number>();
-	for (const p of paths) {
-		const e = extLabel(p);
-		n.set(e, (n.get(e) ?? 0) + 1);
-	}
-	return [...n].map(([e, k]) => `${e} ×${k}`).join(", ");
-}
-
-/** "AI review (Sol, verified by Opus)" → "Sol → Opus ✓": who found it, and who checked it. */
+/** "AI review (precision, verified)" → "precision ✓": who found it, and whether it checked out. */
 function shortSource(source: string, verified: boolean, deterministic = false): string {
-	const s = source.replace(/^AI review \((.*)\)$/, "$1").replace(/, verified by (\w+)/, " → $1");
+	const s = source.replace(/^AI review \((.*)\)$/, "$1").replace(/, verified$/, "");
 	// a scanner's or an ast-grep check's finding has nothing to verify
 	if (deterministic) return s;
 	return verified ? `${s} ✓` : `${s}, not verified`;

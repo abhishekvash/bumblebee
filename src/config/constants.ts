@@ -9,20 +9,9 @@ export type LogLevel = (typeof LOG_LEVELS)[number];
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
-export const PROVIDER_IDS = ["claude-code", "anthropic", "openai-codex", "openai", "typesafe"] as const;
+/** In-process pi-durable model provider(s): subscription-only Claude Code CLI via vendored `pi-claude-code`. */
+export const PROVIDER_IDS = ["claude-code"] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
-
-/**
- * How a vendor's models are reached (BB_ANTHROPIC_MODE, BB_OPENAI_MODE):
- *   auto:         the subscription login first, the API key as a fallback (when set);
- *   subscription: the login only, never the paid API;
- *   api:          the API key only.
- */
-export const VENDOR_MODES = ["auto", "subscription", "api"] as const;
-export type VendorMode = (typeof VENDOR_MODES)[number];
-
-/** Providers the operator can log into from the CLI (OAuth/device flows). */
-export const LOGIN_PROVIDERS = ["openai-codex"] as const;
 
 export const SERVER_DEFAULTS = {
 	dataDir: "/data",
@@ -52,27 +41,17 @@ export const ADMIN_DEFAULTS = {
 	callTimeoutMs: 120_000,
 	reconcileCallTimeoutMs: 600_000,
 	osvRefreshCallTimeoutMs: 1_900_000,
-	loginDeadlineMs: 15 * 60_000,
 } as const;
 
 export const MODEL_DEFAULTS = {
 	opusModel: "claude-opus-5-5",
-	solModel: "gpt-6.1-sol",
-	astraModel: "gpt-6.2-astra",
-	designProvider: "openai-codex" as ProviderId,
-	designModel: "gpt-6.2-sol",
-	designEffort: "high" as ThinkingLevel,
-	ocrModel: "gpt-6.2-sol",
-	ocrEffort: "high" as ThinkingLevel,
-	typesafeModel: "jev-latest",
-	dailyApiBudgetUsd: 20,
-	providerCaps: {
-		"openai-codex": 4,
-		"claude-code": 2,
-		openai: 4,
-		anthropic: 4,
-		typesafe: 8,
-	} satisfies Record<ProviderId, number>,
+	agyModel: "gemini-4-neon",
+	defaultEffort: "high" as ThinkingLevel,
+	/** Default concurrency caps per subscription quota pool. */
+	poolCaps: {
+		claude: 2,
+		antigravity: 3,
+	} as Record<string, number>,
 } as const;
 
 export const PIPELINE_DEFAULTS = {
@@ -81,31 +60,30 @@ export const PIPELINE_DEFAULTS = {
 	nudgeUnits: 3,
 	maxUnits: 8,
 	huntParallel: 4,
-	/** Files per hunter conversation: more and it runs out of turns before it reports (a 41-file unit did). */
+	/** Files per Stage 1 reviewer conversation: more and it runs out of turns before reporting. */
 	huntBatchFiles: 12,
 	designParallel: 3,
-	checkParallel: 2,
-	ocrConcurrencySubscription: 4,
-	ocrConcurrencyApi: 2,
-	ocrBaseTimeoutMin: 30,
-	ocrPerUnitTimeoutMin: 3,
-	ocrMaxTimeoutMin: 180,
+	checkParallel: 1,
 	/** How many times one review may stop for an unavailable model and come back (src/durable/unavailable.ts). */
 	modelRetries: 6,
-	/** OCR reports a usage limit without a reset time: retry after this long. */
-	ocrQuotaWaitMs: 30 * 60_000,
-	ocrExtraHeaders: "session-id={ocr_session_key}",
 } as const;
 
 export const EMBED_DEFAULTS = {
-	model: "text-embedding-3-large",
-	dims: 1024,
+	model: "gemini-embedding-2",
+	dims: 768,
+	decisionModel: "gemini-decision-1",
+	geminiBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
+	/** Soft daily ceiling on Gemini API requests (embeddings + decisions) to prevent runaway spend. */
+	geminiDailyCalls: 5000,
+	/** Bumped whenever chunking or embedding prompt format changes, forcing snapshot rebuilds. */
+	chunkerVersion: 2,
+	promptVersion: 2,
 	maxChunks: 100_000,
 	cacheMaxBytes: 2 * 1024 ** 3,
-	chunkLines: 120,
-	chunkBytes: 6000,
+	chunkLines: 45,
+	chunkBytes: 1800,
 	requestBytes: 250_000,
-	requestInputs: 96,
+	requestInputs: 64,
 	requestTimeoutMs: 60_000,
 } as const;
 
@@ -135,7 +113,7 @@ export const ATLAS_DEFAULTS = {
 	maxPendingPrs: 30,
 	maxSourcePrsPerFeature: 20,
 	refreshCooldownMs: 5 * 60_000,
-	effort: "medium" as ThinkingLevel,
+	effort: "high" as ThinkingLevel,
 	mcpBodyMaxBytes: 1 << 20,
 	bundleBodyMaxBytes: 10 << 20,
 	maxReviewDeferrals: 5,

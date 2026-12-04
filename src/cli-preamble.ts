@@ -1,7 +1,8 @@
 /**
- * First import of `src/cli.ts`: runs before anything else is loaded. `bumblebee review` prints its report on stdout,
- * so its logs must go to stderr, which `src/log.ts` decides when it is first imported.
+ * First import of `src/cli.ts`: runs before anything else is loaded. Loads `.env.local` / `.env` from Bumblebee's
+ * root (without overriding shell env), and routes `bumblebee review` logs to stderr before `src/log.ts` initializes.
  */
-import { routeLogsToStderr } from "./config/env.ts";
+import { loadDotEnvFiles, routeLogsToStderr } from "./config/env.ts";
 
+loadDotEnvFiles();
 if (process.argv[2] === "review") routeLogsToStderr();

@@ -5,22 +5,14 @@
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createRegistry, defineExtension, Harness, type Report, type Storage } from "@earendil-works/pi-durable";
 import { REVIEWER_CODEMODE } from "../agents/codemode.ts";
-import { ReviewerTools } from "../agents/tools.ts";
-import { AtlasEditorTools } from "../atlas/editor.ts";
 import { errorMessage, serializeError, toError } from "../core/errors.ts";
 import { redactSecrets } from "../core/redact.ts";
+import { PiHarnessTools } from "../harnesses/pi-adapter.ts";
 import { log } from "../log.ts";
 import type { createBumblebeeModels } from "../models/index.ts";
-import { ConsolidateTools } from "../review/consolidate.ts";
-import { DescribeTools } from "../review/describe.ts";
-import { DesignTools } from "../review/design/task.ts";
-import { HuntTools } from "../review/hunt.ts";
-import { RecheckTools } from "../review/recheck.ts";
-import { VerifyTools } from "../review/verify.ts";
 import { captureDegraded, captureError } from "../sentry.ts";
 import { AtlasMergeTask } from "./tasks/atlas-merge.ts";
 import { ReconcileTask } from "./tasks/reconcile.ts";
-import { ReplyTools } from "./tasks/reply-tools.ts";
 import { ReplyTask } from "./tasks/reply.ts";
 import { ReviewRequeueTask, ReviewTask } from "./tasks/review.ts";
 
@@ -128,16 +120,8 @@ export async function openHarness(
 	const registry = createRegistry();
 	registry.install(defineExtension({ name: "bb.tasks", tasks: opts?.tasks ?? ALL_TASKS }));
 	// tool extensions are selected per conversation by name and resolved against this registry
-	registry.install(ReviewerTools);
+	registry.install(PiHarnessTools);
 	registry.install(REVIEWER_CODEMODE);
-	registry.install(ReplyTools);
-	registry.install(DesignTools);
-	registry.install(VerifyTools);
-	registry.install(HuntTools);
-	registry.install(ConsolidateTools);
-	registry.install(RecheckTools);
-	registry.install(DescribeTools);
-	registry.install(AtlasEditorTools);
 	return Harness.open(
 		storage,
 		{

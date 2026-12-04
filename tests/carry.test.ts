@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { MemoryStorage } from "@earendil-works/pi-durable";
-import { type CarryScope, carriedOcr, carriedSubagent, clear, load, save, use } from "../src/durable/carry.ts";
+import { type CarryScope, carriedSubagent, clear, load, save, use } from "../src/durable/carry.ts";
 import { openHarness } from "../src/durable/harness.ts";
 import type { AnyRuntime } from "../src/durable/util.ts";
 
@@ -22,7 +22,6 @@ describe("carry: what a rate-limited review hands its re-review", () => {
 		const carried = {
 			stages: { hunt: '{"done":1}' },
 			subagents: { "hunt-abc": { status: "done" } },
-			ocr: { status: "done" },
 		};
 		await h.commit(async (tx) => {
 			await save(tx, pr, scope, carried);
@@ -44,14 +43,13 @@ describe("carry: what a rate-limited review hands its re-review", () => {
 		await use(7, carried, async () => {
 			assert.deepEqual(carriedSubagent(7, "hunt-abc"), { status: "done" });
 			assert.equal(carriedSubagent(8, "hunt-abc"), undefined, "another task never sees it");
-			assert.deepEqual(carriedOcr(7), { status: "done" });
 		});
 		assert.equal(carriedSubagent(7, "hunt-abc"), undefined, "gone once the phase is done");
 
 		await h.commit(async (tx) => {
 			await clear(tx, pr);
 		}, ctx);
-		assert.deepEqual(await load(rt, pr, scope, ctx), { stages: {}, subagents: {}, ocr: null });
+		assert.deepEqual(await load(rt, pr, scope, ctx), { stages: {}, subagents: {} });
 		await h.close(ctx);
 	});
 });

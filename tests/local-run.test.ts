@@ -15,7 +15,7 @@ describe("local review runs", () => {
 		assert.ok(!("busy" in r), "not busy");
 		return r;
 	};
-	const carried = { stages: {}, subagents: { "hunt-1": { status: "done" } }, ocr: null };
+	const carried = { stages: {}, subagents: { "hunt-1": { status: "done" } } };
 
 	it("keeps the id (even with nothing finished) and the finished work for the next run, until the review finishes", () => {
 		const dir = join(root, "a");

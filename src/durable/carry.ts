@@ -1,15 +1,14 @@
 /**
  * Work a review that stopped for an unavailable model hands to the review queued to replace it, so the re-review
- * doesn't pay again for what was finished: whole stages (focused checks, design review, the hunter), every finished
- * subagent run (a hunter unit, a verifier chunk, the consolidator: by their content-hashed keys, so a changed input
- * never matches) and OCR's result. The one place that knows what is carried, under which conditions, and how a
- * task gets it back.
+ * doesn't pay again for what was finished: whole stage-1 stages (focused checks, design review, precision, hunt) and
+ * every finished harness run (a stage-1 unit, a verifier chunk, the consolidator: by their content-hashed keys, so a
+ * changed input or harnesses.yml edit never matches).
  *
  *   stopping:  const c = await collect(runtime, context);  …  await save(tx, pr, scope, c);
  *   re-review: const c = await load(runtime, pr, scope, context);  await use(runtime.taskId, c, () => runStages(…));
  *
- * `runSubagent` calls `remember` for each finished run and `carriedSubagent` before starting one; `ocrStage` calls
- * `carriedOcr`. Outside `use`, both find nothing.
+ * `HarnessRunner` calls `remember` for each finished run and `carriedSubagent` before starting one. Outside `use`,
+ * lookups find nothing.
  */
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonObject, Tx } from "@earendil-works/pi-durable";
@@ -17,7 +16,7 @@ import type { PrKey } from "../core/pr-key.ts";
 import { StageCarryDoc, SubagentDoneDoc } from "./docs.ts";
 import type { AnyRuntime } from "./util.ts";
 
-/** What must match for carried work to apply: the same code, policy and review scope. */
+/** What must match for carried work to apply: the same code, policy, plan, and review scope. */
 export type CarryScope = {
 	generation: number;
 	headSha: string;
@@ -25,21 +24,26 @@ export type CarryScope = {
 	configSha: string;
 	aiOn: boolean;
 	forced: boolean;
+	planDigest?: string;
 };
 
 export type Carried = {
 	/** Stage name → its stored output, as the stage memo stores it. */
 	stages: Record<string, string>;
 	subagents: Record<string, JsonObject>;
-	ocr: JsonObject | null;
 };
 
-/** Stage-1 stages whose whole output carries (independent of OCR, which is what usually ran out). */
-const WHOLE_STAGES = ["checks", "design", "hunt"] as const;
+/** Stage-1 stages whose whole output carries across retries. */
+const WHOLE_STAGES = ["checks", "design", "hunt", "precision"] as const;
 
-const scopeKey = (s: CarryScope) => JSON.stringify({ aiOn: s.aiOn, forced: s.forced });
+const scopeKey = (s: CarryScope) =>
+	JSON.stringify({
+		aiOn: s.aiOn,
+		forced: s.forced,
+		...(s.planDigest ? { planDigest: s.planDigest } : {}),
+	});
 
-/** A finished subagent run of this task (called by `runSubagent`). */
+/** A finished harness run of this task (called by `HarnessRunner`). */
 export async function remember(runtime: AnyRuntime, key: string, result: JsonObject, context: Context): Promise<void> {
 	await runtime.commit(async (tx: Tx) => {
 		(await tx.doc(SubagentDoneDoc, runtime.taskId, "runs", null)).results[key] = result;
@@ -48,12 +52,12 @@ export async function remember(runtime: AnyRuntime, key: string, result: JsonObj
 }
 
 /**
- * Everything this task finished: its whole stage-1 stages (read through `stageOutput`, the task's own stage store),
- * its finished subagent runs, and OCR's result (under `ocrKey`).
+ * Everything this task finished: its whole stage-1 stages (read through `stageOutput`, the task's own stage store)
+ * and its finished harness runs.
  */
 export async function collect(
 	runtime: AnyRuntime,
-	a: { stageOutput: (name: string) => Promise<string | undefined>; ocrKey: string },
+	a: { stageOutput: (name: string) => Promise<string | undefined> },
 	context: Context,
 ): Promise<Carried> {
 	const stages: Record<string, string> = {};
@@ -62,8 +66,7 @@ export async function collect(
 		if (out) stages[name] = out;
 	}
 	const runs = await runtime.snapshot(SubagentDoneDoc, runtime.taskId, "runs", context).catch(() => undefined);
-	const ocr = await runtime.memo<JsonObject>(a.ocrKey, context).catch(() => undefined);
-	return { stages, subagents: { ...runs?.results }, ocr: ocr ?? null };
+	return { stages, subagents: { ...runs?.results } };
 }
 
 /**
@@ -75,7 +78,6 @@ export function merge(prev: Carried | undefined, next: Carried): Carried {
 	return {
 		stages: { ...prev.stages, ...next.stages },
 		subagents: { ...prev.subagents, ...next.subagents },
-		ocr: next.ocr ?? prev.ocr,
 	};
 }
 
@@ -88,19 +90,20 @@ export async function save(tx: Tx, pr: PrKey, scope: CarryScope, c: Carried): Pr
 		doc.deltaFrom === scope.deltaFrom &&
 		doc.configSha === scope.configSha &&
 		doc.scope === scopeKey(scope);
-	const kept = same ? merge({ stages: doc.stages ?? {}, subagents: doc.subagents ?? {}, ocr: doc.ocr ?? null }, c) : c;
+	const kept = same ? merge({ stages: doc.stages ?? {}, subagents: doc.subagents ?? {} }, c) : c;
 	c = kept;
 	doc.generation = scope.generation;
 	doc.headSha = scope.headSha;
 	doc.deltaFrom = scope.deltaFrom;
 	doc.configSha = scope.configSha;
 	doc.scope = scopeKey(scope);
+	if (scope.planDigest !== undefined) doc.planDigest = scope.planDigest;
 	doc.stages = c.stages;
 	doc.subagents = c.subagents;
-	doc.ocr = c.ocr;
+	doc.ocr = null;
 }
 
-/** What was kept for a re-review in `scope`, or nothing (another head, delta, policy or scope). */
+/** What was kept for a re-review in `scope`, or nothing (another head, delta, policy, plan, or scope). */
 export async function load(
 	runtime: AnyRuntime,
 	pr: PrKey,
@@ -111,7 +114,7 @@ export async function load(
 	if (!c || c.generation !== scope.generation || c.headSha !== scope.headSha) return undefined;
 	if (c.deltaFrom !== scope.deltaFrom || c.configSha !== scope.configSha || c.scope !== scopeKey(scope))
 		return undefined;
-	return { stages: c.stages, subagents: c.subagents ?? {}, ocr: c.ocr ?? null };
+	return { stages: c.stages, subagents: c.subagents ?? {} };
 }
 
 /** Drop what was kept for `pr` (a review that used it finished). */
@@ -125,7 +128,7 @@ export async function clear(tx: Tx, pr: PrKey): Promise<void> {
 /** Carried work being reused, by task (in-process: only while that task's phase runs `use`). */
 const live = new Map<string, Carried>();
 
-/** Run `fn` with `c` available to this task's subagents and OCR stage. */
+/** Run `fn` with `c` available to this task's harness runs. */
 export async function use<T>(taskId: unknown, c: Carried | undefined, fn: () => Promise<T>): Promise<T> {
 	if (!c) return fn();
 	const id = String(taskId);
@@ -139,8 +142,4 @@ export async function use<T>(taskId: unknown, c: Carried | undefined, fn: () => 
 
 export function carriedSubagent(taskId: unknown, key: string): JsonObject | undefined {
 	return live.get(String(taskId))?.subagents[key];
-}
-
-export function carriedOcr(taskId: unknown): JsonObject | undefined {
-	return live.get(String(taskId))?.ocr ?? undefined;
 }

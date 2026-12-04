@@ -5,13 +5,11 @@ import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
-import { parseClientFrame, parseServerFrame } from "../src/admin/login.ts";
 import { callAdmin, serveAdmin } from "../src/admin/socket.ts";
-import { ensureTaskConversation, parseSubagentDone } from "../src/agents/subagent.ts";
 import type { AnyRuntime } from "../src/durable/util.ts";
+import { ensureTaskConversation } from "../src/harnesses/pi-adapter.ts";
 import { parseConsolidateNote } from "../src/review/consolidate.ts";
 import { parseHuntNote } from "../src/review/hunt.ts";
-import { parseOcrEnvelope, parseOcrPreview, parseOcrSessions } from "../src/review/ocr-review.ts";
 import { parseVerifyNote } from "../src/review/verify.ts";
 import { parseActionlintOutput, parseZizmorOutput } from "../src/scanners/advisory.ts";
 import { parseBetterleaksReport } from "../src/scanners/betterleaks.ts";
@@ -120,59 +118,11 @@ describe("scanner & tool output schemas (null tolerance + rejection)", () => {
 	});
 });
 
-describe("OCR output schemas (null tolerance + per-item resilience)", () => {
-	it("parseOcrSessions tolerates null end_time and skips malformed elements", () => {
-		const sessions = parseOcrSessions([
-			{
-				session_id: "s1",
-				diff_from: "a",
-				diff_to: "b",
-				model: "gpt-6.2-sol",
-				completed_files: 3,
-				end_time: null,
-				aborted: null,
-			},
-			{ not_a_session: true },
-			null,
-		]);
-		assert.equal(sessions.length, 1);
-		assert.equal(sessions[0]?.session_id, "s1");
-	});
-
-	it("parseOcrEnvelope tolerates null summary/status and filters bad comments individually", () => {
-		const env = parseOcrEnvelope({
-			status: null,
-			summary: { total_tokens: null },
-			comments: [
-				{ path: "src/a.ts", start_line: 5, content: "Null dereference.", severity: null, category: null },
-				{ path: "../escape.ts", start_line: 1, content: "bad path" },
-				"not-an-object",
-			],
-		});
-		assert.ok(env);
-		assert.equal(env.comments.length, 1);
-		assert.equal(env.comments[0]?.path, "src/a.ts");
-	});
-
-	it("parseOcrPreview skips malformed entries without dropping valid files", () => {
-		const pv = parseOcrPreview({
-			files: [
-				{ path: "src/a.ts", will_review: true, exclude_reason: null },
-				{ path: "dist/bundle.js", will_review: false, exclude_reason: "default_path" },
-				{ path: 123, will_review: true },
-				null,
-			],
-		});
-		assert.deepEqual(pv, {
-			"src/a.ts": { willReview: true },
-			"dist/bundle.js": { willReview: false, reason: "default_path" },
-		});
-	});
-});
-
 describe("subagent memos & stage note parsers", () => {
 	it("distinguishes missing submission from schema drift in hunt, verify, and consolidate", () => {
-		assert.deepEqual(parseHuntNote(undefined), { ok: false, missing: true, error: "ended without submit_hunt" });
+		const missHunt = parseHuntNote(undefined);
+		assert.equal(missHunt.ok, false);
+		if (!missHunt.ok) assert.equal(missHunt.missing, true);
 		const badHunt = parseHuntNote({ ledger: "wrong" });
 		assert.equal(badHunt.ok, false);
 		if (!badHunt.ok) assert.equal(badHunt.missing, false);
@@ -186,24 +136,6 @@ describe("subagent memos & stage note parsers", () => {
 		const badCons = parseConsolidateNote({ groups: [{ ids: "bad" }] });
 		assert.equal(badCons.ok, false);
 		if (!badCons.ok) assert.equal(badCons.missing, false);
-	});
-
-	it("parseSubagentDone returns undefined on absent memo and throws on corrupt stored memo", () => {
-		assert.equal(parseSubagentDone(undefined), undefined);
-		assert.throws(() => parseSubagentDone({ status: "done", findings: "corrupt" }), /corrupt subagent result memo/);
-		const ok = parseSubagentDone({
-			status: "done",
-			findings: [],
-			model: { provider: "anthropic", modelId: "claude-opus-5-5" },
-			fallback: false,
-			usage: { tokens: 10, usd: 0.01 },
-			reported: true,
-			notes: [],
-			calls: 1,
-			reads: [],
-			conversationId: 42,
-		});
-		assert.equal(ok?.conversationId, 42);
 	});
 
 	it("ensureTaskConversation returns the durable memo winner when racing", async () => {
@@ -243,7 +175,7 @@ describe("subagent memos & stage note parsers", () => {
 	});
 });
 
-describe("admin socket & login framing validation", () => {
+describe("admin socket validation", () => {
 	it("validates admin method results over unix socket and rejects invalid result payloads", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "bb-adm-test-"));
 		const sock = join(dir, "admin.sock");
@@ -253,7 +185,7 @@ describe("admin socket & login framing validation", () => {
 				paused: false,
 				scheduling: "running",
 				liveTasks: {},
-				providers: [{ id: "anthropic", configured: true }],
+				providers: [{ id: "claude-code", configured: true }],
 				admission: {},
 			}),
 			"refresh-osv": async () =>
@@ -267,33 +199,12 @@ describe("admin socket & login framing validation", () => {
 
 		const st = await callAdmin(sock, "status");
 		assert.equal(st.paused, false);
-		assert.equal(st.providers[0]?.id, "anthropic");
+		assert.equal(st.providers[0]?.id, "claude-code");
 
 		const ok = await callAdmin(sock, "refresh-osv");
 		assert.deepEqual(ok, { ok: true, detail: "refreshed" });
 
 		badMode = true;
 		await assert.rejects(() => callAdmin(sock, "refresh-osv"), /invalid result payload/);
-	});
-
-	it("parses login client and server frames into discriminated unions", () => {
-		const auth = parseServerFrame({ type: "event", event: { type: "auth_url", url: "https://example.com" } });
-		assert.equal(auth.success, true);
-		if (auth.success && auth.data.type === "event") {
-			assert.equal(auth.data.event.type, "auth_url");
-		}
-
-		const sel = parseServerFrame({
-			type: "prompt",
-			id: "1",
-			prompt: { type: "select", message: "Pick", options: [{ id: "a", label: "A" }] },
-		});
-		assert.equal(sel.success, true);
-		if (sel.success && sel.data.type === "prompt") {
-			assert.equal(sel.data.prompt.type, "select");
-		}
-
-		assert.equal(parseClientFrame({ type: "start", provider: "openai-codex" }).success, true);
-		assert.equal(parseServerFrame({ type: "unknown_frame" }).success, false);
 	});
 });

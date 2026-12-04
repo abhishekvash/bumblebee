@@ -1,12 +1,15 @@
 /**
- * Similarity index for the design check's reuse sweep (OpenAI embeddings):
+ * Similarity index for the design check's reuse sweep (Gemini Embedding 2):
  *
- *   chunk: symbol-ish blocks of source files (top-level function/class/const blocks via a light indentation
- *          scanner, fixed windows as fallback); imports/banners dropped.
- *   embed: OpenAI text-embedding-3-large, dimensions 1024, batched; every vector cached by
- *          sha256(model + text) in a content-addressed cache, so unchanged code is never re-embedded.
- *   store: per repo snapshot `<dir>/<sha>.json` (chunk metadata) + `<sha>.f32` (matrix), atomic `current` pointer.
- *   search: brute-force cosine top-k in memory.
+ *   chunk: symbol-ish blocks of source files (top-level declaration boundaries, max 45 lines / 1800 bytes);
+ *          imports/banners/tests dropped.
+ *   embed: Gemini `gemini-embedding-2` (`batchEmbedContents`, dimensions 768, L2-normalized), asymmetric
+ *          doc (`title: <path> | text: <body>`) vs query (`task: code retrieval | query: <sentence>`) prompts;
+ *          every vector cached by sha256(model + dims + chunkerVersion + promptVersion + text) in a content-addressed
+ *          cache, so unchanged code is never re-embedded.
+ *   store: per repo snapshot `<dir>/<sha>.json` (chunk metadata + versions) + `<sha>.f32` (matrix), atomic `current`.
+ *   overlay: zero-copy PR-head overlay (`snapshotAt`) re-chunking only files changed since merge-base.
+ *   search: brute-force cosine top-k in memory, yielding via setImmediate between queries.
  */
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, promises as fs } from "node:fs";
@@ -21,9 +24,9 @@ import { must } from "../core/must.ts";
 import { git } from "../git/workspace.ts";
 import { listBlobs, readBlobs } from "./blobs.ts";
 
-const SOURCE = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|java|kt|rb|rs|vue|svelte)$/;
+const SOURCE = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|java|kt|rb|rs|vue|svelte|css)$/;
 const SKIP =
-	/(^|\/)(node_modules|dist|build|vendor|\.next|coverage|__generated__|generated|migrations)\/|\.min\.js$|\.d\.ts$|(^|\/)(package-lock|pnpm-lock|yarn)\b/;
+	/(^|\/)(node_modules|dist|build|vendor|\.next|\.nuxt|coverage|__generated__|generated|migrations|__tests__|tests?)\/|\.min\.js$|\.d\.ts$|\.gen\.[jt]sx?$|\.(test|spec)\.[jt]sx?$|_test\.(py|go)$|(^|\/)test_[^/]*\.py$|(^|\/)(package-lock|pnpm-lock|yarn)\b/;
 
 export type Chunk = { path: string; start: number; end: number; hash: string; text: string };
 
@@ -31,18 +34,21 @@ export function isIndexable(path: string): boolean {
 	return SOURCE.test(path) && !SKIP.test(path);
 }
 
-const BOILER = /^\s*(import\s|from\s+\S+\s+import|export\s+\*\s+from|package\s|#!|\/\/|#\s|\/\*|\*)/;
+const BOILER =
+	/^\s*(import\s|from\s+\S+\s+import|export\s*\{|export\s*\*|\}\s*from\s|package\s|#!|\/\/|#\s|\/\*|\*|"""|''')/;
 
 const bytes = (t: string) => Buffer.byteLength(t, "utf8");
 
-/** The exact text embedded for a chunk. */
-const embedText = (c: { path: string; text: string }) => `${c.path}\n${c.text}`;
+/** Asymmetric Gemini Embedding 2 document prompt (mirrors ~/.agents/skills/design-review/scripts/code_search.py). */
+const docEmbedText = (c: { path: string; text: string }) => `title: ${c.path} | text: ${c.text}`;
 
-const EmbeddingsResponseSchema = z.object({
-	data: z.array(
+/** Asymmetric Gemini Embedding 2 query prompt. */
+const queryEmbedText = (sentence: string) => `task: code retrieval | query: ${sentence}`;
+
+const GeminiBatchResponseSchema = z.object({
+	embeddings: z.array(
 		z.object({
-			index: z.number().int(),
-			embedding: z.array(z.number().refine(Number.isFinite)),
+			values: z.array(z.number().refine(Number.isFinite)),
 		}),
 	),
 });
@@ -51,6 +57,8 @@ const SnapshotMetaSchema = z.object({
 	sha: z.string(),
 	model: z.string(),
 	dims: z.number().int().positive(),
+	chunkerVersion: z.number().int().optional(),
+	promptVersion: z.number().int().optional(),
 	chunks: z.array(
 		z.object({
 			path: z.string(),
@@ -61,10 +69,21 @@ const SnapshotMetaSchema = z.object({
 	),
 });
 
+function isBoilerplate(text: string): boolean {
+	const body = text
+		.split("\n")
+		.map((l) => l.trim())
+		.filter(Boolean);
+	if (body.length === 0) return true;
+	const noise = body.filter(
+		(l) => BOILER.test(l) || l === ")" || l === "}" || l === "};" || l === "});" || l === "]",
+	).length;
+	return noise / body.length >= 0.6;
+}
+
 /**
  * Split a file into symbol-sized chunks: start a chunk at each top-level declaration; a declaration longer than
- * `chunkLines` lines or `chunkBytes` bytes continues in further chunks, so nothing is dropped and every chunk's line
- * range is exactly the text embedded for it.
+ * `chunkLines` lines or `chunkBytes` bytes continues in further chunks. Import/comment-only boilerplate is dropped.
  */
 export function chunkFile(
 	path: string,
@@ -77,8 +96,8 @@ export function chunkFile(
 	const decl =
 		/^(export\s+)?(default\s+)?(async\s+)?(function|class|const|let|interface|type|enum|def|func|struct)\b|^(export\s+)?[A-Za-z_$][\w$]*\s*[:=]\s*(async\s*)?\(|^@\w+|^(pub\s+)?(fn|impl|struct|trait)\b/;
 	for (const [i, line] of lines.entries()) if (decl.test(line)) starts.push(i);
-	if (starts.length === 0) for (let i = 0; i < lines.length; i += 80) starts.push(i);
-	const budget = EMBED_DEFAULTS.chunkBytes - bytes(path) - 1;
+	if (starts.length === 0) for (let i = 0; i < lines.length; i += EMBED_DEFAULTS.chunkLines) starts.push(i);
+	const budget = Math.max(400, EMBED_DEFAULTS.chunkBytes - bytes(path) - 20);
 	const chunks: Chunk[] = [];
 	for (const [k, startLine] of starts.entries()) {
 		let s = startLine;
@@ -100,17 +119,20 @@ export function chunkFile(
 				e++;
 			}
 			let body = lines.slice(s, e).join("\n");
-			while (bytes(body) > budget) body = body.slice(0, Math.floor(body.length * 0.9)); // one very long line
+			while (bytes(body) > budget) body = body.slice(0, Math.floor(body.length * 0.9));
 			body = body.trimEnd();
-			const t = embedText({ path, text: body });
-			if (body.trim().length >= 40)
+			if (body.trim().length >= 40 && !isBoilerplate(body)) {
+				const t = docEmbedText({ path, text: body });
 				chunks.push({
 					path,
 					start: s + 1,
 					end: e,
-					hash: createHash("sha256").update(`${model}:${dims}\n${t}`).digest("hex"),
+					hash: createHash("sha256")
+						.update(`${model}:${dims}:c${EMBED_DEFAULTS.chunkerVersion}:p${EMBED_DEFAULTS.promptVersion}\n${t}`)
+						.digest("hex"),
 					text: body,
 				});
+			}
 			s = e;
 		}
 	}
@@ -172,18 +194,23 @@ class VectorCache {
 
 export type EmbedOptions = {
 	readonly apiKey?: string;
+	readonly baseUrl?: string;
 	readonly model?: string;
 	readonly dims?: number;
 	readonly signal?: AbortSignal;
+	/** Optional daily call quota hook (called once per HTTP batch). */
+	readonly consumeCall?: () => void;
 	/** Called with each validated batch as it completes (`offset` = index of its first text). */
 	readonly onBatch?: (offset: number, vectors: Float32Array[]) => Promise<void>;
 };
 
 export async function embed(texts: readonly string[], opts: EmbedOptions = {}): Promise<Float32Array[]> {
 	const apiKey = opts.apiKey;
-	if (!apiKey) throw new Error("OPENAI_API_KEY is not set (needed for the design-check similarity index)");
+	if (!apiKey) throw new Error("GEMINI_API_KEY is not set (needed for the design-check similarity index)");
 	const model = opts.model ?? EMBED_DEFAULTS.model;
 	const dims = opts.dims ?? EMBED_DEFAULTS.dims;
+	const baseUrl = (opts.baseUrl ?? EMBED_DEFAULTS.geminiBaseUrl).replace(/\/+$/, "");
+	const url = `${baseUrl}/models/${encodeURIComponent(model)}:batchEmbedContents`;
 	const out: Float32Array[] = [];
 	for (let i = 0; i < texts.length;) {
 		const input: string[] = [];
@@ -200,16 +227,23 @@ export async function embed(texts: readonly string[], opts: EmbedOptions = {}): 
 		let vectors: Float32Array[];
 		for (;;) {
 			opts.signal?.throwIfAborted();
+			opts.consumeCall?.();
 			const signal = opts.signal
 				? AbortSignal.any([opts.signal, AbortSignal.timeout(EMBED_DEFAULTS.requestTimeoutMs)])
 				: AbortSignal.timeout(EMBED_DEFAULTS.requestTimeoutMs);
 			let res: Response;
 			let body: unknown;
 			try {
-				res = await fetch("https://api.openai.com/v1/embeddings", {
+				res = await fetch(url, {
 					method: "POST",
-					headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-					body: JSON.stringify({ model, input, dimensions: dims }),
+					headers: { "x-goog-api-key": apiKey, "content-type": "application/json" },
+					body: JSON.stringify({
+						requests: input.map((text) => ({
+							model: `models/${model}`,
+							content: { parts: [{ text }] },
+							outputDimensionality: dims,
+						})),
+					}),
 					signal,
 				});
 				body = res.ok ? await res.json() : await res.text();
@@ -226,7 +260,7 @@ export async function embed(texts: readonly string[], opts: EmbedOptions = {}): 
 				await sleep(1000 * 2 ** attempt, opts.signal);
 				continue;
 			}
-			throw new Error(`embeddings HTTP ${res.status}: ${String(body).slice(0, 300)}`);
+			throw new Error(`gemini embeddings HTTP ${res.status}: ${String(body).slice(0, 300)}`);
 		}
 		await opts.onBatch?.(i, vectors);
 		out.push(...vectors);
@@ -239,26 +273,40 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 	return delay(ms, undefined, signal ? { signal } : undefined);
 }
 
-/** Exactly one finite `dims`-length vector per input, by index. */
+/** Exactly one finite `dims`-length vector per input, in request order. */
 function validEmbeddings(body: unknown, n: number, dims: number): Float32Array[] {
-	const parsed = EmbeddingsResponseSchema.safeParse(body);
-	if (!parsed.success || parsed.data.data.length !== n) throw new Error(`embeddings: expected ${n} vectors`);
-	const out: (Float32Array | undefined)[] = Array.from({ length: n });
-	for (const d of parsed.data.data) {
-		if (d.index < 0 || d.index >= n || out[d.index]) throw new Error("embeddings: missing or duplicate index");
-		if (d.embedding.length !== dims) throw new Error(`embeddings: vector ${d.index} is not ${dims} finite numbers`);
-		out[d.index] = Float32Array.from(d.embedding);
+	const parsed = GeminiBatchResponseSchema.safeParse(body);
+	if (!parsed.success || parsed.data.embeddings.length !== n) {
+		throw new Error(`gemini embeddings: expected ${n} vectors`);
 	}
-	return out.map((v, i) => must(v, `embeddings: missing vector ${i}`));
+	return parsed.data.embeddings.map((e, i) => {
+		if (e.values.length !== dims) throw new Error(`gemini embeddings: vector ${i} is not ${dims} finite numbers`);
+		return normalize(Float32Array.from(e.values));
+	});
 }
 
 export type Snapshot = {
 	sha: string;
 	model: string;
 	dims: number;
+	chunkerVersion?: number;
+	promptVersion?: number;
 	chunks: Omit<Chunk, "text">[];
 	matrix: Float32Array;
 };
+
+/** Whether `snap` matches the current embedding model, dims, chunker, and prompt versions. */
+export function snapshotMatchesConfig(
+	snap: Pick<Snapshot, "model" | "dims" | "chunkerVersion" | "promptVersion">,
+	cfg: EmbedConfig,
+): boolean {
+	return (
+		snap.model === cfg.model &&
+		snap.dims === cfg.dims &&
+		snap.chunkerVersion === EMBED_DEFAULTS.chunkerVersion &&
+		snap.promptVersion === EMBED_DEFAULTS.promptVersion
+	);
+}
 
 /** One build per snapshot dir at a time (reviews of two PRs can both find the index missing). */
 const buildQueue = new KeyedQueue();
@@ -268,6 +316,7 @@ export type BuildSnapshotOptions = {
 	readonly config: EmbedConfig;
 	readonly maxFiles?: number;
 	readonly signal?: AbortSignal;
+	readonly consumeCall?: () => void;
 	/** Only build when `sha` is ahead of the current snapshot (checked under the build lock: never roll back). */
 	readonly forwardOnly?: (current: string) => Promise<boolean>;
 };
@@ -280,10 +329,12 @@ export function buildSnapshot(
 	opts: BuildSnapshotOptions,
 ): Promise<{ files: number; chunks: number; embedded: number; cached: number; ms: number; truncated: boolean }> {
 	return buildQueue.run(dir, async () => {
-		const current = (await fs.readFile(join(dir, "current"), "utf8").catch(() => "")).trim();
+		const existing = await loadSnapshot(dir).catch(() => undefined);
 		const none = { files: 0, chunks: 0, embedded: 0, cached: 0, ms: 0, truncated: false };
-		if (current === sha) return none;
-		if (current && opts.forwardOnly && !(await opts.forwardOnly(current))) return none;
+		const compatible = existing !== undefined && snapshotMatchesConfig(existing, opts.config);
+		// A model/dims/chunker/prompt upgrade forces a rebuild even when `sha` hasn't moved.
+		if (compatible && existing.sha === sha) return none;
+		if (compatible && existing.sha && opts.forwardOnly && !(await opts.forwardOnly(existing.sha))) return none;
 		return buildSnapshotLocked(mirror, sha, dir, opts);
 	});
 }
@@ -302,7 +353,7 @@ async function buildSnapshotLocked(
 	let truncated = false;
 	await readBlobs(
 		mirror,
-		files.filter((b) => b.size <= 400_000),
+		files.filter((b) => b.size <= 256_000),
 		(b, text) => {
 			if (chunks.length >= maxChunks) {
 				truncated = true;
@@ -314,9 +365,16 @@ async function buildSnapshotLocked(
 		},
 	);
 	const matrix = new Float32Array(chunks.length * dims);
-	const embedded = await fillVectors(chunks, matrix, 0, cache, opts.config, opts.signal);
+	const embedded = await fillVectors(chunks, matrix, 0, cache, opts.config, opts.signal, opts.consumeCall);
 	await fs.mkdir(dir, { recursive: true });
-	const meta = { sha, model, dims, chunks: chunks.map(({ text: _t, ...c }) => c) };
+	const meta = {
+		sha,
+		model,
+		dims,
+		chunkerVersion: EMBED_DEFAULTS.chunkerVersion,
+		promptVersion: EMBED_DEFAULTS.promptVersion,
+		chunks: chunks.map(({ text: _t, ...c }) => c),
+	};
 	const tag = `${process.pid}.${randomUUID()}.tmp`;
 	const tmpJson = join(dir, `${sha}.json.${tag}`);
 	const tmpF32 = join(dir, `${sha}.f32.${tag}`);
@@ -337,7 +395,6 @@ async function buildSnapshotLocked(
 		throw e;
 	}
 	// keep the 2 newest snapshots
-	// oldest first (readdir's order is arbitrary): the previous generation, which a reader may still be loading, stays
 	const snaps = (
 		await Promise.all(
 			(await fs.readdir(dir))
@@ -364,10 +421,6 @@ async function buildSnapshotLocked(
 	};
 }
 
-/**
- * Puts each chunk's normalized vector into `matrix` from row `row0` on: from the cache, else embedded (and cached as
- * each batch lands, so a later failure doesn't throw away what was already paid for). Returns how many were embedded.
- */
 async function fillVectors(
 	chunks: readonly Chunk[],
 	matrix: Float32Array,
@@ -375,8 +428,9 @@ async function fillVectors(
 	cache: VectorCache,
 	config: EmbedConfig,
 	signal: AbortSignal | undefined,
+	consumeCall: (() => void) | undefined,
 ): Promise<number> {
-	const { model, dims, apiKey } = config;
+	const { model, dims, apiKey, baseUrl } = config;
 	const missing: number[] = [];
 	for (let i = 0; i < chunks.length; i += 256) {
 		const got = await Promise.all(chunks.slice(i, i + 256).map((c) => cache.get(c.hash)));
@@ -387,12 +441,14 @@ async function fillVectors(
 	}
 	if (missing.length)
 		await embed(
-			missing.map((idx) => embedText(must(chunks[idx], `missing chunk at ${idx}`))),
+			missing.map((idx) => docEmbedText(must(chunks[idx], `missing chunk at ${idx}`))),
 			{
 				...(apiKey ? { apiKey } : {}),
+				baseUrl,
 				model,
 				dims,
 				...(signal ? { signal } : {}),
+				...(consumeCall ? { consumeCall } : {}),
 				onBatch: async (offset, vectors) => {
 					for (const [k, v] of vectors.entries()) {
 						const idx = must(missing[offset + k], `missing index at ${offset + k}`);
@@ -406,49 +462,41 @@ async function fillVectors(
 	return missing.length;
 }
 
-/**
- * What a review searches: the shared snapshot with the files its PR changes (since it branched off the snapshot's
- * history) hidden, and a small layer of those files as they are at the PR's head. Nothing is copied: `search` skips the
- * hidden rows of the shared matrix and then scans the layer.
- */
 export type Overlay = {
 	readonly base: Snapshot;
-	/** Paths whose snapshot chunks are hidden: everything the PR (and a stack under it) changed, deleted included. */
 	readonly hidden: ReadonlySet<string>;
-	/** The changed files as they are at `layer.sha` (the PR's head). */
 	readonly layer: Snapshot;
 };
 export type SearchIndex = Snapshot | Overlay;
 
-/** Most files a layer re-chunks (a PR that changes more is mostly generated or vendored code). */
 const LAYER_MAX_FILES = 5000;
 
 /**
- * The shared snapshot in `dir` as a review at `head` should see it: the default branch (however far it has moved on)
- * plus what the PR changed since it branched off, and nothing the PR deleted. The files that differ between the merge
- * base and `head` are hidden in the snapshot and chunked at `head` into a layer (vectors from the content cache, else
- * embedded); files `main` changed since the PR branched keep their newer `main` version, and the shared snapshot (which
- * only moves forward, and other reviews read) is never changed. The snapshot itself when nothing differs; undefined
- * when there is no snapshot yet. Throws when git or the embedding call fails (the caller degrades to text search).
+ * The shared snapshot in `dir` as a review at `head` should see it: the default branch plus what the PR changed
+ * since it branched off, and nothing the PR deleted.
  */
 export async function snapshotAt(
 	dir: string,
 	mirror: string,
 	head: string,
-	opts: { readonly cacheDir: string; readonly config: EmbedConfig; readonly signal?: AbortSignal },
+	opts: {
+		readonly cacheDir: string;
+		readonly config: EmbedConfig;
+		readonly signal?: AbortSignal;
+		readonly consumeCall?: () => void;
+	},
 ): Promise<SearchIndex | undefined> {
 	const base = await loadSnapshot(dir);
 	if (!base) return undefined;
 	const { model, dims, maxChunks } = opts.config;
-	// another model's vectors can't be mixed in: search reports the mismatch
-	if (base.sha === head || base.model !== model || base.dims !== dims) return base;
+	if (base.sha === head || !snapshotMatchesConfig(base, opts.config)) return base;
 	const fork = (await git(mirror, ["merge-base", base.sha, head])).trim();
 	const hidden = new Set(
 		(await git(mirror, ["diff", "--name-only", "--no-renames", "-z", fork, head])).split("\0").filter(Boolean),
 	);
 	if (hidden.size === 0) return base;
 	const files = (await listBlobs(mirror, head))
-		.filter((b) => hidden.has(b.path) && isIndexable(b.path) && b.size <= 400_000)
+		.filter((b) => hidden.has(b.path) && isIndexable(b.path) && b.size <= 256_000)
 		.slice(0, LAYER_MAX_FILES);
 	const chunks: Chunk[] = [];
 	await readBlobs(mirror, files, (b, text) => {
@@ -456,12 +504,31 @@ export async function snapshotAt(
 			chunks.push(...chunkFile(b.path, text, model, dims).slice(0, maxChunks - chunks.length));
 	});
 	const matrix = new Float32Array(chunks.length * dims);
-	await fillVectors(chunks, matrix, 0, new VectorCache(opts.cacheDir, dims), opts.config, opts.signal);
-	return { base, hidden, layer: { sha: head, model, dims, chunks: chunks.map(({ text: _t, ...c }) => c), matrix } };
+	await fillVectors(
+		chunks,
+		matrix,
+		0,
+		new VectorCache(opts.cacheDir, dims),
+		opts.config,
+		opts.signal,
+		opts.consumeCall,
+	);
+	return {
+		base,
+		hidden,
+		layer: {
+			sha: head,
+			model,
+			dims,
+			chunkerVersion: EMBED_DEFAULTS.chunkerVersion,
+			promptVersion: EMBED_DEFAULTS.promptVersion,
+			chunks: chunks.map(({ text: _t, ...c }) => c),
+			matrix,
+		},
+	};
 }
 
 export async function loadSnapshot(dir: string): Promise<Snapshot | undefined> {
-	// a concurrent build can prune the generation `current` named between the two reads: re-read the pointer once
 	for (let attempt = 0; ; attempt++) {
 		if (!existsSync(join(dir, "current"))) return undefined;
 		const sha = (await fs.readFile(join(dir, "current"), "utf8")).trim();
@@ -474,7 +541,15 @@ export async function loadSnapshot(dir: string): Promise<Snapshot | undefined> {
 			const expected = meta.chunks.length * meta.dims;
 			if (b.byteLength % 4 !== 0 || matrix.length !== expected)
 				throw new Error(`snapshot ${sha}.f32 size mismatch: got ${matrix.length} floats, expected ${expected}`);
-			return { ...meta, matrix };
+			return {
+				sha: meta.sha,
+				model: meta.model,
+				dims: meta.dims,
+				...(meta.chunkerVersion !== undefined ? { chunkerVersion: meta.chunkerVersion } : {}),
+				...(meta.promptVersion !== undefined ? { promptVersion: meta.promptVersion } : {}),
+				chunks: meta.chunks,
+				matrix,
+			};
 		} catch (e: unknown) {
 			if (attempt >= 1 || errorCode(e) !== "ENOENT") throw e;
 		}
@@ -490,11 +565,9 @@ function normalize(v: Float32Array): Float32Array {
 
 export type SearchQuery = {
 	sentence: string;
-	/** The query's own range (the new symbol), removed from its results only. */
 	self?: { path: string; start: number; end: number } | undefined;
 };
 
-/** Every searchable row of an index: its chunk, the commit its text is at, and where its vector is (`matrix` at `at`). */
 export function* indexRows(
 	index: SearchIndex,
 ): Generator<{ chunk: Omit<Chunk, "text">; sha: string; matrix: Float32Array; at: number }> {
@@ -505,7 +578,6 @@ export function* indexRows(
 			if (!hidden?.has(chunk.path)) yield { chunk, sha: snap.sha, matrix: snap.matrix, at: i * snap.dims };
 }
 
-/** A search hit: a chunk of `file` at commit `sha` (the snapshot's, or the PR head's for a layer chunk). */
 export type SearchHit = { file: string; start: number; end: number; p: number; sha: string };
 
 /** Top-k chunks by cosine similarity to each query sentence, minus that query's own range. */
@@ -513,24 +585,28 @@ export async function search(
 	index: SearchIndex,
 	queries: readonly (string | SearchQuery)[],
 	topk: number,
-	opts: { readonly config: EmbedConfig; readonly signal?: AbortSignal },
+	opts: { readonly config: EmbedConfig; readonly signal?: AbortSignal; readonly consumeCall?: () => void },
 ): Promise<SearchHit[][]> {
-	const { model, dims, apiKey } = opts.config;
+	const { model, dims, apiKey, baseUrl } = opts.config;
 	const built = "base" in index ? index.base : index;
-	if (built.model !== model || built.dims !== dims)
+	if (!snapshotMatchesConfig(built, opts.config))
 		throw new Error(`index built with ${built.model}/${built.dims}; current ${model}/${dims}: rebuild`);
-	const qs = (
-		await embed(
-			queries.map((q) => (typeof q === "string" ? q : q.sentence)),
-			{ ...(apiKey ? { apiKey } : {}), model, dims, ...(opts.signal ? { signal: opts.signal } : {}) },
-		)
-	).map(normalize);
+	const qs = await embed(
+		queries.map((q) => queryEmbedText(typeof q === "string" ? q : q.sentence)),
+		{
+			...(apiKey ? { apiKey } : {}),
+			baseUrl,
+			model,
+			dims,
+			...(opts.signal ? { signal: opts.signal } : {}),
+			...(opts.consumeCall ? { consumeCall: opts.consumeCall } : {}),
+		},
+	);
 	const D = dims;
 	const results: SearchHit[][] = [];
 	for (const [qi, q] of qs.entries()) {
 		const qq = queries[qi];
 		const self = qq === undefined || typeof qq === "string" ? undefined : qq.self;
-		// bounded top-k (sorted descending) instead of sorting every chunk
 		const top: { c: Omit<Chunk, "text">; sha: string; s: number }[] = [];
 		for (const { chunk: c, sha, matrix, at: o } of indexRows(index)) {
 			let s = 0;
@@ -548,7 +624,7 @@ export async function search(
 			if (top.length > topk) top.pop();
 		}
 		results.push(top.map(({ c, sha, s }) => ({ file: c.path, start: c.start, end: c.end, p: +s.toFixed(4), sha })));
-		await new Promise((r) => setImmediate(r)); // let other reviews run between queries
+		await new Promise((r) => setImmediate(r));
 	}
 	return results;
 }

@@ -22,6 +22,28 @@ const AdminStatusSchema = z.object({
 	scheduling: z.string(),
 	liveTasks: z.record(z.string(), z.number()),
 	providers: z.array(z.object({ id: z.enum(PROVIDER_IDS), configured: z.boolean() })),
+	harnesses: z
+		.array(
+			z.object({
+				kind: z.string(),
+				pool: z.string(),
+				concurrency: z.number(),
+				ready: z.boolean(),
+				detail: z.string().optional(),
+			}),
+		)
+		.optional(),
+	roles: z
+		.record(
+			z.string(),
+			z.object({
+				harness: z.string(),
+				model: z.string().optional(),
+				effort: z.string(),
+				stage1: z.boolean().optional(),
+			}),
+		)
+		.optional(),
 	admission: z.record(
 		z.string(),
 		z.object({
@@ -31,15 +53,7 @@ const AdminStatusSchema = z.object({
 		}),
 	),
 	osvDb: z.object({ ready: z.boolean(), ageHours: z.number().nullable(), stale: z.boolean() }).optional(),
-	ocr: z
-		.object({
-			home: z.string().nullable(),
-			apiKeyConfigured: z.boolean(),
-			homeInitialized: z.boolean(),
-			configPresent: z.boolean(),
-		})
-		.optional(),
-	keys: z.object({ openaiEmbeddings: z.boolean(), typesafe: z.boolean() }).optional(),
+	keys: z.object({ gemini: z.boolean() }).optional(),
 	atlas: z.object({ enabled: z.boolean(), mcpEnabled: z.boolean(), features: z.number() }).optional(),
 	sentry: z.object({ enabled: z.boolean(), environment: z.string(), release: z.string().nullable() }).optional(),
 });
@@ -49,17 +63,29 @@ export type AdminStatus = {
 	readonly scheduling: string;
 	readonly liveTasks: Record<string, number>;
 	readonly providers: { readonly id: ProviderId; readonly configured: boolean }[];
+	readonly harnesses?:
+		| {
+				readonly kind: string;
+				readonly pool: string;
+				readonly concurrency: number;
+				readonly ready: boolean;
+				readonly detail?: string | undefined;
+		  }[]
+		| undefined;
+	readonly roles?:
+		| Record<
+				string,
+				{
+					readonly harness: string;
+					readonly model?: string | undefined;
+					readonly effort: string;
+					readonly stage1?: boolean | undefined;
+				}
+		  >
+		| undefined;
 	readonly admission: Record<string, { inFlight: number; coolingUntil: string | null; reason: string | null }>;
 	readonly osvDb?: { readonly ready: boolean; readonly ageHours: number | null; readonly stale: boolean } | undefined;
-	readonly ocr?:
-		| {
-				readonly home: string | null;
-				readonly apiKeyConfigured: boolean;
-				readonly homeInitialized: boolean;
-				readonly configPresent: boolean;
-		  }
-		| undefined;
-	readonly keys?: { readonly openaiEmbeddings: boolean; readonly typesafe: boolean } | undefined;
+	readonly keys?: { readonly gemini: boolean } | undefined;
 	readonly atlas?: { readonly enabled: boolean; readonly mcpEnabled: boolean; readonly features: number } | undefined;
 	readonly sentry?:
 		| { readonly enabled: boolean; readonly environment: string; readonly release: string | null }
