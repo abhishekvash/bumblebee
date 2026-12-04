@@ -2,9 +2,11 @@
  * Antigravity CLI (`agy`) external harness adapter.
  *
  * Uses empirically verified `agy 1.5.24` headless capabilities:
- *   - `--settings <file>` with `toolPermission: "strict"` + `permissions.allow` scoped strictly to
- *     `realpath(worktree)/**` (`read_file`, `grep_search`, `find_by_name`, `list_dir`). All writes, shell commands,
- *     browser/network/MCP tools, and reads outside the worktree are auto-denied.
+ *   - `--settings <file>` with `toolPermission: "request-review"`, `allowNonWorkspaceAccess: false`,
+ *     `permissions.allow: ["read_file(<realpath(worktree)>)"]`, and explicit `permissions.deny` for
+ *     `command(*)`, `write_file(*)`, `read_url(*)`, `execute_url(*)`, `download_url(*)`, and `mcp(*)`.
+ *     (Note: `toolPermission: "strict"` ignores `permissions.allow`, and `read_file(<dir>)` grants recursive
+ *     access without a `/**` glob suffix.)
  *   - `--input-format stream-json --output-format stream-json --json-schema <file> --print ""`:
  *     delivers arbitrarily large prompts over stdin as `{"event":"user","message":{"content":"..."}}`, streams real
  *     `read_file` tool events to reconstruct `ReadSpan[]` + live `onRead` progress, and returns validated
@@ -124,11 +126,16 @@ export const agyAdapter: HarnessAdapter = {
 
 		const settingsPath = join(scratch, "agy-settings.json");
 		const schemaPath = join(scratch, "schema.json");
-		const glob = `${realWorktree.replace(/\/+$/, "")}/**`;
+		const worktreeDir = realWorktree.replace(/\/+$/, "");
 		const settings = {
-			toolPermission: "strict",
+			agentMode: "",
+			toolPermission: "request-review",
+			allowNonWorkspaceAccess: false,
+			enableTerminalSandbox: false,
+			useG1Credits: false,
 			permissions: {
-				allow: [`read_file(${glob})`, `grep_search(${glob})`, `find_by_name(${glob})`, `list_dir(${glob})`],
+				allow: [`read_file(${worktreeDir})`],
+				deny: ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"],
 			},
 		};
 		const jsonSchema = z.toJSONSchema(req.schema);
@@ -354,7 +361,7 @@ async function runAgyProcess<T>(o: {
 			if (candidate === undefined) {
 				const kind = denied ? "denied_action" : mapFailureKind(errorSignal, false, false);
 				const why = denied
-					? `agy blocked by strict tool permission (${JSON.stringify(resultRecord?.denied_actions).slice(0, 160)})`
+					? `agy blocked by tool permission (${JSON.stringify(resultRecord?.denied_actions).slice(0, 160)})`
 					: errorSignal || "agy returned no structured_output";
 				resolve({
 					status: "failed",
