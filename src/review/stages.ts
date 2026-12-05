@@ -121,7 +121,8 @@ export async function runStages(runtime: AnyRuntime, i: StagesInput, context: Co
 				: p.plan.size === "large"
 					? "large"
 					: "normal";
-	if (aiOn && tooLarge && i.forced) limitTask(runtime.taskId);
+	// Only throttle forced reviews in multi-PR server mode (`maxReviews > 1`); local CLI runs a single review and keeps full pool concurrency.
+	if (aiOn && tooLarge && i.forced && s.settings.maxReviews > 1) limitTask(runtime.taskId);
 	try {
 		const checksInput = {
 			checks: p.base.checks,

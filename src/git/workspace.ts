@@ -110,8 +110,18 @@ export class Workspace {
 
 	async #fetch(mirror: string, cloneUrl: string, token: string | undefined, refs: readonly string[]): Promise<string> {
 		mkdirSync(mirror, { recursive: true });
+		// Match SHA-256 object format for local repos (e.g. `git init --object-format=sha256`) when creating a fresh mirror.
+		let objectFormat: string | undefined;
+		if (
+			!existsSync(join(mirror, "HEAD")) &&
+			!/^[a-z][a-z0-9+.-]*:\/\//i.test(cloneUrl) &&
+			!cloneUrl.startsWith("git@")
+		) {
+			const fmt = (await git(cloneUrl, ["rev-parse", "--show-object-format"]).catch(() => "")).trim();
+			if (fmt === "sha256" || fmt === "sha1") objectFormat = fmt;
+		}
 		// all (re)applied every time (init is idempotent): repairs a mirror interrupted mid-setup, follows renames
-		await git(mirror, ["init", "--bare", "-q"]);
+		await git(mirror, ["init", "--bare", "-q", ...(objectFormat ? [`--object-format=${objectFormat}`] : [])]);
 		await git(mirror, ["config", "remote.origin.url", cloneUrl]);
 		await git(mirror, ["config", "gc.auto", "0"]);
 		await retireConflictingRefs(mirror, refs);

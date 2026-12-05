@@ -444,10 +444,11 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 				const huntCap =
 					poolCapsFromConfig(services().harnesses.config, s.config.harnesses.opusSlots)[huntResolved.pool] ??
 					huntResolved.concurrency;
-				const slots = prepared.plan.size === "tooLarge" && i.force ? 1 : Math.min(huntResolved.concurrency, huntCap);
+				const slots = Math.min(huntResolved.concurrency, huntCap);
 				const codeUnits = prepared.plan.units.filter((u) => !u.aux).length;
 				const files = readableFiles(prepared.plan.units);
-				if (aiOn) {
+				const refused = aiOn && prepared.plan.size === "tooLarge" && !i.force;
+				if (aiOn && !refused) {
 					const e = estimate(codeUnits, files, slots);
 					progress(`AI review: ~${e.low}–${e.high} min…`);
 				}
