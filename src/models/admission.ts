@@ -3,10 +3,9 @@
  * (`claude`, `antigravity`, ...) before running.
  *   - concurrency cap per subscription pool;
  *   - rate-limit → exponential backoff cooldown (circuit open for that pool);
- *   - billing/auth errors → long cooldown, surfaced in Sentry / summary;
- *   - soft daily call ceiling for the Gemini Design Review API (embeddings + decisions).
+ *   - billing/auth errors → long cooldown, surfaced in Sentry / summary.
  */
-import { EMBED_DEFAULTS, MODEL_DEFAULTS } from "../config/constants.ts";
+import { MODEL_DEFAULTS } from "../config/constants.ts";
 import { redactSecrets } from "../core/redact.ts";
 import { captureDegraded, clearDegraded } from "../sentry.ts";
 
@@ -102,19 +101,14 @@ export function rateLimitBackoff(n: number, random: () => number = Math.random):
 
 export type AdmissionOptions = {
 	readonly caps?: Readonly<Record<string, number>>;
-	readonly geminiDailyCalls?: number;
 };
 
 export class Admission {
 	readonly #caps: Record<string, number>;
 	readonly #state = new Map<string, PoolState>();
-	readonly #geminiDailyCalls: number;
-	#geminiCallsToday = 0;
-	#geminiDay = new Date().toISOString().slice(0, 10);
 
 	constructor(opts: AdmissionOptions = {}) {
 		this.#caps = { ...MODEL_DEFAULTS.poolCaps, ...opts.caps };
-		this.#geminiDailyCalls = opts.geminiDailyCalls ?? EMBED_DEFAULTS.geminiDailyCalls;
 	}
 
 	#st(pool: string): PoolState {
@@ -139,19 +133,6 @@ export class Admission {
 	coolingReason(pool: string): FailureKind | undefined {
 		const s = this.#st(pool);
 		return s.coolUntil > Date.now() ? s.reason : undefined;
-	}
-
-	/** Consume `n` calls against today's (UTC) Gemini Design Review ceiling; throws when exceeded. */
-	consumeGeminiCalls(n = 1): void {
-		const day = new Date().toISOString().slice(0, 10);
-		if (day !== this.#geminiDay) {
-			this.#geminiDay = day;
-			this.#geminiCallsToday = 0;
-		}
-		if (this.#geminiCallsToday + n > this.#geminiDailyCalls) {
-			throw new Error(`daily Gemini API call limit reached (${this.#geminiDailyCalls}/day)`);
-		}
-		this.#geminiCallsToday += n;
 	}
 
 	/** Run `fn` holding a concurrency slot for `pool`. */

@@ -4,10 +4,12 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { MODEL_DEFAULTS, THINKING_LEVELS } from "../config/constants.ts";
-import { ROOT } from "../runtime.ts";
+
+const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 import {
 	HARNESS_KINDS,
 	type HarnessEntry,
@@ -81,7 +83,7 @@ function computeDigest(
  * and the default file is absent.
  */
 export function loadHarnessesConfig(explicitPath?: string): HarnessesConfig {
-	const path = explicitPath ?? join(ROOT, "harnesses.yml");
+	const path = explicitPath ?? join(REPO_ROOT, "harnesses.yml");
 	if (!existsSync(path)) {
 		if (explicitPath) throw new Error(`BB_HARNESS_CONFIG file not found: ${explicitPath}`);
 		return defaultHarnessesConfig();

@@ -6,10 +6,11 @@
  * a `tool_failed` caused by one repo's input or base config must not block every other repo.
  */
 import { existsSync, statSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SCANNER_DEFAULTS, SERVER_DEFAULTS } from "../config/constants.ts";
 import type { Config } from "../config/env.ts";
+import { binResolver } from "../core/bin.ts";
 import { errorMessage } from "../core/errors.ts";
 import { redactSecrets } from "../core/redact.ts";
 import { captureDegraded, clearDegraded } from "../sentry.ts";
@@ -58,17 +59,7 @@ export function osvDbStatus(dbDir: string): { ready: boolean; ageHours: number |
 	}
 }
 
-export function binResolver(toolsDir?: string): (name: string) => string {
-	// absolute: execFile resolves a relative command against the scanner's cwd (worktree/scratch), not the server's
-	const dir = toolsDir && !isAbsolute(toolsDir) ? resolve(toolsDir) : toolsDir;
-	return (name) => {
-		if (dir) {
-			const p = join(dir, name);
-			if (existsSync(p)) return p;
-		}
-		return name;
-	};
-}
+export { binResolver };
 
 /** ast-grep: tools dir → the bundled node_modules binary → PATH. */
 export function astGrepBin(toolsDir?: string): string {

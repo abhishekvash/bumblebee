@@ -12,6 +12,7 @@ import type { Config } from "./config/env.ts";
 import type { Workspace } from "./git/workspace.ts";
 import type { GitHubPort } from "./github/client.ts";
 import type { HarnessRunner } from "./harnesses/runner.ts";
+import type { DailyCallBudget } from "./index/embed.ts";
 import type { Log } from "./log.ts";
 import type { Admission } from "./models/admission.ts";
 import type { ScannerSettings } from "./scanners/registry.ts";
@@ -22,6 +23,7 @@ export type Services = {
 	readonly models: MutableModels;
 	readonly harnesses: HarnessRunner;
 	readonly admission: Admission;
+	readonly geminiBudget?: DailyCallBudget;
 	readonly workspace: Workspace;
 	readonly scanners: ScannerSettings;
 	readonly github: (installationId: number) => GitHubPort;

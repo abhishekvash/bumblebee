@@ -6,14 +6,14 @@
  *   error: the review can't do what was asked (AI review with an unready core harness): it doesn't start;
  *   warn:  it runs, but part of it is missing; the report says so (a missing security scanner fails the gate closed).
  */
-import { accessSync, constants, statSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
-import type { MutableModels } from "@earendil-works/pi-ai/models";
 import { type Config, hostProcessEnv } from "../config/env.ts";
+import { findBin } from "../core/bin.ts";
 import { stage1Roles } from "../harnesses/config.ts";
 import type { HarnessRunner } from "../harnesses/runner.ts";
 import type { RoleName } from "../harnesses/types.ts";
-import { binResolver, osvDbStatus } from "../scanners/registry.ts";
+import { osvDbStatus } from "../scanners/registry.ts";
+
+export { findBin };
 
 export type Problem = { level: "error" | "warn"; what: string; fix: string };
 
@@ -28,39 +28,12 @@ const NON_STAGE1_LOCAL_ROLES: readonly RoleName[] = [
 	"consolidate",
 ];
 
-/** `name` resolved like the scanners resolve it (tools dir, then PATH), or undefined when it is nowhere. */
-export function findBin(name: string, toolsDir?: string): string | undefined {
-	if (isAbsolute(name) || name.includes("/")) return runnable(name) ? name : undefined;
-	const bin = binResolver(toolsDir)(name);
-	if (bin !== name) return bin;
-	// the PATH tools actually run with (absolute entries only), and only something that can run
-	for (const dir of hostProcessEnv().sanitizedPath.split(":")) {
-		if (!dir) continue;
-		const p = join(dir, name);
-		if (runnable(p)) return p;
-	}
-	return undefined;
-}
-
-function runnable(p: string): boolean {
-	try {
-		if (!statSync(p).isFile()) return false;
-		accessSync(p, constants.X_OK);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-export async function preflight(
-	config: Config,
-	harnesses: HarnessRunner,
-	o: { ai: boolean; models?: MutableModels },
-): Promise<Problem[]> {
+export async function preflight(config: Config, harnesses: HarnessRunner, o: { ai: boolean }): Promise<Problem[]> {
 	const problems: Problem[] = [];
 	const tools = config.toolsDir;
+	const searchPath = hostProcessEnv().sanitizedPath;
 	for (const name of SECURITY_SCANNERS)
-		if (!findBin(name, tools))
+		if (!findBin(name, tools, searchPath))
 			problems.push({
 				level: "warn",
 				what: `security scanner \`${name}\` not found: the merge gate fails closed (scanner incomplete)`,
@@ -80,7 +53,7 @@ export async function preflight(
 	const activeStage1 = stage1Roles(harnesses.config);
 	const coreSet = new Set<RoleName>([...activeStage1, ...NON_STAGE1_CORE_ROLES]);
 	const localRoles: RoleName[] = [...new Set<RoleName>([...activeStage1, ...NON_STAGE1_LOCAL_ROLES])];
-	const checks = await harnesses.checkReadiness(localRoles, tools, o.models);
+	const checks = await harnesses.checkReadiness(localRoles);
 	for (const c of checks) {
 		if (c.status.ok) continue;
 		const isCore = c.roles.some((r) => coreSet.has(r));

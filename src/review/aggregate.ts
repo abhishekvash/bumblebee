@@ -237,8 +237,8 @@ export function aggregate(input: AggregateInput): Aggregated {
 	const inline: CommentGroup[] = [];
 	const summaryOnly: Placed[] = [];
 	for (const p of fresh) {
-		// design findings live in the Design section, unless the Opus pass kept them at or above minSeverity
-		if (p.finding.origin.kind === "design" && p.finding.meta?.placement !== "inline") continue;
+		// design findings live strictly in the ### Design summary section (never inline, never blocking)
+		if (p.finding.origin.kind === "design") continue;
 		if (!p.anchor) {
 			summaryOnly.push(p);
 			continue;

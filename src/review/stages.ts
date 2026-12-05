@@ -23,7 +23,7 @@ import type { ChecksOutcome } from "./checks.ts";
 import type { ConfidenceCoverage } from "./confidence.ts";
 import { type Coverage, planCoverage } from "./coverage.ts";
 import type { DescribeOutcome } from "./describe.ts";
-import { type DesignOutcome, runDesignCheck } from "./design/task.ts";
+import { DESIGN_VERSION, type DesignOutcome, runDesignCheck } from "./design/task.ts";
 import {
 	claimsFor,
 	consolidateStage,
@@ -43,8 +43,8 @@ import type { RecheckOutcome } from "./recheck.ts";
 
 export type SizeKind = "normal" | "large" | "refused" | "forced";
 
-/** Runs a stage once per review: a rerun (restart, a phase rerun after a wait) gets its stored output back. */
-export type StageMemo = <T>(name: string, run: () => Promise<T>) => Promise<T>;
+/** Runs a stage once per review: a rerun (restart, a phase rerun after a wait) gets its stored output back when `accept` approves it. */
+export type StageMemo = <T>(name: string, run: () => Promise<T>, accept?: (cached: T) => boolean) => Promise<T>;
 
 /** Whether a stage's output may be stored: a failed outcome is not, so a rerun tries it again. */
 export function storableStage(out: unknown): boolean {
@@ -92,13 +92,17 @@ export async function runStages(runtime: AnyRuntime, i: StagesInput, context: Co
 	const p = i.prepared;
 	const { aiOn, pr } = i;
 	// each stage reports to the live progress (src/review/progress.ts); one whose stored output comes back is "cached"
-	const memo = <T>(name: StageName, run: () => Promise<T>): Promise<T> =>
+	const memo = <T>(name: StageName, run: () => Promise<T>, accept?: (cached: T) => boolean): Promise<T> =>
 		inStage(name, async () => {
 			let ran = false;
-			const out = await i.memo(name, () => {
-				ran = true;
-				return run();
-			});
+			const out = await i.memo(
+				name,
+				() => {
+					ran = true;
+					return run();
+				},
+				accept,
+			);
 			if (!ran) progressCached();
 			return out;
 		});
@@ -153,10 +157,24 @@ export async function runStages(runtime: AnyRuntime, i: StagesInput, context: Co
 				: Promise.resolve(null),
 			memo("checks", () => runChecks(runtime, checksInput, context)),
 			refused
-				? Promise.resolve<DesignOutcome>({ status: "skipped", detail: TOO_LARGE, findings: [] })
+				? Promise.resolve<DesignOutcome>({
+						version: DESIGN_VERSION,
+						status: "skipped",
+						detail: TOO_LARGE,
+						findings: [],
+					})
 				: p.base.config.checks.design === false || !aiOn
-					? i.memo("design", (): Promise<DesignOutcome> => Promise.resolve({ status: "disabled", findings: [] }))
-					: memo("design", () => runDesignCheck(runtime, p, context)),
+					? i.memo(
+							"design",
+							(): Promise<DesignOutcome> =>
+								Promise.resolve({ version: DESIGN_VERSION, status: "disabled", findings: [] }),
+							(cached) => cached.version === DESIGN_VERSION,
+						)
+					: memo(
+							"design",
+							() => runDesignCheck(runtime, p, pr, context),
+							(cached) => cached.version === DESIGN_VERSION,
+						),
 			runHunt ? memo("hunt", () => huntStage(runtime, p, pr, context, stage1Prep)) : Promise.resolve(null),
 		]);
 		// stage 2 in parallel: the verifier for new claims, the recheck for open ledger entries
@@ -177,9 +195,7 @@ export async function runStages(runtime: AnyRuntime, i: StagesInput, context: Co
 			.filter((sc) => !sc.security)
 			.flatMap((sc) => sc.findings)
 			.filter((f) => f.meta?.preexisting !== true);
-		const pool = aiOn
-			? finalizeFunnel([...(precision?.findings ?? []), ...checks.findings, ...design.findings, ...nonSecurity], fw)
-			: [];
+		const pool = aiOn ? finalizeFunnel([...(precision?.findings ?? []), ...checks.findings, ...nonSecurity], fw) : [];
 
 		// stage 3 in parallel: consolidation, the branch overview
 		const describe = i.describe;
@@ -223,17 +239,6 @@ export async function runStages(runtime: AnyRuntime, i: StagesInput, context: Co
 				state: stageStateOf(runHunt, hunted),
 				...(hunted?.unitReads ? { reads: hunted.unitReads } : {}),
 			},
-			design: {
-				state:
-					design.status === "disabled"
-						? { kind: "off", why: design.detail ?? "disabled" }
-						: design.status === "skipped"
-							? { kind: "skipped", why: design.detail ?? "skipped" }
-							: design.status === "failed" && !design.unitReads
-								? { kind: "failed", why: design.detail ?? "failed" }
-								: { kind: "ran" },
-				...(design.unitReads ? { reads: design.unitReads } : {}),
-			},
 			checks: [...new Set([...Object.keys(checks.reads ?? {}), ...Object.keys(checks.scanned ?? {})])].map(
 				(origin) => ({
 					name: origin.replace(/^check:/, ""),
@@ -250,7 +255,6 @@ export async function runStages(runtime: AnyRuntime, i: StagesInput, context: Co
 		else {
 			if (ai.status === "failed") reasons.push("AI review failed");
 			for (const g of coverage.gaps) {
-				if (g.stage === "design review") continue;
 				reasons.push(`${g.stage} missed ${g.paths.length} file(s)`);
 			}
 			if (verified?.status === "failed" || verified?.status === "partial") reasons.push(`Verifier ${verified.status}`);

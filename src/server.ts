@@ -27,11 +27,10 @@ import { Workspace } from "./git/workspace.ts";
 import { GitHubApp } from "./github/app.ts";
 import { reconcilePass } from "./github/reconcile.ts";
 import { mountWebhooks, runEffect } from "./github/webhooks.ts";
-import { killAllAgyChildren } from "./harnesses/agy.ts";
-import { loadHarnessesConfig, poolCapsFromConfig } from "./harnesses/config.ts";
-import { HarnessRunner } from "./harnesses/runner.ts";
+import { createHarnessRuntime } from "./harnesses/registry.ts";
+import type { HarnessRunner } from "./harnesses/runner.ts";
+import { DailyCallBudget } from "./index/embed.ts";
 import { log } from "./log.ts";
-import { Admission } from "./models/admission.ts";
 import { createBumblebeeModels } from "./models/index.ts";
 import { ROOT, setServices } from "./runtime.ts";
 import { refreshOsvDb } from "./scanners/osv.ts";
@@ -81,6 +80,7 @@ export async function startServer(config: Config): Promise<void> {
 	}
 
 	let harnessRef: Harness | undefined;
+	let harnessesRef: HarnessRunner | undefined;
 	let server: ReturnType<typeof serve> | undefined;
 	let mcpServer: ReturnType<typeof serve> | undefined;
 	let admin: ReturnType<typeof serveAdmin> | undefined;
@@ -98,7 +98,7 @@ export async function startServer(config: Config): Promise<void> {
 		if (stopping) return;
 		stopping = true;
 		log.info({ signal, exitCode: finalExitCode }, "shutting down");
-		killAllAgyChildren();
+		harnessesRef?.shutdown();
 		// stop accepting, let in-flight requests finish (bounded), then close storage and flush Sentry
 		const closed = (s: { close(cb: (err?: Error) => void): unknown }) =>
 			new Promise<void>((r) => {
@@ -182,12 +182,16 @@ export async function startServer(config: Config): Promise<void> {
 	const gh = requireGitHub(config);
 	const app = new GitHubApp(gh);
 	const models = await createBumblebeeModels(config);
-	const harnessesConfig = loadHarnessesConfig(config.harnesses.configPath);
-	const admission = new Admission({
-		caps: poolCapsFromConfig(harnessesConfig, config.harnesses.opusSlots),
-		geminiDailyCalls: config.embed.dailyCalls,
+	const { harnessesConfig, admission, harnesses } = createHarnessRuntime({
+		...(config.harnesses.configPath ? { configPath: config.harnesses.configPath } : {}),
+		...(config.harnesses.opusSlots !== undefined ? { opusSlots: config.harnesses.opusSlots } : {}),
+		...(config.toolsDir ? { toolsDir: config.toolsDir } : {}),
+		...(config.harnesses.agyHome ? { agyHome: config.harnesses.agyHome } : {}),
+		models: () => models,
+		logger: log,
 	});
-	const harnesses = new HarnessRunner(harnessesConfig, admission);
+	harnessesRef = harnesses;
+	const geminiBudget = new DailyCallBudget(config.embed.dailyCalls);
 	const settings: RouteSettings & { debounceMs: number; atlasEnabled: boolean } = {
 		maxReviews: config.BB_MAX_REVIEWS,
 		paused: config.BB_PAUSED,
@@ -208,6 +212,7 @@ export async function startServer(config: Config): Promise<void> {
 		models,
 		harnesses,
 		admission,
+		geminiBudget,
 		workspace,
 		scanners: scannerSettingsFor(config),
 		github: (id) => app.installation(id),
@@ -320,7 +325,7 @@ export async function startServer(config: Config): Promise<void> {
 					configured: (await models.checkAuth(id).catch(() => undefined)) !== undefined,
 				})),
 			);
-			const readiness = await harnesses.checkReadiness(undefined, config.toolsDir);
+			const readiness = await harnesses.checkReadiness();
 			const kinds: Record<string, number> = {};
 			for (const t of insp.tasks) kinds[t.record.kind] = (kinds[t.record.kind] ?? 0) + 1;
 			const atlasFeatures = config.atlas.enabled ? (await atlasStore.listFeatures().catch(() => [])).length : 0;

@@ -2,7 +2,6 @@
  * Uniform pluggable harness contract shared by every AI stage, Atlas, and Replies.
  */
 import type { Context } from "@earendil-works/chord/context";
-import type { MutableModels } from "@earendil-works/pi-ai/models";
 import type { z } from "zod";
 import type { ReadSpan } from "../agents/tools.ts";
 import type { ThinkingLevel } from "../config/constants.ts";
@@ -87,8 +86,6 @@ export type HarnessRequest<T> = {
 	readonly allowedPaths?: ReadonlySet<string>;
 	/** Live progress count extractor for findings reported by this job. */
 	readonly found?: (data: T) => number;
-	/** Optional prior session/conversation id to resume (used by 2-turn Design Review). */
-	readonly resumeSessionId?: string;
 	readonly onRead?: (path: string) => void;
 	readonly signal?: AbortSignal;
 };
@@ -114,18 +111,30 @@ export type HarnessFailed = {
 
 export type HarnessResult<T> = HarnessDone<T> | HarnessFailed;
 
+export type HarnessJobSource = "ran" | "replayed" | "carried";
+
+export type HarnessJobHandle = {
+	running(): void;
+	waiting(): void;
+	activity(path: string): void;
+	settle(outcome: "done" | "failed" | "unavailable", meta?: { source?: HarnessJobSource; findings?: number }): void;
+};
+
+/** Narrow observer port so `HarnessRunner` reports live job progress without depending on `src/review/progress.ts`. */
+export type HarnessObserver = {
+	job(key: string): HarnessJobHandle;
+	wait(why: string, until: number): () => void;
+};
+
 export interface HarnessAdapter {
 	readonly kind: HarnessKind;
 	readonly tracksReads: boolean;
-	checkReady(
-		entry: HarnessEntry,
-		toolsDir?: string,
-		models?: MutableModels,
-	): Promise<{ ok: true } | { ok: false; what: string; fix: string }>;
+	checkReady(entry: HarnessEntry): Promise<{ ok: true } | { ok: false; what: string; fix: string }>;
 	run<T>(
 		runtime: AnyRuntime,
 		req: HarnessRequest<T>,
 		resolved: ResolvedRoleHarness,
 		context: Context,
 	): Promise<HarnessResult<T>>;
+	shutdown?(): void;
 }

@@ -16,6 +16,7 @@ import { ReviewRequeueTask } from "../src/durable/tasks/review.ts";
 import { Workspace } from "../src/git/workspace.ts";
 import type { GitHubPort, PullInfo } from "../src/github/client.ts";
 import { defaultHarnessesConfig, poolCapsFromConfig } from "../src/harnesses/config.ts";
+import { createPiClaudeCodeAdapter } from "../src/harnesses/pi-adapter.ts";
 import { HarnessRunner } from "../src/harnesses/runner.ts";
 import type { HarnessAdapter } from "../src/harnesses/types.ts";
 import { Admission } from "../src/models/admission.ts";
@@ -160,7 +161,10 @@ describe("a re-review reuses the finished subagent runs of the review it replace
 				retryAt: Date.now() + 3600_000,
 			}),
 		};
-		const harnesses = new HarnessRunner(harnessesConfig, admission, { agy: agyRateLimited });
+		const harnesses = new HarnessRunner(harnessesConfig, admission, {
+			agy: agyRateLimited,
+			"pi-claude-code": createPiClaudeCodeAdapter({ models: () => models }),
+		});
 		const settings = { maxReviews: 1, paused: false, debounceMs: 0 };
 		setServices({
 			config,

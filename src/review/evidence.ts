@@ -5,10 +5,10 @@
  * into a severity, so Opus's tendency to under-rate doesn't decide what gets posted. A quote only counts when it
  * matches text inside a line range that same conversation actually read with read_file.
  */
-import { promises as fs } from "node:fs";
 import { int, lit, obj, str, union } from "@earendil-works/pi-schema";
 import { z } from "zod";
-import { contain, type ReadSpan } from "../agents/tools.ts";
+import type { ReadSpan } from "../agents/tools.ts";
+import { readContainedFile } from "../core/files.ts";
 import type { Severity } from "../core/finding.ts";
 
 export const REACH_VALUES = ["normal", "specific", "unusual"] as const;
@@ -72,15 +72,7 @@ const norm = (s: string) =>
 		.trim();
 /** Same limits as read_file: contained in the worktree (no symlink escapes), at most 2 MB. */
 async function readContained(root: string, path: string): Promise<string> {
-	try {
-		const real = await fs.realpath(root);
-		const p = contain(real, path);
-		const st = await fs.stat(p);
-		if (!st.isFile() || st.size > 2_000_000) return "";
-		return await fs.readFile(p, "utf8");
-	} catch {
-		return "";
-	}
+	return (await readContainedFile(root, path, 2_000_000)) ?? "";
 }
 const cleanPath = (p: string) => p.replace(/^\.?\/+/, "");
 /** Models often copy read_file's "123\t" line prefixes into quotes. */

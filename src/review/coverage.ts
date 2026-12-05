@@ -1,11 +1,11 @@
 /**
- * Coverage (review plan §3.3): did every unit get read by every stage that should read it?
+ * Coverage (review plan §3.3): did every unit get read by every per-unit stage that should read it?
  *
- * All Stage-1 reviewers (`precision`, `hunt`), `design`, and LLM focused checks read the same plan units, so
- * coverage is computed uniformly from per-unit `UnitReads`.
+ * Stage-1 reviewers (`precision`, `hunt`) and LLM focused checks read the same plan units, so coverage is computed
+ * uniformly from per-unit `UnitReads`. Design Review runs holistically over the whole PR (not per unit).
  */
 import { must } from "../core/must.ts";
-import { isSource, type ReviewPlan } from "./plan.ts";
+import type { ReviewPlan } from "./plan.ts";
 
 /**
  * Per unit: read, or why not. `unread` (a unit read in batches, some of which failed) names the paths that weren't
@@ -31,7 +31,6 @@ export type CoverageInput = {
 	refused: boolean;
 	precision?: { state: StageState; reads?: UnitReads };
 	hunt: { state: StageState; reads?: UnitReads };
-	design: { state: StageState; reads?: UnitReads };
 	/** LLM checks: the units each one read (its expected set is the keys), and for a rule check the files ast-grep scanned. */
 	checks: { name: string; reads: UnitReads; scanned?: string[]; files?: string[] }[];
 };
@@ -111,9 +110,6 @@ export function planCoverage(i: CoverageInput): Coverage {
 		out.reread["ai:hunt"] = hunterRead;
 		for (const p of hunterRead) anyStage1Read.add(p);
 	}
-
-	const sourceUnits = plan.units.flatMap((u, k) => (u.source ? [k] : []));
-	unitGaps("design review", sourceUnits, i.design.state, i.design.reads, isSource);
 
 	for (const c of i.checks) {
 		const expected = Object.keys(c.reads).map(Number);

@@ -6,8 +6,8 @@
  * review run), via `bindReviewer()`.
  */
 import { execFile } from "node:child_process";
-import { existsSync, promises as fs, realpathSync } from "node:fs";
-import { relative, resolve, sep } from "node:path";
+import { promises as fs, realpathSync } from "node:fs";
+import { relative } from "node:path";
 import { promisify } from "node:util";
 import type { Context } from "@earendil-works/chord/context";
 import {
@@ -20,6 +20,7 @@ import {
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
 import { z } from "zod";
 import { errorCode, errorMessage, isRecord } from "../core/errors.ts";
+import { contain } from "../core/files.ts";
 import { redactSecrets } from "../core/redact.ts";
 import type { AnyRuntime } from "../durable/util.ts";
 import { services } from "../runtime.ts";
@@ -188,13 +189,7 @@ function binding(conversationId: ConversationId): Binding {
 	return b;
 }
 
-/** Resolve a repo-relative path inside root; refuse escapes (incl. via symlinks). */
-export function contain(root: string, path: string): string {
-	const abs = resolve(root, path.replace(/^\/+/, ""));
-	const real = existsSync(abs) ? realpathSync(abs) : abs;
-	if (real !== root && !real.startsWith(root + sep)) throw new Error(`path escapes the repository: ${path}`);
-	return real;
-}
+export { contain };
 
 const MAX_OUT = 40_000;
 const clip = (s: string) =>

@@ -210,6 +210,29 @@ export type EmbedOptions = {
 	readonly onBatch?: (offset: number, vectors: Float32Array[]) => Promise<void>;
 };
 
+/** Soft UTC daily call budget for the keyed Gemini Design Review API (embeddings + decisions). */
+export class DailyCallBudget {
+	readonly #limit: number;
+	#used = 0;
+	#day = new Date().toISOString().slice(0, 10);
+
+	constructor(limit: number = EMBED_DEFAULTS.geminiDailyCalls) {
+		this.#limit = limit;
+	}
+
+	consume(n = 1): void {
+		const day = new Date().toISOString().slice(0, 10);
+		if (day !== this.#day) {
+			this.#day = day;
+			this.#used = 0;
+		}
+		if (this.#used + n > this.#limit) {
+			throw new Error(`daily Gemini API call limit reached (${this.#limit}/day)`);
+		}
+		this.#used += n;
+	}
+}
+
 export async function embed(texts: readonly string[], opts: EmbedOptions = {}): Promise<Float32Array[]> {
 	const apiKey = opts.apiKey;
 	if (!apiKey) throw new Error("GEMINI_API_KEY is not set (needed for the design-check similarity index)");
@@ -658,4 +681,90 @@ export async function search(
 		await new Promise((r) => setImmediate(r));
 	}
 	return results;
+}
+
+export type OverlayNeighborGroup = {
+	readonly source: { file: string; start: number; end: number; sha: string };
+	readonly hits: SearchHit[];
+};
+
+/**
+ * Channel A host reuse retrieval: compare already-embedded vectors of changed chunks in `changedPaths`
+ * against the full PR-head index (zero extra embedding calls).
+ *
+ * Scoped strictly to `changedPaths` (avoiding stacked-PR contamination from `overlay.hidden`), filtered by
+ * `filterQuery`, floored at `minSim`, and capped with per-directory diversity so downstream Gemini Decisions
+ * screening stays bounded well under daily quotas.
+ */
+export async function searchOverlayNeighbors(
+	index: SearchIndex,
+	opts: {
+		readonly changedPaths: ReadonlySet<string>;
+		readonly filterQuery?: (chunk: Omit<Chunk, "text">) => boolean;
+		readonly topk?: number;
+		readonly minSim?: number;
+		readonly maxQueries?: number;
+		readonly maxPerDir?: number;
+	},
+): Promise<OverlayNeighborGroup[]> {
+	const dims = "base" in index ? index.layer.dims : index.dims;
+	const topk = opts.topk ?? 8;
+	const minSim = opts.minSim ?? 0.72;
+	const maxQueries = opts.maxQueries ?? 40;
+	const maxPerDir = opts.maxPerDir ?? 6;
+
+	// Materialize index rows once for fast linear scan
+	const allRows = [...indexRows(index)];
+	const queryRows = allRows.filter(
+		(r) => opts.changedPaths.has(r.chunk.path) && (opts.filterQuery ? opts.filterQuery(r.chunk) : true),
+	);
+	if (queryRows.length === 0) return [];
+
+	const rawGroups: OverlayNeighborGroup[] = [];
+	for (const q of queryRows) {
+		const qMat = q.matrix;
+		const qOff = q.at;
+		const top: { c: Omit<Chunk, "text">; sha: string; s: number }[] = [];
+		for (const cand of allRows) {
+			// Cross-file reuse only: same-file chunks (adjacent slices of one class/function) aren't cross-file duplication
+			if (cand.chunk.path === q.chunk.path) continue;
+			const cMat = cand.matrix;
+			const cOff = cand.at;
+			let s = 0;
+			for (let d = 0; d < dims; d++) s += (qMat[qOff + d] ?? 0) * (cMat[cOff + d] ?? 0);
+			if (s < minSim) continue;
+			const worst = top.at(-1);
+			if (top.length >= topk && worst && s <= worst.s) continue;
+			let at = top.length;
+			while (at > 0) {
+				const prev = top[at - 1];
+				if (!prev || prev.s >= s) break;
+				at--;
+			}
+			top.splice(at, 0, { c: cand.chunk, sha: cand.sha, s });
+			if (top.length > topk) top.pop();
+		}
+		if (top.length > 0) {
+			rawGroups.push({
+				source: { file: q.chunk.path, start: q.chunk.start, end: q.chunk.end, sha: q.sha },
+				hits: top.map(({ c, sha, s }) => ({ file: c.path, start: c.start, end: c.end, p: +s.toFixed(4), sha })),
+			});
+		}
+		await new Promise((r) => setImmediate(r));
+	}
+
+	// Highest-similarity candidates first, enforcing per-directory diversity and hard screening cap
+	rawGroups.sort((a, b) => (b.hits[0]?.p ?? 0) - (a.hits[0]?.p ?? 0));
+	const byDir = new Map<string, number>();
+	const selected: OverlayNeighborGroup[] = [];
+	for (const g of rawGroups) {
+		if (selected.length >= maxQueries) break;
+		const slash = g.source.file.lastIndexOf("/");
+		const dir = slash < 0 ? "." : g.source.file.slice(0, slash);
+		const count = byDir.get(dir) ?? 0;
+		if (count >= maxPerDir) continue;
+		byDir.set(dir, count + 1);
+		selected.push(g);
+	}
+	return selected;
 }

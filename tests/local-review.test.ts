@@ -480,9 +480,7 @@ describe("local review", () => {
 							retryAt: Date.now() + 1500,
 						};
 					}
-					const payload = req.key.startsWith("design-q-")
-						? { queries: [], literals: [] }
-						: { report: "Clean: nothing to restructure.", findings: [] };
+					const payload = { summary: "Clean.", good: "Simple exported helper.", moves: [], hypotheses: [] };
 					return {
 						status: "done",
 						data: req.schema.parse(payload),
@@ -527,7 +525,7 @@ describe("local review", () => {
 				adapters: { agy: agyAdapter },
 			});
 			assert.equal(out.kind, "done", JSON.stringify(out));
-			assert.equal(designCalls, 3, "Turn 1 retried after cooldown (2 calls) + Turn 2 judge (1 call)");
+			assert.equal(designCalls, 2, "Holistic design session retried after cooldown (2 calls)");
 			if (out.kind !== "done") return;
 			assert.ok(
 				!out.report.gaps.some((g) => /design/i.test(g.stage)),

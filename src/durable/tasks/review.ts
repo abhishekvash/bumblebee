@@ -180,13 +180,15 @@ async function stage<T>(
 	run: () => Promise<T>,
 	/** Stage outputs carried over from a review that stopped for a model (`StageCarryDoc`), by stage name. */
 	carried?: Readonly<Record<string, string>>,
+	accept?: (cached: T) => boolean,
 ): Promise<T> {
+	const ok = (v: T | undefined): v is T => v !== undefined && (!accept || accept(v));
 	const d = await runtime.snapshot(WorkDoc, runtime.taskId, `stage:${name}`, context);
 	const prev = d ? (JSON.parse(d.json) as { done?: T }) : undefined;
-	if (prev && "done" in prev && prev.done !== undefined) return prev.done;
+	if (prev && "done" in prev && ok(prev.done)) return prev.done;
 	const was = carried?.[name];
 	const kept = was ? (JSON.parse(was) as { done?: T }) : undefined;
-	const out = kept && "done" in kept && kept.done !== undefined ? kept.done : await run();
+	const out = kept && "done" in kept && ok(kept.done) ? kept.done : await run();
 	if (storableStage(out))
 		await runtime.commit(async (tx: Tx) => {
 			(await tx.doc(WorkDoc, runtime.taskId, `stage:${name}`, null)).json = JSON.stringify({ done: out ?? null });
@@ -641,7 +643,7 @@ export const ReviewTask = defineTask<ReviewInput, Checkpoint, ReviewResult>({
 								? "AI review disabled in repo config"
 								: "AI review disabled",
 						forced: !!forcedBy,
-						memo: (name, run) => stage(runtime, name, context, run, carried?.stages),
+						memo: (name, run, accept) => stage(runtime, name, context, run, carried?.stages, accept),
 						recheck: (stage1Findings) => recheckLedger(runtime, input, p, pr, st, stage1Findings, context),
 						describe: (pool, hunted) =>
 							describeOverview(runtime, input.reason, p, pr, prevOv, summariesWith(hunted), pool, context),

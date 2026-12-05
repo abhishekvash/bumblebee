@@ -176,7 +176,6 @@ describe("hunter batches", () => {
 			aiOn: true,
 			refused: false,
 			hunt: { state: { kind: "ran" }, reads: { 0: { failed: "src, batch 2 of 2: turn_limit", unread: ["c.ts"] } } },
-			design: { state: { kind: "off", why: "" } },
 			checks: [],
 		});
 		assert.deepEqual(cov.reread["ai:hunt"], ["a.ts", "b.ts"]);

@@ -12,7 +12,6 @@
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Context } from "@earendil-works/chord/context";
-import type { MutableModels } from "@earendil-works/pi-ai/models";
 import type { JsonObject } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import { ReadSpanSchema } from "../agents/tools.ts";
@@ -27,8 +26,6 @@ import {
 	RetryLater,
 } from "../models/admission.ts";
 import { withTaskLimit } from "../models/task-limit.ts";
-import { type JobSource, progressJob, progressWait } from "../review/progress.ts";
-import { services } from "../runtime.ts";
 import { resolveRole } from "./config.ts";
 import { defaultAdapters } from "./registry.ts";
 import {
@@ -37,7 +34,10 @@ import {
 	type HarnessDone,
 	type HarnessFailed,
 	type HarnessesConfig,
+	type HarnessJobHandle,
+	type HarnessJobSource,
 	type HarnessKind,
+	type HarnessObserver,
 	type HarnessRequest,
 	type HarnessResult,
 	type ResolvedRoleHarness,
@@ -45,6 +45,26 @@ import {
 } from "./types.ts";
 
 export { RetryLater };
+
+export type HarnessLogger = {
+	warn(fields: Record<string, unknown>, msg: string): void;
+};
+
+const NOOP_JOB: HarnessJobHandle = {
+	running() {},
+	waiting() {},
+	activity() {},
+	settle() {},
+};
+
+const NOOP_OBSERVER: HarnessObserver = {
+	job: () => NOOP_JOB,
+	wait: () => () => {},
+};
+
+const NOOP_LOGGER: HarnessLogger = {
+	warn() {},
+};
 
 const StoredDoneSchema = z.object({
 	status: z.literal("done"),
@@ -90,6 +110,8 @@ export class HarnessRunner {
 	readonly config: HarnessesConfig;
 	readonly #admission: Admission;
 	readonly #adapters: Readonly<Record<HarnessKind, HarnessAdapter>>;
+	readonly #observer: HarnessObserver;
+	readonly #logger: HarnessLogger;
 	readonly #roleActive = new Map<RoleName, number>();
 	readonly #roleQueue = new Map<RoleName, (() => void)[]>();
 
@@ -97,10 +119,14 @@ export class HarnessRunner {
 		config: HarnessesConfig,
 		admission: Admission,
 		adapters: Partial<Record<HarnessKind, HarnessAdapter>> = {},
+		observer: HarnessObserver = NOOP_OBSERVER,
+		logger: HarnessLogger = NOOP_LOGGER,
 	) {
 		this.config = config;
 		this.#admission = admission;
 		this.#adapters = { ...defaultAdapters(), ...adapters };
+		this.#observer = observer;
+		this.#logger = logger;
 	}
 
 	resolve(role: RoleName): ResolvedRoleHarness {
@@ -111,11 +137,16 @@ export class HarnessRunner {
 		return this.#adapters[kind];
 	}
 
+	/** Tear down any active subprocesses owned by registered adapters (e.g., on SIGTERM or local Ctrl-C). */
+	shutdown(): void {
+		for (const a of Object.values(this.#adapters)) {
+			a.shutdown?.();
+		}
+	}
+
 	/** Check readiness of every harness actively referenced by at least one role (or a specific list of roles). */
 	async checkReadiness(
 		roles?: readonly RoleName[],
-		toolsDir?: string,
-		models?: MutableModels,
 	): Promise<
 		{ harness: HarnessKind; roles: RoleName[]; status: { ok: true } | { ok: false; what: string; fix: string } }[]
 	> {
@@ -131,7 +162,7 @@ export class HarnessRunner {
 			status: { ok: true } | { ok: false; what: string; fix: string };
 		}[] = [];
 		for (const [kind, rlist] of byHarness) {
-			const status = await this.#adapters[kind].checkReady(this.config.harnesses[kind], toolsDir, models);
+			const status = await this.#adapters[kind].checkReady(this.config.harnesses[kind]);
 			out.push({ harness: kind, roles: rlist, status });
 		}
 		return out;
@@ -174,8 +205,8 @@ export class HarnessRunner {
 		// Include harness + model + effort in the key so changing harnesses.yml never reuses stale results.
 		const routeTag = createHash("sha256").update(resolved.cacheKey).digest("hex").slice(0, 8);
 		const fullKey = `${req.key}@${routeTag}`;
-		const job = progressJob(req.key);
-		let source: JobSource = "ran";
+		const job = this.#observer.job(req.key);
+		let source: HarnessJobSource = "ran";
 		try {
 			const res = await this.#runOnce(runtime, req, resolved, fullKey, context, job, (s) => {
 				source = s;
@@ -194,10 +225,9 @@ export class HarnessRunner {
 		resolved: ResolvedRoleHarness,
 		fullKey: string,
 		context: Context,
-		job: ReturnType<typeof progressJob>,
-		reusedFrom: (s: JobSource) => void,
+		job: HarnessJobHandle,
+		reusedFrom: (s: HarnessJobSource) => void,
 	): Promise<HarnessResult<T>> {
-		const { log } = services();
 		const adapter = this.#adapters[resolved.harness];
 		const pool = resolved.pool;
 
@@ -243,7 +273,7 @@ export class HarnessRunner {
 				const label = `${resolved.harness}/${resolved.model ?? resolved.role}`;
 				if (wait <= IN_PROCESS_WAIT_MS && reason === "rate_limit") {
 					job.waiting();
-					const resume = progressWait(`${label} cooling down (${reason})`, coolUntil);
+					const resume = this.#observer.wait(`${label} cooling down (${reason})`, coolUntil);
 					try {
 						await sleep(Math.max(1000, wait), undefined, { signal: runtime.signal });
 					} finally {
@@ -301,7 +331,7 @@ export class HarnessRunner {
 				if (res.status === "done") return saveDone(res);
 				lastFailure = res;
 				await markFailedRound();
-				log.warn(
+				this.#logger.warn(
 					{ key: req.key, role: req.role, harness: resolved.harness, kind: res.failureKind, detail: res.detail },
 					"harness job failed",
 				);
@@ -326,7 +356,7 @@ export class HarnessRunner {
 				const msg = errorMessage(e);
 				const kind = this.#admission.report(pool, { ok: false, message: msg }) ?? "other";
 				await markFailedRound();
-				log.warn({ key: req.key, role: req.role, harness: resolved.harness, kind, msg }, "harness job threw");
+				this.#logger.warn({ key: req.key, role: req.role, harness: resolved.harness, kind, msg }, "harness job threw");
 				lastFailure = { status: "failed", failureKind: kind, detail: msg.slice(0, 300) };
 				if (kind === "transient" && !retriedTransient) {
 					retriedTransient = true;

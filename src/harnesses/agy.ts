@@ -23,11 +23,10 @@ import type { Context } from "@earendil-works/chord/context";
 import { z } from "zod";
 import type { ReadSpan } from "../agents/tools.ts";
 import { hostProcessEnv } from "../config/env.ts";
+import { findBin } from "../core/bin.ts";
 import { errorMessage, isRecord } from "../core/errors.ts";
 import type { AnyRuntime } from "../durable/util.ts";
-import { findBin } from "../local/preflight.ts";
 import { classifyFailure, retryAfterHint } from "../models/admission.ts";
-import { services } from "../runtime.ts";
 import type {
 	HarnessAdapter,
 	HarnessEntry,
@@ -36,20 +35,6 @@ import type {
 	HarnessResult,
 	ResolvedRoleHarness,
 } from "./types.ts";
-
-/** Live child process groups spawned by `agy` (reaped on server shutdown / signals). */
-const livePids = new Set<number>();
-
-export function killAllAgyChildren(): void {
-	for (const pid of livePids) {
-		try {
-			process.kill(-pid, "SIGTERM");
-		} catch {
-			/* already exited */
-		}
-	}
-	livePids.clear();
-}
 
 const AGY_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 
@@ -72,10 +57,38 @@ function agyChildEnv(agyHome?: string): Record<string, string> {
 	};
 }
 
-function parseLineCount(output: unknown): number | undefined {
-	if (typeof output !== "string") return undefined;
-	const m = /\b(\d+)\s+lines?\b/i.exec(output);
-	return m?.[1] ? Number(m[1]) : undefined;
+/**
+ * Reconstruct exact [start, end] read span from `agy` `read_file` params + output.
+ * Never fabricates a huge blind span (like `start + 2000`) when bounds are unknown.
+ */
+function resolveReadSpan(
+	startParam: number,
+	endParam: number | undefined,
+	output: unknown,
+): { start: number; end: number } | undefined {
+	if (typeof output === "string") {
+		// `agy` read_file emits "Showing lines A-B of N" when slicing a file
+		const rangeMatch = /\bShowing lines\s+(\d+)\s*[-–]\s*(\d+)\b/i.exec(output);
+		if (rangeMatch?.[1] && rangeMatch[2]) {
+			const s = Number(rangeMatch[1]);
+			const e = Number(rangeMatch[2]);
+			if (s >= 1 && e >= s) return { start: s, end: e };
+		}
+		if (endParam !== undefined && endParam >= startParam) return { start: startParam, end: endParam };
+		const countMatch = /\b(\d+)\s+lines?\b/i.exec(output);
+		if (countMatch?.[1]) {
+			const count = Math.min(800, Number(countMatch[1]));
+			if (count >= 1) return { start: startParam, end: startParam + count - 1 };
+		}
+		// Fall back to actual line count returned in output (capped at 800, read_file's per-call limit)
+		const trimmed = output.trim();
+		if (trimmed.length > 0 && !/^(?:error|denied|not found|permission)/i.test(trimmed)) {
+			const linesReturned = Math.min(800, trimmed.split("\n").length);
+			return { start: startParam, end: startParam + linesReturned - 1 };
+		}
+	}
+	if (endParam !== undefined && endParam >= startParam) return { start: startParam, end: endParam };
+	return undefined;
 }
 
 function toRelativeWorktreePath(realWorktree: string, rawPath: string): string | undefined {
@@ -95,96 +108,118 @@ function mapFailureKind(text: string, denied: boolean, timedOut: boolean): Harne
 	return "other";
 }
 
-export const agyAdapter: HarnessAdapter = {
-	kind: "agy",
-	tracksReads: true,
-
-	async checkReady(entry: HarnessEntry, toolsDir?: string) {
-		const bin = entry.bin ?? "agy";
-		const resolved = findBin(bin, toolsDir);
-		if (!resolved) {
-			return {
-				ok: false,
-				what: `\`${bin}\` (Antigravity CLI) not found on PATH`,
-				fix: "install Antigravity CLI (`agy`) and log in, or reassign roles in harnesses.yml",
-			};
-		}
-		return { ok: true };
-	},
-
-	async run<T>(
-		_runtime: AnyRuntime,
-		req: HarnessRequest<T>,
-		resolved: ResolvedRoleHarness,
-		_context: Context,
-	): Promise<HarnessResult<T>> {
-		const cfg = services().config;
-		const bin = findBin(resolved.bin ?? "agy", cfg.toolsDir) ?? resolved.bin ?? "agy";
-		const realWorktree = await fs.realpath(req.worktree);
-		const scratch = join(tmpdir(), `bb-agy-${process.pid}-${randomUUID().slice(0, 8)}`);
-		await fs.mkdir(scratch, { recursive: true, mode: 0o700 });
-
-		try {
-			const settingsPath = join(scratch, "agy-settings.json");
-			const schemaPath = join(scratch, "schema.json");
-			const worktreeDir = realWorktree.replace(/\/+$/, "");
-			const settings = {
-				agentMode: "",
-				toolPermission: "request-review",
-				allowNonWorkspaceAccess: false,
-				enableTerminalSandbox: false,
-				useG1Credits: false,
-				permissions: {
-					allow: [`read_file(${worktreeDir})`],
-					deny: ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"],
-				},
-			};
-			const jsonSchema = z.toJSONSchema(req.schema, { io: "input", unrepresentable: "any" });
-			await Promise.all([
-				fs.writeFile(settingsPath, JSON.stringify(settings), { mode: 0o600 }),
-				fs.writeFile(schemaPath, JSON.stringify(jsonSchema), { mode: 0o600 }),
-			]);
-
-			const timeoutMs = req.timeoutMs ?? resolved.timeoutMin * 60_000;
-			const timeoutSec = Math.max(30, Math.ceil(timeoutMs / 1000));
-			const effort = agyEffort(resolved.effort);
-			const argv = [
-				"--settings",
-				settingsPath,
-				"--input-format",
-				"stream-json",
-				"--output-format",
-				"stream-json",
-				"--json-schema",
-				schemaPath,
-				"--disable-slash-commands",
-				...(resolved.model ? ["--model", resolved.model] : []),
-				...(effort ? ["--effort", effort] : []),
-				...(req.resumeSessionId ? ["--resume", req.resumeSessionId] : []),
-				"--print-timeout",
-				`${timeoutSec}s`,
-				"--print",
-				"",
-			];
-
-			return await runAgyProcess({
-				bin,
-				argv,
-				cwd: realWorktree,
-				env: agyChildEnv(cfg.harnesses.agyHome),
-				prompt: `${req.instructions}\n\n${req.input}`,
-				schema: req.schema,
-				modelLabel: resolved.model ?? "agy",
-				printTimeoutMs: timeoutSec * 1000,
-				timeoutMs: timeoutSec * 1000 + 30_000,
-				...(req.onRead ? { onRead: req.onRead } : {}),
-				...(req.signal ? { signal: req.signal } : {}),
-			});
-		} finally {
-			await fs.rm(scratch, { recursive: true, force: true }).catch(() => undefined);
-		}
-	},
+export type AgyAdapterDeps = {
+	readonly toolsDir?: string;
+	readonly agyHome?: string;
 };
+
+export function createAgyAdapter(deps: AgyAdapterDeps = {}): HarnessAdapter {
+	const livePids = new Set<number>();
+
+	return {
+		kind: "agy",
+		tracksReads: true,
+
+		shutdown() {
+			for (const pid of livePids) {
+				try {
+					process.kill(-pid, "SIGTERM");
+				} catch {
+					/* already exited */
+				}
+			}
+			livePids.clear();
+		},
+
+		async checkReady(entry: HarnessEntry) {
+			const bin = entry.bin ?? "agy";
+			const resolved = findBin(bin, deps.toolsDir, hostProcessEnv().sanitizedPath);
+			if (!resolved) {
+				return {
+					ok: false,
+					what: `\`${bin}\` (Antigravity CLI) not found on PATH`,
+					fix: "install Antigravity CLI (`agy`) and log in, or reassign roles in harnesses.yml",
+				};
+			}
+			return { ok: true };
+		},
+
+		async run<T>(
+			_runtime: AnyRuntime,
+			req: HarnessRequest<T>,
+			resolved: ResolvedRoleHarness,
+			_context: Context,
+		): Promise<HarnessResult<T>> {
+			const bin =
+				findBin(resolved.bin ?? "agy", deps.toolsDir, hostProcessEnv().sanitizedPath) ?? resolved.bin ?? "agy";
+			const realWorktree = await fs.realpath(req.worktree);
+			const scratch = join(tmpdir(), `bb-agy-${process.pid}-${randomUUID().slice(0, 8)}`);
+			await fs.mkdir(scratch, { recursive: true, mode: 0o700 });
+
+			try {
+				const settingsPath = join(scratch, "agy-settings.json");
+				const schemaPath = join(scratch, "schema.json");
+				const worktreeDir = realWorktree.replace(/\/+$/, "");
+				const settings = {
+					agentMode: "",
+					toolPermission: "request-review",
+					allowNonWorkspaceAccess: false,
+					enableTerminalSandbox: false,
+					useG1Credits: false,
+					permissions: {
+						allow: [`read_file(${worktreeDir})`],
+						deny: ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"],
+					},
+				};
+				const jsonSchema = z.toJSONSchema(req.schema, { io: "input", unrepresentable: "any" });
+				await Promise.all([
+					fs.writeFile(settingsPath, JSON.stringify(settings), { mode: 0o600 }),
+					fs.writeFile(schemaPath, JSON.stringify(jsonSchema), { mode: 0o600 }),
+				]);
+
+				const timeoutMs = req.timeoutMs ?? resolved.timeoutMin * 60_000;
+				const timeoutSec = Math.max(30, Math.ceil(timeoutMs / 1000));
+				const effort = agyEffort(resolved.effort);
+				const argv = [
+					"--settings",
+					settingsPath,
+					"--input-format",
+					"stream-json",
+					"--output-format",
+					"stream-json",
+					"--json-schema",
+					schemaPath,
+					"--disable-slash-commands",
+					...(resolved.model ? ["--model", resolved.model] : []),
+					...(effort ? ["--effort", effort] : []),
+					"--print-timeout",
+					`${timeoutSec}s`,
+					"--print",
+					"",
+				];
+
+				return await runAgyProcess({
+					bin,
+					argv,
+					cwd: realWorktree,
+					env: agyChildEnv(deps.agyHome),
+					prompt: `${req.instructions}\n\n${req.input}`,
+					schema: req.schema,
+					modelLabel: resolved.model ?? "agy",
+					printTimeoutMs: timeoutSec * 1000,
+					timeoutMs: timeoutSec * 1000 + 30_000,
+					livePids,
+					...(req.onRead ? { onRead: req.onRead } : {}),
+					...(req.signal ? { signal: req.signal } : {}),
+				});
+			} finally {
+				await fs.rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+			}
+		},
+	};
+}
+
+export const agyAdapter: HarnessAdapter = createAgyAdapter();
 
 async function runAgyProcess<T>(o: {
 	bin: string;
@@ -196,6 +231,7 @@ async function runAgyProcess<T>(o: {
 	modelLabel: string;
 	printTimeoutMs: number;
 	timeoutMs: number;
+	livePids: Set<number>;
 	onRead?: (path: string) => void;
 	signal?: AbortSignal;
 }): Promise<HarnessResult<T>> {
@@ -209,7 +245,7 @@ async function runAgyProcess<T>(o: {
 			stdio: ["pipe", "pipe", "pipe"],
 		});
 		const pid = child.pid;
-		if (pid !== undefined) livePids.add(pid);
+		if (pid !== undefined) o.livePids.add(pid);
 
 		let timedOut = false;
 		let aborted = false;
@@ -283,9 +319,8 @@ async function runAgyProcess<T>(o: {
 								typeof params.StartLine === "number" && params.StartLine >= 1 ? Math.floor(params.StartLine) : 1;
 							const endParam =
 								typeof params.EndLine === "number" && params.EndLine >= start ? Math.floor(params.EndLine) : undefined;
-							const lineCount = parseLineCount(st.tool_info.output);
-							const end = endParam ?? (lineCount ? Math.max(start, lineCount) : start + 2000);
-							reads.push({ path: rel, start, end });
+							const span = resolveReadSpan(start, endParam, st.tool_info.output);
+							if (span) reads.push({ path: rel, start: span.start, end: span.end });
 							o.onRead?.(rel);
 						}
 					} else if (name === "grep_search" || name === "find_by_name" || name === "list_dir") {
@@ -304,7 +339,7 @@ async function runAgyProcess<T>(o: {
 			clearTimeout(timer);
 			o.signal?.removeEventListener("abort", onAbort);
 			rl.close();
-			if (pid !== undefined) livePids.delete(pid);
+			if (pid !== undefined) o.livePids.delete(pid);
 		};
 
 		child.on("error", (err) => {

@@ -1,13 +1,14 @@
 /**
- * Funnel stage 3, the consolidator: the zoom-out pass. It sees every surviving finding from every source (Stage 1
- * precision & hunt reviewers, focused checks, design review, advisory linters) in compact form, already verified,
+ * Funnel stage 3, the consolidator: the zoom-out pass. It sees every surviving finding from code-review sources
+ * (Stage 1 precision & hunt reviewers, focused checks, advisory linters) in compact form, already verified,
  * and decides how they are presented:
  *   - merge duplicates across sources into one comment (keeping the best-written one, folding in useful detail);
  *   - choose which findings deserve an inline comment and which belong in the summary's review list;
  *   - rank the inline ones.
  * It cannot delete anything: every finding ends up inline, in the summary, or merged into another. The harness
  * enforces floors: confirmed high/critical findings, and focused-check findings at or above minSeverity, stay inline.
- * Design findings stay in the Design section unless promoted. An optional `maxInline` (off by default) caps inline count.
+ * Design review findings are strictly summary-only (### Design) and never enter consolidation. An optional `maxInline`
+ * (off by default) caps inline count.
  */
 import type { Context } from "@earendil-works/chord/context";
 import { z } from "zod";
@@ -50,7 +51,7 @@ export function parseConsolidateNote(
 
 const INSTRUCTIONS = `You are the final editor of a pull request review. Several reviewers already looked at the change:
 two independent AI code reviewers (precision and hunt) whose claims were checked against the code, team-defined
-focused checks, a design reviewer, and linters. You get their surviving findings in compact form. Decide how the
+focused checks, and linters. You get their surviving findings in compact form. Decide how the
 author sees them. You can't delete anything.
 
 1. Merge duplicates: findings about the same underlying defect (same root cause, even if reported at different lines
@@ -64,8 +65,7 @@ author sees them. You can't delete anything.
 
 Facts you get per finding: source, severity (computed from how common the path is and how bad the effect is),
 verification status, reach, impact, and an evidence quote where there is one. Team checks encode team policy: keep
-them inline at their stated severity unless they duplicate another finding. Design findings are about structure, not
-bugs: put them inline only when the structural problem will cause real cost in this PR.
+them inline at their stated severity unless they duplicate another finding.
 Verified findings from either independent reviewer (source ai:precision or ai:hunt) that are verify confirmed carry
 evidence quotes the harness checked against the code: weigh them equally, and don't send one to the summary only
 because a single reviewer found it.
@@ -136,10 +136,9 @@ export type ConsolidateOutcome = {
 	conversationId?: string;
 };
 
-/** Findings the consolidator places. Blocking findings and refuted claims are never touched; callers leave out
- * security-scanner findings. */
+/** Findings the consolidator places. Blocking, design (strictly summary-only), and refuted claims are never touched; callers leave out security-scanner findings. */
 export function consolidatable(f: Finding): boolean {
-	return !f.blocking && f.meta?.verify !== "refuted";
+	return !f.blocking && f.origin.kind !== "design" && f.meta?.verify !== "refuted";
 }
 
 /** A floor the model can't override: these stay inline (unless merged into another inline group). */

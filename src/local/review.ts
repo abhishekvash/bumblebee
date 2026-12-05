@@ -25,11 +25,13 @@ import { openHarness } from "../durable/harness.ts";
 import { clockTime, decideUnavailable, RetryLater, waitOut } from "../durable/unavailable.ts";
 import type { AnyRuntime } from "../durable/util.ts";
 import { git, Workspace } from "../git/workspace.ts";
-import { loadHarnessesConfig, poolCapsFromConfig } from "../harnesses/config.ts";
-import { HarnessRunner } from "../harnesses/runner.ts";
+import { poolCapsFromConfig } from "../harnesses/config.ts";
+import { createHarnessRuntime } from "../harnesses/registry.ts";
+import type { HarnessRunner } from "../harnesses/runner.ts";
 import type { HarnessAdapter, HarnessesConfig, HarnessKind } from "../harnesses/types.ts";
+import { DailyCallBudget } from "../index/embed.ts";
 import { log } from "../log.ts";
-import { Admission } from "../models/admission.ts";
+import type { Admission } from "../models/admission.ts";
 import { createBumblebeeModels } from "../models/index.ts";
 import type { Placed } from "../review/aggregate.ts";
 import { type Assessment, assess } from "../review/assess.ts";
@@ -37,7 +39,13 @@ import type { ConfidenceCoverage, ConfidenceResult, HumanReviewTrigger } from ".
 import type { GateResult } from "../review/gate.ts";
 import { localCommit, type Prepared, prepare, releaseLocal, scan, scratchFor } from "../review/pipeline.ts";
 import { estimate, estimateSteps, planSettings, readableFiles } from "../review/plan.ts";
-import { type ProgressSnapshot, type ProgressTimings, withProgress } from "../review/progress.ts";
+import {
+	progressJob,
+	type ProgressSnapshot,
+	type ProgressTimings,
+	progressWait,
+	withProgress,
+} from "../review/progress.ts";
 import { sourceLabel } from "../review/render.ts";
 import type { FunnelSummary } from "../review/render.ts";
 import { makeSemanticGrouper } from "../review/semantic-group.ts";
@@ -183,13 +191,18 @@ export async function reviewLocal(o: LocalReviewOptions): Promise<LocalOutcome> 
 		mkdirSync(dir, { recursive: true });
 	mkdirSync(config.paths.auth, { recursive: true, mode: 0o700 });
 	const models = o.models ?? (await createBumblebeeModels(config));
-	const harnessesConfig = o.harnessesConfig ?? loadHarnessesConfig(config.harnesses.configPath);
-	const admission = new Admission({
-		caps: poolCapsFromConfig(harnessesConfig, config.harnesses.opusSlots),
-		geminiDailyCalls: config.embed.dailyCalls,
+	const { harnessesConfig, admission, harnesses } = createHarnessRuntime({
+		...(o.harnessesConfig ? { harnessesConfig: o.harnessesConfig } : {}),
+		...(config.harnesses.configPath ? { configPath: config.harnesses.configPath } : {}),
+		...(config.harnesses.opusSlots !== undefined ? { opusSlots: config.harnesses.opusSlots } : {}),
+		...(config.toolsDir ? { toolsDir: config.toolsDir } : {}),
+		...(config.harnesses.agyHome ? { agyHome: config.harnesses.agyHome } : {}),
+		models: () => models,
+		...(o.adapters ? { adapters: o.adapters } : {}),
+		observer: { job: progressJob, wait: progressWait },
+		logger: log,
 	});
-	const harnesses = new HarnessRunner(harnessesConfig, admission, o.adapters);
-	const problems = await preflight(config, harnesses, { ai: o.ai, models });
+	const problems = await preflight(config, harnesses, { ai: o.ai });
 	if (problems.some((p) => p.level === "error")) return { kind: "blocked", problems };
 	if (problems.length) progress(`${problems.length} setup warning(s): see "Setup" at the end of the report`);
 
@@ -269,6 +282,7 @@ async function reviewRun(
 	const onInt = () => {
 		cancelled = true;
 		progress("cancelling…");
+		harnesses.shutdown();
 		void harness.abortTask(id, ctx).catch(() => undefined);
 	};
 	process.once("SIGINT", onInt);
@@ -283,6 +297,7 @@ async function reviewRun(
 	} finally {
 		process.removeListener("SIGINT", onInt);
 		o.signal?.removeEventListener("abort", onInt);
+		harnesses.shutdown();
 		await harness.close(ctx).catch(() => undefined);
 		// whatever happened (done, failed, stopped for a model, Ctrl-C mid-wait): the run's worktree and refs go
 		await releaseLocal(services().workspace, sourceOf(input), head);
@@ -318,6 +333,7 @@ function boot(config: Config, models: MutableModels, admission: Admission, harne
 		models,
 		harnesses,
 		admission,
+		geminiBudget: new DailyCallBudget(config.embed.dailyCalls),
 		workspace: new Workspace(config.paths.mirrors, config.paths.worktrees),
 		scanners: scannerSettingsFor(config),
 		github: () => {
@@ -333,13 +349,14 @@ function boot(config: Config, models: MutableModels, admission: Admission, harne
  * from an earlier run of the same review.
  */
 function memoFor(runtime: AnyRuntime, context: Context, carried?: Readonly<Record<string, string>>): StageMemo {
-	return async <T>(name: string, run: () => Promise<T>): Promise<T> => {
+	return async <T>(name: string, run: () => Promise<T>, accept?: (cached: T) => boolean): Promise<T> => {
+		const ok = (v: T | undefined): v is T => v !== undefined && (!accept || accept(v));
 		const key = `stage:${name}`;
 		const prev = await runtime.memo<JsonObject>(key, context);
-		if (prev && "done" in prev) return prev.done as T;
+		if (prev && "done" in prev && ok(prev.done as T)) return prev.done as T;
 		const was = carried?.[name];
 		const kept = was ? (JSON.parse(was) as { done?: T }) : undefined;
-		const out = kept && "done" in kept && kept.done !== undefined ? kept.done : await run();
+		const out = kept && "done" in kept && ok(kept.done) ? kept.done : await run();
 		if (storableStage(out)) await runtime.memo(key, JSON.parse(JSON.stringify({ done: out })) as JsonObject, context);
 		return out;
 	};
@@ -525,12 +542,7 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 						usd: r.ai.usd + (r.checks.usd ?? 0),
 					},
 					design: {
-						// a design review some of whose jobs failed read only part of the source: not "done"
-						status:
-							(r.design.status === "done" || r.design.status === "degraded") &&
-							r.coverage.gaps.some((g) => g.stage === "design review")
-								? "partial"
-								: r.design.status,
+						status: r.design.status,
 						...(r.design.markdown ? { markdown: r.design.markdown } : {}),
 						...(r.design.detail ? { detail: r.design.detail } : {}),
 					},

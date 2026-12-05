@@ -21,7 +21,7 @@ function dispositionOf(f: Finding, commentId: number | null, inSummary: boolean)
 	if (f.meta?.preexisting === true) return "preexisting";
 	if (f.meta?.verify === "refuted") return "refuted";
 	if (f.meta?.placement === "merged") return "merged";
-	if (f.origin.kind === "design" && f.meta?.placement !== "inline") return "design";
+	if (f.origin.kind === "design") return "design";
 	if (f.blocking || commentId !== null || inSummary) return "fix";
 	// the consolidator wanted it inline; only the repo's maxInline cap kept the comment off the PR
 	if (f.meta?.capped === true) return "fix";

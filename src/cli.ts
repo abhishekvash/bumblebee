@@ -396,18 +396,18 @@ async function runIndexCommand(list: readonly string[]): Promise<void> {
 
 async function localStatus() {
 	const config = loadLocalConfig();
-	const { loadHarnessesConfig, poolCapsFromConfig } = await import("./harnesses/config.ts");
-	const { HarnessRunner } = await import("./harnesses/runner.ts");
-	const { Admission } = await import("./models/admission.ts");
+	const { createHarnessRuntime } = await import("./harnesses/registry.ts");
+	const { createBumblebeeModels } = await import("./models/index.ts");
 	const { osvDbStatus } = await import("./scanners/registry.ts");
 
-	const harnessesConfig = loadHarnessesConfig(config.harnesses.configPath);
-	const admission = new Admission({
-		caps: poolCapsFromConfig(harnessesConfig, config.harnesses.opusSlots),
-		geminiDailyCalls: config.embed.dailyCalls,
+	const { harnessesConfig, harnesses } = createHarnessRuntime({
+		...(config.harnesses.configPath ? { configPath: config.harnesses.configPath } : {}),
+		...(config.harnesses.opusSlots !== undefined ? { opusSlots: config.harnesses.opusSlots } : {}),
+		...(config.toolsDir ? { toolsDir: config.toolsDir } : {}),
+		...(config.harnesses.agyHome ? { agyHome: config.harnesses.agyHome } : {}),
+		models: () => createBumblebeeModels(config),
 	});
-	const runner = new HarnessRunner(harnessesConfig, admission);
-	const readiness = await runner.checkReadiness(undefined, config.toolsDir);
+	const readiness = await harnesses.checkReadiness();
 	return {
 		mode: "local",
 		harnessesConfig: harnessesConfig.sourcePath ?? "defaults",
