@@ -90,7 +90,7 @@ export function fitDiff(diff: string, budget: number): FittedDiff {
 	}
 	const more = omitted.length - listed.length;
 	return {
-		text: `${text}\n[${omitted.length} changed file(s) are not shown here because the diff is too large. They are part of this review: read them with read_file (and git context via grep) before concluding. A deleted file can't be read at the head, so judge its removal from its callers. Files:\n${listed.join("\n")}${more > 0 ? `\n… and ${more} more (list_files and grep find them)` : ""}\n]`,
+		text: `${text}\n[${omitted.length} changed file(s) are not shown here because the diff is too large. They are part of this review: read them with read_file before concluding. A deleted file can't be read at the head, so judge its removal from its callers. Files:\n${listed.join("\n")}${more > 0 ? `\n… and ${more} more (see repository file tree)` : ""}\n]`,
 		omitted,
 	};
 }

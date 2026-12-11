@@ -20,6 +20,7 @@ import { buildImportGraph, saveDefaultGraph } from "../../index/imports.ts";
 import { RetryLater } from "../../models/admission.ts";
 import { isSkippable } from "../../review/areas.ts";
 import { fitDiff } from "../../review/diff-budget.ts";
+import { formatRepoTree, listRepoPaths } from "../../review/repo-context.ts";
 import { services } from "../../runtime.ts";
 import { captureError, withTaskScope } from "../../sentry.ts";
 import { AtlasRepoDoc, OverviewDoc, type PendingAtlasPr, SlotsDoc } from "../docs.ts";
@@ -586,6 +587,10 @@ export const AtlasMergeTask = defineTask<AtlasMergeInput, Checkpoint, string>({
 			const matchedFeatures = allFeatures.filter((f) => matchedSet.has(f.slug));
 			const glossary = await store.getGlossary();
 			const worktree = s.workspace.worktreePath(repo, worktreeNameFor(runtime.taskId));
+			const mirror = s.workspace.mirrorPath(repo);
+			const focusPaths = [...w.changedPaths, ...matchedFeatures.flatMap((f) => f.repos[repo]?.paths ?? [])];
+			const repoPaths = await listRepoPaths(mirror, headSha);
+			const repoTree = formatRepoTree(repoPaths, focusPaths, 8_000);
 			const runEditor = s.atlasEditorRunner ?? runAtlasEditor;
 
 			const outcome = await atlasSemaphore.run(() =>
@@ -604,6 +609,7 @@ export const AtlasMergeTask = defineTask<AtlasMergeInput, Checkpoint, string>({
 						matchedFeatures,
 						allFeatures,
 						glossary,
+						...(repoTree ? { repoTree } : {}),
 					},
 					context,
 				),

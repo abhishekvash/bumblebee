@@ -96,7 +96,7 @@ export function importedNames(importer: string, text: string, target: string): I
 const reEscape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Lines (1-based) of `text` that use `local`, skipping import lines. */
-function useLines(text: string, local: string): number[] {
+export function useLines(text: string, local: string): number[] {
 	const re = local.includes(".") ? new RegExp(reEscape(local)) : new RegExp(`\\b${reEscape(local)}\\b`);
 	const out: number[] = [];
 	const lines = text.split("\n");
@@ -228,7 +228,7 @@ export async function interfaceSlices(i: SliceInput): Promise<{ slices: Map<numb
 				shown++;
 			}
 			parts.push(
-				`Also crossing (grep these): ${tail}${uniq.length > shown ? `, … (+${uniq.length - shown} more)` : ""}`,
+				`Also crossing (read these files): ${tail}${uniq.length > shown ? `, … (+${uniq.length - shown} more)` : ""}`,
 			);
 		}
 		if (!full) cut++;

@@ -68,7 +68,7 @@ export function parseAtlasEditNote(
 const INSTRUCTIONS = `You maintain Bumblebee's Atlas: a concise, accurate, product-first living map of features, capabilities, user flows, and business invariants.
 
 Rules:
-- Read the actual code at the checked-out default head with read_file/grep/list_files before writing or updating any claim. Never guess behavior from PR titles alone.
+- Read the actual code at the checked-out default head with read_file (using exact paths from the changed files, matched features, or repository file tree) before writing or updating any claim. Never guess behavior from PR titles alone.
 - Update ONLY existing features (by their exact \`slug\`) when code behavior, flows, invariants, symbols, or path ownership actually changed. If a purely cosmetic, test-only, or internal refactor leaves behavior unchanged, return \`featureUpdates: []\` and explain briefly in \`noChangeReason\`.
 - Include in \`verifiedSlugs\` every existing matched feature slug you inspected against the code and confirmed is still accurate (even if no prose update was required).
 - Do NOT invent new feature slugs in \`featureUpdates\` — if merged code introduces a genuinely distinct unmapped feature/subsystem, put it in \`suggestions\` for human review instead.
@@ -99,6 +99,7 @@ export type AtlasEditorRunInput = {
 	readonly matchedFeatures: readonly FeaturePage[];
 	readonly allFeatures: readonly FeaturePage[];
 	readonly glossary: readonly GlossaryEntry[];
+	readonly repoTree?: string;
 };
 
 export type AtlasEditorOutcome =
@@ -142,6 +143,9 @@ export async function runAtlasEditor(
 	const userPrompt = [
 		`Repository: ${input.repo} @ ${input.headSha.slice(0, 12)}`,
 		`Changed files (${input.changedPaths.length}):\n${untrusted("changed_paths", input.changedPaths.slice(0, 150).join("\n"))}`,
+		input.repoTree
+			? `Repository file tree at HEAD (exact repo-relative paths):\n${untrusted("repo-files", input.repoTree)}`
+			: "",
 		prSection ? `Merged PR context:\n${untrusted("merged_prs", prSection)}` : "",
 		input.commitsText ? `Commit messages:\n${untrusted("commits", input.commitsText)}` : "",
 		matchedText ? `Matched Atlas feature pages (existing):\n${untrusted("matched_features", matchedText)}` : "",

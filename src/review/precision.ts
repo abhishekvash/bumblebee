@@ -35,7 +35,7 @@ Review every changed file in your unit carefully for concrete, high-signal defec
 - Security vulnerabilities, injection, auth/permission bypasses, unsafe path/input handling
 - API misuse, broken invariants, data corruption, regressions in existing behavior
 
-Read surrounding code and callers in the worktree before reporting so you don't report issues already handled elsewhere.
+Read surrounding code and callers in the worktree with read_file (using exact paths from the diff, caller/import index, and repository file tree provided in the prompt) before reporting so you don't report issues already handled elsewhere. Do not guess file paths blindly.
 Do NOT report style, formatting, naming nitpicks, or speculative "consider adding tests" comments.
 
 For each finding, provide:

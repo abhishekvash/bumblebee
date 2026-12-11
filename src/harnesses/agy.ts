@@ -38,6 +38,20 @@ import type {
 
 const AGY_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 
+const AGY_TOOL_CONTRACT = [
+	"## Headless Tool Rules (strict)",
+	"- Your ONLY available worktree inspection tool is `read_file`.",
+	"- NEVER call `run_command` (shell commands are denied) and NEVER call `invoke_subagent`, `define_subagent`, `run_workflow`, or `swarm` (subagents and workflows are forbidden on headless review passes).",
+	"- Do NOT guess file paths blindly with `read_file`. Only read exact paths that appear in the diff, changed files, repository file tree, caller/import index, or dossier provided in this prompt.",
+	"- Batch scoped `read_file` calls (`StartLine`/`EndLine`) on known paths, then submit your structured JSON result.",
+].join("\n");
+
+const AGY_NO_TOOL_CONTRACT = [
+	"## Headless Tool Rules (strict)",
+	"- Do NOT call any tools, shell commands, or subagents (`read_file`, `run_command`, `invoke_subagent`, `define_subagent`, `run_workflow`, `swarm`).",
+	"- Answer directly from the prompt input and return your structured JSON result.",
+].join("\n");
+
 function agyEffort(effort: string): string | undefined {
 	if (AGY_EFFORTS.has(effort)) return effort;
 	if (effort === "minimal") return "low";
@@ -198,12 +212,13 @@ export function createAgyAdapter(deps: AgyAdapterDeps = {}): HarnessAdapter {
 					"",
 				];
 
+				const toolContract = resolved.role === "plan_group" ? AGY_NO_TOOL_CONTRACT : AGY_TOOL_CONTRACT;
 				return await runAgyProcess({
 					bin,
 					argv,
 					cwd: realWorktree,
 					env: agyChildEnv(deps.agyHome),
-					prompt: `${req.instructions}\n\n${req.input}`,
+					prompt: `${req.instructions}\n\n${toolContract}\n\n${req.input}`,
 					schema: req.schema,
 					modelLabel: resolved.model ?? "agy",
 					printTimeoutMs: timeoutSec * 1000,

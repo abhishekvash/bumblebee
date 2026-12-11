@@ -25,6 +25,7 @@ import type { AiOutcome, Prepared } from "./pipeline.ts";
 import { unitDiff } from "./plan.ts";
 import { type PrecisionOutcome, precisionReview } from "./precision.ts";
 import { type FunnelRow, type FunnelSummary, sourceLabel } from "./render.ts";
+import { buildCallerIndex, formatRepoTree, listRepoPaths } from "./repo-context.ts";
 import type { Stage1Unit } from "./stage1-runner.ts";
 import { type VerifyOutcome, verifyClaims } from "./verify.ts";
 
@@ -43,37 +44,58 @@ export type Stage1Prep = {
 	slicesCut: number;
 };
 
-/** Prepare the plan's code units and cross-unit interface slices once, shared by `precisionStage` and `huntStage`. */
+/** Prepare the plan's code units, cross-unit interface slices, repo file tree, and caller index once for Stage 1. */
 export async function prepareStage1Units(p: Prepared): Promise<Stage1Prep> {
 	const plan = p.plan;
 	const codeAreas = plan.areas.map((x, k) => ({ x, k })).filter(({ x }) => !x.aux);
 	const areaIndex = new Map(codeAreas.map(({ k }, i) => [k, i]));
-	// interface slices need the import graph (built in prepare for a PR bigger than one unit; cached on disk)
+	const skippedSet = new Set(plan.skipped);
+
+	// Load repo file tree, static import graph (cached on disk and shared with Design v2), and delta diff once.
+	const [repoPaths, graph, deltaDiff] = await Promise.all([
+		listRepoPaths(p.mirror, p.headSha, p.base.config.exclude),
+		graphFor(p.mirror, p.headSha, p.repo, services().config.paths.atlas).catch(() => undefined),
+		prDiff(p.mirror, p.deltaFrom, p.headSha, [], p.plan.bigNonCode).catch(() => ""),
+	]);
+
 	let slices = new Map<number, string>();
 	let slicesCut = 0;
-	if (plan.graph === "built") {
-		const graph = await graphFor(p.mirror, p.headSha, p.repo, services().config.paths.atlas).catch(() => undefined);
-		if (graph) {
-			const r = await interfaceSlices({
-				plan,
-				mirror: p.mirror,
-				head: p.headSha,
-				prPaths: p.changedPaths,
-				deltaDiff: await prDiff(p.mirror, p.deltaFrom, p.headSha, [], p.plan.bigNonCode),
-				graph,
-			}).catch(() => undefined);
-			if (r) {
-				slices = r.slices;
-				slicesCut = r.cut;
-			}
+	if (graph && (codeAreas.length > 1 || p.changedPaths.length > p.deltaPaths.length)) {
+		const r = await interfaceSlices({
+			plan,
+			mirror: p.mirror,
+			head: p.headSha,
+			prPaths: p.changedPaths,
+			deltaDiff,
+			graph,
+		}).catch(() => undefined);
+		if (r) {
+			slices = r.slices;
+			slicesCut = r.cut;
 		}
 	}
-	const units: Stage1Unit[] = plan.units.flatMap((u, index) => {
-		const area = areaIndex.get(u.area);
-		if (u.aux || area === undefined) return [];
-		const slice = slices.get(index);
-		return [
-			{
+
+	const codePlanUnits = plan.units
+		.map((u, index) => ({ u, index, area: areaIndex.get(u.area) }))
+		.filter(
+			(x): x is { u: (typeof plan.units)[number]; index: number; area: number } => !x.u.aux && x.area !== undefined,
+		);
+
+	const units: Stage1Unit[] = await Promise.all(
+		codePlanUnits.map(async ({ u, index, area }) => {
+			const slice = slices.get(index);
+			const repoTree = formatRepoTree(repoPaths, u.paths);
+			const callers = await buildCallerIndex({
+				focusPaths: u.paths,
+				mirror: p.mirror,
+				headSha: p.headSha,
+				worktree: p.worktree,
+				...(graph ? { graph } : {}),
+				diffText: deltaDiff,
+				exclude: p.base.config.exclude,
+				skipped: skippedSet,
+			}).catch(() => "");
+			return {
 				index,
 				area,
 				areaName: must(plan.areas[u.area], `unknown area ${u.area}`).name,
@@ -82,9 +104,11 @@ export async function prepareStage1Units(p: Prepared): Promise<Stage1Prep> {
 				paths: u.paths,
 				diff: async (keep?: (path: string) => boolean) => (await unitDiff(p, u, keep)).text,
 				...(slice ? { slice } : {}),
-			},
-		];
-	});
+				...(repoTree ? { repoTree } : {}),
+				...(callers ? { callers } : {}),
+			};
+		}),
+	);
 	return {
 		units,
 		areas: codeAreas.map(({ x }) => ({ name: x.name, paths: x.paths })),

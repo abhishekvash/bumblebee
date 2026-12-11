@@ -48,6 +48,7 @@ import {
 import { estimate, planSettings, readableFiles } from "../../review/plan.ts";
 import { type RecheckOutcome, recheckOpenFindings, selectRecheckCandidates } from "../../review/recheck.ts";
 import { renderCheck, renderComment, renderDescription, renderSummary, type SizeNote } from "../../review/render.ts";
+import { buildCallerIndex, formatRepoTree, listRepoPaths } from "../../review/repo-context.ts";
 import { makeSemanticGrouper } from "../../review/semantic-group.ts";
 import { runStages, storableStage } from "../../review/stages.ts";
 import type { PathTopic } from "../../review/topics.ts";
@@ -1074,6 +1075,24 @@ async function recheckLedger(
 		writerLogins,
 		relatedPaths,
 	});
+	const candidatePaths = [...new Set(candidates.map((c) => c.path))];
+	const [repoPaths, callers] =
+		candidatePaths.length > 0
+			? await Promise.all([
+					listRepoPaths(p.mirror, p.headSha, p.base.config.exclude),
+					buildCallerIndex({
+						focusPaths: candidatePaths,
+						mirror: p.mirror,
+						headSha: p.headSha,
+						worktree: p.worktree,
+						...(graph ? { graph } : {}),
+						exclude: p.base.config.exclude,
+						skipped: new Set(p.plan.skipped),
+						maxChars: 6_000,
+					}).catch(() => ""),
+				])
+			: ([[], ""] as const);
+	const repoTree = candidatePaths.length > 0 ? formatRepoTree(repoPaths, candidatePaths, 6_000) : "";
 	return recheckOpenFindings(
 		runtime,
 		{
@@ -1085,6 +1104,8 @@ async function recheckLedger(
 			title: pr.title,
 			body: pr.body,
 			worktree: p.worktree,
+			...(repoTree ? { repoTree } : {}),
+			...(callers ? { callers } : {}),
 		},
 		context,
 	);

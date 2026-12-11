@@ -31,6 +31,8 @@ export type Stage1Unit = {
 	paths: string[];
 	diff: (keep?: (path: string) => boolean) => Promise<string>;
 	slice?: string;
+	repoTree?: string;
+	callers?: string;
 };
 
 export type Stage1Area = { name: string; paths: string[] };
@@ -155,7 +157,7 @@ export async function runStage1Units<T>(
 		const otherBatches = (batchesByUnit.get(unit.index) ?? []).filter((x) => x !== bt);
 		const input = [
 			areaCount > 1 || otherAreas.length > 0
-				? `This pull request is large, so it is reviewed in ${a.areas.length} areas by separate reviewers. Yours is area ${unit.area + 1} (named in the block below). Review your area's files in depth. Other reviewers cover the other areas, so don't review their files, but DO check how your area's changes interact with them (callers, contracts, shared state): grep and read their files whenever a contract crosses the boundary.\n\n${untrusted("area", unit.areaName)}\n\nOther areas in this PR:\n${untrusted("other-areas", list(otherAreas))}`
+				? `This pull request is large, so it is reviewed in ${a.areas.length} areas by separate reviewers. Yours is area ${unit.area + 1} (named in the block below). Review your area's files in depth. Other reviewers cover the other areas, so don't review their files, but DO check how your area's changes interact with them (callers, contracts, shared state): read their files whenever a contract crosses the boundary using the repository file tree and caller/import index below.\n\n${untrusted("area", unit.areaName)}\n\nOther areas in this PR:\n${untrusted("other-areas", list(otherAreas))}`
 				: "",
 			siblings.length > 0
 				? `Your area's diff is too large for one prompt, so it is split into ${unit.of} parts reviewed separately; yours is the part below (${untrusted("part", partName(unit))}). Review every line of your part, including files that also appear in other parts: those parts hold other hunks of the same files. Read the other parts' code whenever your part depends on it.\n\nThe other parts of your area:\n${untrusted("other-parts", list(siblings.map((x) => ({ name: partName(x), paths: x.paths }))))}`
@@ -168,8 +170,14 @@ export async function runStage1Units<T>(
 			untrusted("pr.body", a.body.slice(0, 8000)),
 			commits ? `Commit messages of the reviewed commits:\n${untrusted("commits", commits)}` : "",
 			excludeHint(a.exclude),
+			unit.callers
+				? `Pre-computed callers and dependencies for your files (exact repo-relative paths and line numbers; use read_file on these directly):\n${untrusted("callers", unit.callers)}`
+				: "",
 			unit.slice
 				? `Interfaces that cross your area's boundary (approximate: static imports only; read both sides before concluding):\n${untrusted("interfaces", unit.slice)}`
+				: "",
+			unit.repoTree
+				? `Repository file tree at HEAD (exact repo-relative paths; only pass known paths to read_file):\n${untrusted("repo-files", unit.repoTree)}`
 				: "",
 			untrusted("diff", bt.diff),
 		]

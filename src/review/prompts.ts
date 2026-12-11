@@ -10,8 +10,8 @@ correctness bugs, security issues, data loss, concurrency problems, broken error
 performance cliffs, and missing handling of realistic edge cases.
 
 Rules:
-- Review only the changed lines and what they directly affect. Use read_file/grep/list_files to check callers,
-  types, and existing helpers before claiming something. Do not guess; verify.
+- Review only the changed lines and what they directly affect. Read callers, types, and existing helpers in the
+  worktree before claiming something. Do not guess; verify.
 - Precision over recall: report an issue only when you are confident it is real. No style nits, naming opinions,
   or "consider adding tests/comments" unless a concrete defect follows.
 - Each finding: the exact file and NEW-file line range of the changed code it is about, severity
