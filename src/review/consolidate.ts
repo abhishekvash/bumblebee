@@ -185,6 +185,24 @@ export async function consolidate(
 	const items = [...byFp.values()];
 	const fps = [...byFp.keys()];
 	if (items.length === 0) return { ...emptyOutcome(0), status: "skipped", detail: "nothing to consolidate" };
+	// Single finding whose placement is already forced by harness floor/ceiling rules: nothing to merge, rank, or decide.
+	if (items.length === 1) {
+		const only = must(items[0], "missing single finding");
+		const onlyFp = must(fps[0], "missing single fingerprint");
+		const floor = mustInline(only, a.minSeverity);
+		if (floor || !mayInline(only)) {
+			const placement: Placement = {
+				inline: floor,
+				...(floor ? { rank: 1, floor: true } : {}),
+			};
+			return {
+				...emptyOutcome(1),
+				groups: 1,
+				inline: floor ? 1 : 0,
+				placements: { [onlyFp]: placement },
+			};
+		}
+	}
 	const budget = a.budget ?? CONSOLIDATE_CHARS;
 	const ctx: PassContext = {
 		runtime,

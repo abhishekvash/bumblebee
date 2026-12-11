@@ -79,6 +79,13 @@ export type Checkout = {
 	readonly mergeBase: string;
 };
 
+export type LocalRefTarget = {
+	readonly ref: string;
+	readonly sha: string;
+	readonly expr: string;
+	readonly label: string;
+};
+
 const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]/g, "_");
 
 export class Workspace {
@@ -108,22 +115,74 @@ export class Workspace {
 		return this.#locks.run(mirror, () => this.#fetch(mirror, cloneUrl, token, refs));
 	}
 
+	/**
+	 * Ensure a local repository's target commits exist in the bare mirror and pin them under `targets[].ref`.
+	 * Skips fetching when all target commits are already present; otherwise fetches only the targeted symbolic refs
+	 * before falling back to a full branch/remote fetch for expressions like `HEAD~2`. Serialized per mirror.
+	 */
+	syncLocalRefs(fullName: string, repoTop: string, targets: readonly LocalRefTarget[]): Promise<string> {
+		const mirror = this.mirrorPath(fullName);
+		return this.#locks.run(mirror, async () => {
+			const hasCommit = (sha: string) =>
+				git(mirror, ["cat-file", "-e", `${sha}^{commit}`])
+					.then(() => true)
+					.catch(() => false);
+			const isInitialized = () => existsSync(join(mirror, "HEAD")) && existsSync(join(mirror, "objects"));
+			const haveAll = async () =>
+				isInitialized() && (await Promise.all(targets.map((t) => hasCommit(t.sha)))).every(Boolean);
+
+			if (!(await haveAll())) {
+				const symRef = (expr: string) =>
+					expr === "HEAD"
+						? Promise.resolve("HEAD")
+						: git(repoTop, ["rev-parse", "--verify", "--quiet", "--symbolic-full-name", "--end-of-options", expr])
+								.then((s) => {
+									const r = s.trim();
+									return r === "HEAD" || r.startsWith("refs/") ? r : "";
+								})
+								.catch(() => "");
+				const syms = await Promise.all(targets.map((t) => symRef(t.expr)));
+				const targeted = targets.flatMap((t, idx) => (syms[idx] ? [`+${syms[idx]}:${t.ref}`] : []));
+				if (targeted.length > 0) {
+					await this.#fetch(mirror, repoTop, undefined, targeted).catch(() => undefined);
+				}
+				if (!(await haveAll())) {
+					await this.#fetch(mirror, repoTop, undefined, [
+						"+HEAD:refs/bb/local/fetched/HEAD",
+						"+refs/heads/*:refs/bb/local/fetched/heads/*",
+						"+refs/remotes/*:refs/bb/local/fetched/remotes/*",
+					]);
+				}
+			}
+
+			await Promise.all(
+				targets.map(async (t) => {
+					if (!(await hasCommit(t.sha))) {
+						throw new Error(
+							`\`${t.label}\` (${t.sha.slice(0, 7)}) isn't on any branch of ${repoTop}: put it on one, or pass a branch`,
+						);
+					}
+					await git(mirror, ["update-ref", t.ref, t.sha]);
+				}),
+			);
+			return mirror;
+		});
+	}
+
 	async #fetch(mirror: string, cloneUrl: string, token: string | undefined, refs: readonly string[]): Promise<string> {
 		mkdirSync(mirror, { recursive: true });
-		// Match SHA-256 object format for local repos (e.g. `git init --object-format=sha256`) when creating a fresh mirror.
-		let objectFormat: string | undefined;
-		if (
-			!existsSync(join(mirror, "HEAD")) &&
-			!/^[a-z][a-z0-9+.-]*:\/\//i.test(cloneUrl) &&
-			!cloneUrl.startsWith("git@")
-		) {
-			const fmt = (await git(cloneUrl, ["rev-parse", "--show-object-format"]).catch(() => "")).trim();
-			if (fmt === "sha256" || fmt === "sha1") objectFormat = fmt;
+		const initialized = existsSync(join(mirror, "HEAD")) && existsSync(join(mirror, "objects"));
+		if (!initialized) {
+			// Match SHA-256 object format for local repos (e.g. `git init --object-format=sha256`) when creating a fresh mirror.
+			let objectFormat: string | undefined;
+			if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(cloneUrl) && !cloneUrl.startsWith("git@")) {
+				const fmt = (await git(cloneUrl, ["rev-parse", "--show-object-format"]).catch(() => "")).trim();
+				if (fmt === "sha256" || fmt === "sha1") objectFormat = fmt;
+			}
+			await git(mirror, ["init", "--bare", "-q", ...(objectFormat ? [`--object-format=${objectFormat}`] : [])]);
+			await git(mirror, ["config", "remote.origin.url", cloneUrl]);
+			await git(mirror, ["config", "gc.auto", "0"]);
 		}
-		// all (re)applied every time (init is idempotent): repairs a mirror interrupted mid-setup, follows renames
-		await git(mirror, ["init", "--bare", "-q", ...(objectFormat ? [`--object-format=${objectFormat}`] : [])]);
-		await git(mirror, ["config", "remote.origin.url", cloneUrl]);
-		await git(mirror, ["config", "gc.auto", "0"]);
 		await retireConflictingRefs(mirror, refs);
 		// fetch the current URL directly (not the stored remote) with the header scoped to it
 		await git(mirror, ["fetch", "-q", "--no-tags", "--prune", cloneUrl, ...refs], {

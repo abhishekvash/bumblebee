@@ -77,6 +77,8 @@ export async function precisionReview(
 		parallel?: number;
 		batchFiles?: number;
 		slicesCut?: number;
+		/** Optional streaming callback invoked as each batch completes with findings. */
+		onFindings?: (findings: Finding[]) => void;
 	},
 	context: Context,
 ): Promise<PrecisionOutcome> {
@@ -84,24 +86,11 @@ export async function precisionReview(
 	const instructions = a.learningsMd
 		? `${INSTRUCTIONS}\n\n## Team learnings (base branch)\n${a.learningsMd}`
 		: INSTRUCTIONS;
-	const r = await runStage1Units(
-		runtime,
-		{
-			role: "precision",
-			keyPrefix: "precision",
-			instructions,
-			schema: PrecisionOutputSchema,
-			...a,
-			maxTurns: 30,
-			found: (d) => d.findings.length,
-		},
-		context,
-	);
-
 	const seen = new Map<string, number>();
 	const findings: Finding[] = [];
-	for (const { result } of r.completed) {
-		for (const f of result.data.findings) {
+	const collect = (rawFindings: readonly z.infer<typeof PrecisionFindingSchema>[]): Finding[] => {
+		const batchOut: Finding[] = [];
+		for (const f of rawFindings) {
 			const path = f.path.replace(/^\.?\/+/, "");
 			if (!changed.has(path)) continue;
 			const code = (f.existingCode ?? "")
@@ -112,7 +101,7 @@ export async function precisionReview(
 			const n = (seen.get(key) ?? 0) + 1;
 			seen.set(key, n);
 			const anchor = code !== undefined && n > 1 ? `${code} #${n}` : code;
-			findings.push({
+			const finding: Finding = {
 				origin: { kind: "ai", reviewer: "precision" },
 				rule: `precision.${f.category || "general"}`,
 				path,
@@ -125,9 +114,29 @@ export async function precisionReview(
 				...(f.suggestion ? { suggestion: f.suggestion } : {}),
 				...(anchor ? { anchorText: anchor } : {}),
 				blocking: false,
-			});
+			};
+			findings.push(finding);
+			batchOut.push(finding);
 		}
-	}
+		return batchOut;
+	};
+	const r = await runStage1Units(
+		runtime,
+		{
+			role: "precision",
+			keyPrefix: "precision",
+			instructions,
+			schema: PrecisionOutputSchema,
+			...a,
+			maxTurns: 30,
+			found: (d) => d.findings.length,
+			onBatchDone: ({ result }) => {
+				const batchFindings = collect(result.data.findings);
+				if (batchFindings.length > 0) a.onFindings?.(batchFindings);
+			},
+		},
+		context,
+	);
 
 	return {
 		status: r.status,

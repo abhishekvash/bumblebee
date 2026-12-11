@@ -7,11 +7,11 @@ harnesses:
   agy:
     bin: agy
     pool: antigravity
-    concurrency: 4
+    concurrency: 8
     timeoutMin: 15
   pi-claude-code:
     pool: claude
-    concurrency: 4
+    concurrency: 6
 
 roles:
   # Optional single-shot semantic grouping of delta concerns on multi-unit PRs
@@ -43,12 +43,12 @@ roles:
     harness: pi-claude-code
     model: claude-opus-5-5
     effort: high
-    concurrency: 1
+    concurrency: 3
   check_deep:
     harness: pi-claude-code
     model: claude-opus-5-5
     effort: high
-    concurrency: 1
+    concurrency: 3
 
   # Stage 2 verification & GitHub incremental recheck
   verify:

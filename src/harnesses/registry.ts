@@ -4,12 +4,13 @@
  * `server.ts`, `local/review.ts`, and `cli.ts`.
  */
 import type { MutableModels } from "@earendil-works/pi-ai/models";
+import type { Config } from "../config/env.ts";
 import { Admission } from "../models/admission.ts";
 import { createAgyAdapter } from "./agy.ts";
-import { loadHarnessesConfig, poolCapsFromConfig } from "./config.ts";
+import { loadHarnessesConfig, poolCapsFromConfig, withRoleConcurrencyOverrides } from "./config.ts";
 import { createPiClaudeCodeAdapter } from "./pi-adapter.ts";
 import { type HarnessLogger, HarnessRunner } from "./runner.ts";
-import type { HarnessAdapter, HarnessesConfig, HarnessKind, HarnessObserver } from "./types.ts";
+import type { HarnessAdapter, HarnessesConfig, HarnessKind, HarnessObserver, RoleName } from "./types.ts";
 
 export type DefaultAdapterDeps = {
 	readonly toolsDir?: string;
@@ -34,9 +35,11 @@ export function defaultAdapters(deps: DefaultAdapterDeps = {}): Record<HarnessKi
 }
 
 export type HarnessRuntimeOptions = {
+	readonly config?: Pick<Config, "harnesses" | "toolsDir">;
 	readonly configPath?: string;
 	readonly harnessesConfig?: HarnessesConfig;
 	readonly opusSlots?: number;
+	readonly roleConcurrencyOverrides?: Readonly<Partial<Record<RoleName, number>>>;
 	readonly toolsDir?: string;
 	readonly agyHome?: string;
 	readonly models?: () => Promise<MutableModels> | MutableModels;
@@ -51,13 +54,21 @@ export function createHarnessRuntime(opts: HarnessRuntimeOptions = {}): {
 	readonly admission: Admission;
 	readonly harnesses: HarnessRunner;
 } {
-	const harnessesConfig = opts.harnessesConfig ?? loadHarnessesConfig(opts.configPath);
+	const cfg = opts.config;
+	const configPath = opts.configPath ?? cfg?.harnesses.configPath;
+	const opusSlots = opts.opusSlots ?? cfg?.harnesses.opusSlots;
+	const roleConcurrencyOverrides = opts.roleConcurrencyOverrides ?? cfg?.harnesses.roleConcurrencyOverrides;
+	const toolsDir = opts.toolsDir ?? cfg?.toolsDir;
+	const agyHome = opts.agyHome ?? cfg?.harnesses.agyHome;
+
+	const baseConfig = opts.harnessesConfig ?? loadHarnessesConfig(configPath);
+	const harnessesConfig = withRoleConcurrencyOverrides(baseConfig, roleConcurrencyOverrides);
 	const admission = new Admission({
-		caps: poolCapsFromConfig(harnessesConfig, opts.opusSlots),
+		caps: poolCapsFromConfig(harnessesConfig, opusSlots),
 	});
 	const baseAdapters = defaultAdapters({
-		...(opts.toolsDir ? { toolsDir: opts.toolsDir } : {}),
-		...(opts.agyHome ? { agyHome: opts.agyHome } : {}),
+		...(toolsDir ? { toolsDir } : {}),
+		...(agyHome ? { agyHome } : {}),
 		...(opts.models ? { models: opts.models } : {}),
 	});
 	const harnesses = new HarnessRunner(

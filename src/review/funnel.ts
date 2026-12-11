@@ -27,7 +27,7 @@ import { type PrecisionOutcome, precisionReview } from "./precision.ts";
 import { type FunnelRow, type FunnelSummary, sourceLabel } from "./render.ts";
 import { buildCallerIndex, formatRepoTree, listRepoPaths } from "./repo-context.ts";
 import type { Stage1Unit } from "./stage1-runner.ts";
-import { type VerifyOutcome, verifyClaims } from "./verify.ts";
+import { createVerifyStream, verifyClaims, type VerifyOutcome, type VerifyStream } from "./verify.ts";
 
 export type FunnelWork = {
 	verify: VerifyOutcome | null;
@@ -51,11 +51,13 @@ export async function prepareStage1Units(p: Prepared): Promise<Stage1Prep> {
 	const areaIndex = new Map(codeAreas.map(({ k }, i) => [k, i]));
 	const skippedSet = new Set(plan.skipped);
 
-	// Load repo file tree, static import graph (cached on disk and shared with Design v2), and delta diff once.
+	// Load repo file tree, static import graph (cached in memory/disk and shared with Design v2), and delta diff once.
 	const [repoPaths, graph, deltaDiff] = await Promise.all([
 		listRepoPaths(p.mirror, p.headSha, p.base.config.exclude),
 		graphFor(p.mirror, p.headSha, p.repo, services().config.paths.atlas).catch(() => undefined),
-		prDiff(p.mirror, p.deltaFrom, p.headSha, [], p.plan.bigNonCode).catch(() => ""),
+		p.deltaFrom === p.mergeBase
+			? Promise.resolve(p.diff)
+			: prDiff(p.mirror, p.deltaFrom, p.headSha, [], p.plan.bigNonCode).catch(() => ""),
 	]);
 
 	let slices = new Map<number, string>();
@@ -123,6 +125,7 @@ export async function precisionStage(
 	pr: { title: string; body: string },
 	context: Context,
 	prep?: Stage1Prep,
+	onFindings?: (findings: Finding[]) => void,
 ): Promise<PrecisionOutcome> {
 	const stage1 = prep ?? (await prepareStage1Units(p));
 	return precisionReview(
@@ -139,6 +142,7 @@ export async function precisionStage(
 			...(p.base.config.background ? { background: p.base.config.background } : {}),
 			exclude: p.base.config.exclude,
 			...(stage1.slicesCut ? { slicesCut: stage1.slicesCut } : {}),
+			...(onFindings ? { onFindings } : {}),
 		},
 		context,
 	);
@@ -165,7 +169,6 @@ export async function huntStage(
 			...(p.base.reviewMd ? { reviewMd: p.base.reviewMd } : {}),
 			exclude: p.base.config.exclude,
 			...(stage1.slicesCut ? { slicesCut: stage1.slicesCut } : {}),
-			parallel: services().config.pipeline.huntParallel,
 		},
 		context,
 	);
@@ -187,6 +190,28 @@ export function claimsFor(
 		...(checks?.findings ?? []).filter((f) => !f.blocking && f.meta?.preexisting !== true),
 		...advisory,
 	];
+}
+
+export function createVerifyStage(
+	runtime: AnyRuntime,
+	p: Prepared,
+	pr: { title: string; body: string },
+	context: Context,
+): VerifyStream {
+	return createVerifyStream(
+		runtime,
+		{
+			key: `verify-${p.deltaFrom.slice(0, 8)}-${p.headSha.slice(0, 8)}`,
+			diffFor: diffFor(p),
+			title: pr.title,
+			body: pr.body,
+			worktree: p.worktree,
+			...(p.base.reviewMd ? { reviewMd: p.base.reviewMd } : {}),
+			...(p.base.learningsMd ? { learningsMd: p.base.learningsMd } : {}),
+			exclude: p.base.config.exclude,
+		},
+		context,
+	);
 }
 
 export function verifyStage(

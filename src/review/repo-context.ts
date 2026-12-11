@@ -13,14 +13,15 @@
 import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { promisify } from "node:util";
+import type { ReadSpan } from "../agents/tools.ts";
 import { matchesAny } from "../config/repo-config.ts";
 import { pool } from "../core/async.ts";
-import { BINARY_FILE } from "../core/files.ts";
+import { BINARY_FILE, readContainedFile } from "../core/files.ts";
 import { showFile } from "../git/workspace.ts";
 import { listBlobs } from "../index/blobs.ts";
 import { type ImportGraph, isTestPath } from "../index/imports.ts";
 import { asTool, toolEnv } from "../tooluser.ts";
-import { sections } from "./diff-budget.ts";
+import { newRanges, sections } from "./diff-budget.ts";
 import { importedNames, useLines } from "./interfaces.ts";
 
 const run = promisify(execFile);
@@ -311,12 +312,21 @@ export async function buildCallerIndex(opts: CallerIndexInput): Promise<string> 
 	const focus = [...new Set(opts.focusPaths)].filter((p) => !BINARY_FILE.test(p) && keepRef(p)).sort();
 	if (focus.length === 0) return "";
 
-	// Lazy cached blob reader from mirror@headSha
+	const realWorktree = await fs.realpath(opts.worktree).catch(() => undefined);
+
+	// Lazy cached head file reader: read directly from the checked-out worktree to avoid spawning git per file,
+	// falling back to `showFile` from the mirror only when the worktree file isn't available.
 	const textCache = new Map<string, Promise<string>>();
 	const readHead = (p: string): Promise<string> => {
 		let cur = textCache.get(p);
 		if (!cur) {
-			cur = showFile(opts.mirror, opts.headSha, p)
+			cur = (
+				realWorktree
+					? readContainedFile(realWorktree, p, 500_000).then((t) =>
+							t !== undefined ? t : showFile(opts.mirror, opts.headSha, p).catch(() => undefined),
+						)
+					: showFile(opts.mirror, opts.headSha, p).catch(() => undefined)
+			)
 				.then((t) => t ?? "")
 				.catch(() => "");
 			textCache.set(p, cur);
@@ -334,7 +344,7 @@ export async function buildCallerIndex(opts: CallerIndexInput): Promise<string> 
 
 	const byProdFirst = (a: string, b: string) => Number(isTestPath(a)) - Number(isTestPath(b)) || a.localeCompare(b);
 
-	// 1. Gather static import-graph callers & deps per focus file
+	// 1. Gather static import-graph callers & deps per focus file (prefetch caller texts in parallel)
 	type FileEntry = {
 		path: string;
 		graphCallers: string[];
@@ -343,21 +353,39 @@ export async function buildCallerIndex(opts: CallerIndexInput): Promise<string> 
 		rgMatches: { symbol: string; refs: string[] }[];
 	};
 
-	const entries: FileEntry[] = [];
-	const needsRgFallback: FileEntry[] = [];
-	let detailReadsUsed = 0;
-
-	for (const f of focus) {
+	const planItems = focus.map((f) => {
 		const rawCallers = opts.graph && Object.hasOwn(opts.graph.importedBy, f) ? (opts.graph.importedBy[f] ?? []) : [];
 		const graphCallers = [...new Set(rawCallers)].filter((c) => c !== f && keepRef(c)).sort(byProdFirst);
-
 		const rawDeps = opts.graph && Object.hasOwn(opts.graph.imports, f) ? (opts.graph.imports[f] ?? []) : [];
 		const graphDeps = [...new Set(rawDeps)].filter((d) => d !== f && keepRef(d)).sort(byProdFirst);
+		return { f, graphCallers, graphDeps };
+	});
 
+	// Determine which callers will be read in detail (same deterministic cap) and prefetch them concurrently
+	const detailTargets = new Map<string, Set<string>>();
+	const toPrefetch = new Set<string>();
+	let detailReadsBudget = MAX_TOTAL_DETAIL_READS;
+	for (const { f, graphCallers } of planItems) {
+		const set = new Set<string>();
+		for (const caller of graphCallers.slice(0, MAX_GRAPH_CALLERS_PER_FILE)) {
+			if (set.size < MAX_DETAILED_CALLERS_PER_FILE && detailReadsBudget > 0) {
+				detailReadsBudget--;
+				set.add(caller);
+				toPrefetch.add(caller);
+			}
+		}
+		if (set.size > 0) detailTargets.set(f, set);
+	}
+	if (toPrefetch.size > 0) await Promise.all([...toPrefetch].map((p) => readHead(p)));
+
+	const entries: FileEntry[] = [];
+	const needsRgFallback: FileEntry[] = [];
+
+	for (const { f, graphCallers, graphDeps } of planItems) {
+		const targets = detailTargets.get(f);
 		const detailedCallers: string[] = [];
 		for (const caller of graphCallers.slice(0, MAX_GRAPH_CALLERS_PER_FILE)) {
-			if (detailedCallers.length < MAX_DETAILED_CALLERS_PER_FILE && detailReadsUsed < MAX_TOTAL_DETAIL_READS) {
-				detailReadsUsed++;
+			if (targets?.has(caller)) {
 				const text = await readHead(caller);
 				const names = text ? importedNames(caller, text, f) : [];
 				if (names.length > 0) {
@@ -385,74 +413,72 @@ export async function buildCallerIndex(opts: CallerIndexInput): Promise<string> 
 	}
 
 	// 2. Bounded host `rg` symbol lookup fallback for non-test files with no static import-graph callers
-	if (needsRgFallback.length > 0) {
-		const realWorktree = await fs.realpath(opts.worktree).catch(() => undefined);
-		if (realWorktree) {
-			type RgQuery = { entry: FileEntry; symbol: string };
-			const queries: RgQuery[] = [];
-			const seenSymPerFile = new Set<string>();
-			for (const entry of needsRgFallback) {
+	if (needsRgFallback.length > 0 && realWorktree) {
+		await Promise.all(needsRgFallback.slice(0, MAX_TOTAL_RG_QUERIES).map((e) => readHead(e.path)));
+		type RgQuery = { entry: FileEntry; symbol: string };
+		const queries: RgQuery[] = [];
+		const seenSymPerFile = new Set<string>();
+		for (const entry of needsRgFallback) {
+			if (queries.length >= MAX_TOTAL_RG_QUERIES) break;
+			const text = await readHead(entry.path);
+			const syms = extractLookupSymbols(entry.path, text, diffByFile.get(entry.path) ?? "");
+			for (const symbol of syms) {
 				if (queries.length >= MAX_TOTAL_RG_QUERIES) break;
-				const text = await readHead(entry.path);
-				const syms = extractLookupSymbols(entry.path, text, diffByFile.get(entry.path) ?? "");
-				for (const symbol of syms) {
-					if (queries.length >= MAX_TOTAL_RG_QUERIES) break;
-					const k = `${entry.path}\0${symbol}`;
-					if (seenSymPerFile.has(k)) continue;
-					seenSymPerFile.add(k);
-					queries.push({ entry, symbol });
-				}
+				const k = `${entry.path}\0${symbol}`;
+				if (seenSymPerFile.has(k)) continue;
+				seenSymPerFile.add(k);
+				queries.push({ entry, symbol });
 			}
+		}
 
-			// Deduplicate identical symbol searches across files in the same unit
-			const symHits = new Map<string, Map<string, number[]>>();
-			const uniqueSymbols = [...new Set(queries.map((q) => q.symbol))];
-			await pool(uniqueSymbols, 4, async (symbol) => {
-				try {
-					const { stdout } = await run(
-						...asTool("rg", ["--no-config", "-n", "-F", "-w", "--max-count", "4", "-e", symbol, "--", "."]),
-						{
-							cwd: realWorktree,
-							maxBuffer: 2 << 20,
-							timeout: 5_000,
-							env: toolEnv(),
-						},
-					);
-					const byFile = new Map<string, number[]>();
-					for (const line of stdout.split("\n")) {
-						if (!line) continue;
-						const normalized = line.replace(/^\.\//, "");
-						const firstColon = normalized.indexOf(":");
-						if (firstColon <= 0) continue;
-						const secondColon = normalized.indexOf(":", firstColon + 1);
-						if (secondColon <= firstColon + 1) continue;
-						const file = normalized.slice(0, firstColon);
-						const lineNo = Number(normalized.slice(firstColon + 1, secondColon));
-						if (!keepRef(file) || !Number.isInteger(lineNo) || lineNo < 1) continue;
-						const list = byFile.get(file) ?? [];
-						if (list.length < MAX_RG_LINES_PER_FILE && !list.includes(lineNo)) list.push(lineNo);
-						byFile.set(file, list);
-					}
-					if (byFile.size > 0) symHits.set(symbol, byFile);
-				} catch {
-					/* no matches or rg unavailable: fail open */
+		// Deduplicate identical symbol searches across files in the same unit
+		const symHits = new Map<string, Map<string, number[]>>();
+		const uniqueSymbols = [...new Set(queries.map((q) => q.symbol))];
+		await pool(uniqueSymbols, 8, async (symbol) => {
+			try {
+				const { stdout } = await run(
+					...asTool("rg", ["--no-config", "-n", "-F", "-w", "--max-count", "4", "-e", symbol, "--", "."]),
+					{
+						cwd: realWorktree,
+						maxBuffer: 2 << 20,
+						timeout: 5_000,
+						env: toolEnv(),
+					},
+				);
+				const byFile = new Map<string, number[]>();
+				for (const line of stdout.split("\n")) {
+					if (!line) continue;
+					const normalized = line.replace(/^\.\//, "");
+					const firstColon = normalized.indexOf(":");
+					if (firstColon <= 0) continue;
+					const secondColon = normalized.indexOf(":", firstColon + 1);
+					if (secondColon <= firstColon + 1) continue;
+					const file = normalized.slice(0, firstColon);
+					const lineNo = Number(normalized.slice(firstColon + 1, secondColon));
+					if (!keepRef(file) || !Number.isInteger(lineNo) || lineNo < 1) continue;
+					const list = byFile.get(file) ?? [];
+					if (list.length < MAX_RG_LINES_PER_FILE && !list.includes(lineNo)) list.push(lineNo);
+					byFile.set(file, list);
 				}
+				if (byFile.size > 0) symHits.set(symbol, byFile);
+			} catch {
+				/* no matches or rg unavailable: fail open */
+			}
+		});
+
+		for (const q of queries) {
+			const byFile = symHits.get(q.symbol);
+			if (!byFile) continue;
+			const files = [...byFile.keys()].filter((p) => p !== q.entry.path).sort(byProdFirst);
+			if (files.length === 0) continue;
+			const refs = files.slice(0, MAX_RG_FILES_PER_SYMBOL).map((file) => {
+				const lns = (byFile.get(file) ?? []).sort((a, b) => a - b);
+				return lns.length > 0 ? `${file}:${lns.join(",")}` : file;
 			});
-
-			for (const q of queries) {
-				const byFile = symHits.get(q.symbol);
-				if (!byFile) continue;
-				const files = [...byFile.keys()].filter((p) => p !== q.entry.path).sort(byProdFirst);
-				if (files.length === 0) continue;
-				const refs = files.slice(0, MAX_RG_FILES_PER_SYMBOL).map((file) => {
-					const lns = (byFile.get(file) ?? []).sort((a, b) => a - b);
-					return lns.length > 0 ? `${file}:${lns.join(",")}` : file;
-				});
-				if (files.length > MAX_RG_FILES_PER_SYMBOL) {
-					refs.push(`+${files.length - MAX_RG_FILES_PER_SYMBOL} more`);
-				}
-				q.entry.rgMatches.push({ symbol: q.symbol, refs });
+			if (files.length > MAX_RG_FILES_PER_SYMBOL) {
+				refs.push(`+${files.length - MAX_RG_FILES_PER_SYMBOL} more`);
 			}
+			q.entry.rgMatches.push({ symbol: q.symbol, refs });
 		}
 	}
 
@@ -493,4 +519,137 @@ export async function buildCallerIndex(opts: CallerIndexInput): Promise<string> 
 		used += need;
 	}
 	return out.join("\n");
+}
+
+function mergeRanges(ranges: readonly [number, number][], gap = 5): [number, number][] {
+	if (ranges.length === 0) return [];
+	const sorted = [...ranges].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+	const merged: [number, number][] = [];
+	for (const [s, e] of sorted) {
+		const prev = merged.at(-1);
+		if (prev && s <= prev[1] + gap) prev[1] = Math.max(prev[1], e);
+		else merged.push([s, e]);
+	}
+	return merged;
+}
+
+/**
+ * Pre-read numbered code windows around requested line ranges from `worktree` so reviewers/verifiers don't burn
+ * Turn 1 calling `read_file` on lines the host already has on disk. Returns exact `ReadSpan[]` for `checkQuotes`.
+ */
+export async function preReadWindows(
+	worktree: string,
+	requests: readonly { path: string; startLine: number; endLine: number }[],
+	opts: { readonly pad?: number; readonly maxChars?: number; readonly prefetched?: ReadonlyMap<string, string[]> } = {},
+): Promise<{ text: string; spans: ReadSpan[] }> {
+	const pad = opts.pad ?? 35;
+	const maxChars = opts.maxChars ?? 60_000;
+	if (requests.length === 0 || maxChars <= 0) return { text: "", spans: [] };
+	const realWorktree = await fs.realpath(worktree).catch(() => undefined);
+	if (!realWorktree) return { text: "", spans: [] };
+
+	const byPath = new Map<string, [number, number][]>();
+	for (const r of requests) {
+		const p = r.path.replace(/^\.?\/+/, "");
+		if (!p || BINARY_FILE.test(p)) continue;
+		const s = Math.max(1, Math.floor(r.startLine) - pad);
+		const e = Math.max(s, Math.floor(Math.max(r.startLine, r.endLine)) + pad);
+		byPath.set(p, [...(byPath.get(p) ?? []), [s, e]]);
+	}
+	const paths = [...byPath.keys()].sort();
+	const contents = new Map<string, string[]>();
+	await Promise.all(
+		paths.map(async (p) => {
+			const hit = opts.prefetched?.get(p);
+			if (hit) {
+				contents.set(p, hit);
+				return;
+			}
+			const raw = await readContainedFile(realWorktree, p, 500_000);
+			if (raw !== undefined) contents.set(p, raw.split("\n"));
+		}),
+	);
+
+	const blocks: string[] = [];
+	const spans: ReadSpan[] = [];
+	let used = 0;
+
+	for (const p of paths) {
+		const lines = contents.get(p);
+		if (!lines || lines.length === 0) continue;
+		const intervals = mergeRanges(
+			(byPath.get(p) ?? []).map(([s, e]): [number, number] => [Math.max(1, s), Math.min(lines.length, e)]),
+		);
+		for (const [start, end] of intervals) {
+			if (end < start) continue;
+			const header = `=== ${p}:${start}-${end} ===\n`;
+			if (used + header.length >= maxChars) return { text: blocks.join("\n\n"), spans };
+			const body: string[] = [];
+			let size = header.length;
+			let actualEnd = start - 1;
+			for (let n = start; n <= end; n++) {
+				const line = `${n}\t${lines[n - 1] ?? ""}`;
+				if (body.length > 0 && used + size + line.length + 1 > maxChars) break;
+				body.push(line);
+				size += line.length + 1;
+				actualEnd = n;
+			}
+			if (actualEnd < start) return { text: blocks.join("\n\n"), spans };
+			blocks.push(header + body.join("\n"));
+			spans.push({ path: p, start, end: actualEnd });
+			used += size + 2;
+		}
+	}
+	return { text: blocks.join("\n\n"), spans };
+}
+
+/**
+ * Pre-read changed files in a Stage 1 batch directly from `worktree`: full file when <= `fullFileMaxLines`, else
+ * expanded ±`pad`-line windows around each changed diff hunk. Saves 1–2 initial `read_file` turns per batch.
+ */
+export async function preReadBatchFiles(
+	worktree: string,
+	paths: readonly string[],
+	diffText: string,
+	opts: { readonly fullFileMaxLines?: number; readonly pad?: number; readonly maxChars?: number } = {},
+): Promise<{ text: string; spans: ReadSpan[] }> {
+	const fullFileMaxLines = opts.fullFileMaxLines ?? 300;
+	const pad = opts.pad ?? 30;
+	const maxChars = opts.maxChars ?? 60_000;
+	const readable = [...new Set(paths.map((p) => p.replace(/^\.?\/+/, "")))].filter((p) => p && !BINARY_FILE.test(p));
+	if (readable.length === 0 || maxChars <= 0) return { text: "", spans: [] };
+	const realWorktree = await fs.realpath(worktree).catch(() => undefined);
+	if (!realWorktree) return { text: "", spans: [] };
+
+	const hunkRanges = new Map<string, [number, number][]>();
+	for (const sec of sections(diffText)) {
+		const p = sec.path.replace(/^\.?\/+/, "");
+		const rs = newRanges(sec.text);
+		if (rs.length > 0) hunkRanges.set(p, [...(hunkRanges.get(p) ?? []), ...rs]);
+	}
+
+	const contents = new Map<string, string[]>();
+	await Promise.all(
+		readable.map(async (p) => {
+			const raw = await readContainedFile(realWorktree, p, 500_000);
+			if (raw !== undefined) contents.set(p, raw.split("\n"));
+		}),
+	);
+
+	const requests: { path: string; startLine: number; endLine: number }[] = [];
+	for (const p of readable) {
+		const lines = contents.get(p);
+		if (!lines || lines.length === 0) continue;
+		if (lines.length <= fullFileMaxLines) {
+			requests.push({ path: p, startLine: 1, endLine: lines.length });
+		} else {
+			const rs = hunkRanges.get(p);
+			if (rs && rs.length > 0) {
+				for (const [s, e] of rs) requests.push({ path: p, startLine: s, endLine: e });
+			} else {
+				requests.push({ path: p, startLine: 1, endLine: Math.min(lines.length, fullFileMaxLines) });
+			}
+		}
+	}
+	return preReadWindows(worktree, requests, { pad, maxChars, prefetched: contents });
 }

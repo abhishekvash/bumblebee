@@ -49,8 +49,8 @@ export const MODEL_DEFAULTS = {
 	defaultEffort: "high" as ThinkingLevel,
 	/** Default concurrency caps per subscription quota pool. */
 	poolCaps: {
-		claude: 2,
-		antigravity: 3,
+		claude: 6,
+		antigravity: 8,
 	} as Record<string, number>,
 } as const;
 
@@ -59,11 +59,11 @@ export const PIPELINE_DEFAULTS = {
 	minPlanChars: 20_000,
 	nudgeUnits: 3,
 	maxUnits: 8,
-	huntParallel: 4,
+	huntParallel: 6,
 	/** Files per Stage 1 reviewer conversation: more and it runs out of turns before reporting. */
 	huntBatchFiles: 12,
 	designParallel: 3,
-	checkParallel: 1,
+	checkParallel: 3,
 	/** How many times one review may stop for an unavailable model and come back (src/durable/unavailable.ts). */
 	modelRetries: 6,
 } as const;

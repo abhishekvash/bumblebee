@@ -19,7 +19,7 @@ import { services } from "../runtime.ts";
 import { countsTowardMerge } from "./confidence.ts";
 import { fitDiff } from "./diff-budget.ts";
 import { checkQuotes, type Evidence, EvidenceZod, related } from "./evidence.ts";
-import { digest } from "./verify.ts";
+import { chunkByFile, digest } from "./verify.ts";
 
 export type RecheckStatus = "fixed" | "still_open" | "unverified";
 export type RecheckVerdict = {
@@ -121,27 +121,6 @@ export function selectRecheckCandidates(a: {
 	return out.slice(0, a.cap ?? 16);
 }
 
-const CHUNK = 8;
-
-function chunkEntries(entries: readonly LedgerEntry[], size = CHUNK): LedgerEntry[][] {
-	const byFile = new Map<string, LedgerEntry[]>();
-	for (const e of entries) byFile.set(e.path, [...(byFile.get(e.path) ?? []), e]);
-	const chunks: LedgerEntry[][] = [];
-	let cur: LedgerEntry[] = [];
-	for (const group of [...byFile.values()].sort((a, b) => b.length - a.length)) {
-		for (let i = 0; i < group.length; i += size) {
-			const part = group.slice(i, i + size);
-			if (cur.length + part.length > size) {
-				if (cur.length) chunks.push(cur);
-				cur = [];
-			}
-			cur.push(...part);
-		}
-	}
-	if (cur.length) chunks.push(cur);
-	return chunks;
-}
-
 export type RecheckOutcome = {
 	status: "done" | "partial" | "failed" | "skipped";
 	detail?: string;
@@ -183,7 +162,7 @@ export async function recheckOpenFindings(
 	};
 	if (a.candidates.length === 0) return { ...out, status: "skipped", detail: "no open findings to recheck" };
 
-	const chunks = chunkEntries(a.candidates);
+	const chunks = chunkByFile(a.candidates, (e) => e.path);
 	const failures: string[] = [];
 	let failedChunks = 0;
 

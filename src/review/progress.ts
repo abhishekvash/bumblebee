@@ -498,6 +498,12 @@ export async function inStage<T>(name: StageName, fn: () => Promise<T>): Promise
 	}
 }
 
+/** Capture the current progress stage so callbacks from sibling async contexts attribute work to it. */
+export function captureStage(): <T>(fn: () => T) => T {
+	const cur = scope.getStore();
+	return cur ? (fn) => scope.run(cur, fn) : (fn) => fn();
+}
+
 /** Stages whose stored output came back instead of running (see `progressCached`). */
 const cachedMark = new WeakSet<object>();
 

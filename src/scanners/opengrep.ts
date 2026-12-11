@@ -121,9 +121,33 @@ export function opengrepScanner(ruleFiles: readonly string[]): Scanner {
 			};
 			// head: regular files inside the worktree (no symlinks out of the checkout, no directories)
 			const headTargets = await regularFiles(ctx.worktree, files);
-			// base: export the same paths (following renames) at merge-base into scratch
+			const head = await scan(ctx.worktree, headTargets);
+			if ("error" in head)
+				return {
+					scanner: "opengrep",
+					completion: "tool_failed",
+					security: true,
+					findings: [],
+					durationMs: Date.now() - t0,
+					detail: head.error,
+				};
+			if (head.results.length === 0) {
+				return {
+					scanner: "opengrep",
+					completion: "ok",
+					security: true,
+					findings: [],
+					durationMs: Date.now() - t0,
+					covered: headTargets,
+				};
+			}
+			// Only export and scan merge-base for files that actually had head findings (avoids wasted base scan on clean PRs).
+			const headTargetSet = new Set(headTargets);
+			const hitTargets = [...new Set(head.results.map((r) => r.path.replace(/^\.?\/+/, "")))].filter((p) =>
+				headTargetSet.has(p),
+			);
 			const baseRoot = join(ctx.scratch, "opengrep-base");
-			const exported = await exportBase(ctx, headTargets, baseRoot);
+			const exported = await exportBase(ctx, hitTargets.length ? hitTargets : headTargets, baseRoot);
 			if ("error" in exported)
 				return {
 					scanner: "opengrep",
@@ -133,18 +157,8 @@ export function opengrepScanner(ruleFiles: readonly string[]): Scanner {
 					durationMs: Date.now() - t0,
 					detail: exported.error,
 				};
-			const baseTargets = exported.files;
-			const [head, base] = await Promise.all([scan(ctx.worktree, headTargets), scan(baseRoot, baseTargets)]);
+			const base = await scan(baseRoot, exported.files);
 			const durationMs = Date.now() - t0;
-			if ("error" in head)
-				return {
-					scanner: "opengrep",
-					completion: "tool_failed",
-					security: true,
-					findings: [],
-					durationMs,
-					detail: head.error,
-				};
 			if ("error" in base)
 				return {
 					scanner: "opengrep",

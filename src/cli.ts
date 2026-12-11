@@ -401,10 +401,7 @@ async function localStatus() {
 	const { osvDbStatus } = await import("./scanners/registry.ts");
 
 	const { harnessesConfig, harnesses } = createHarnessRuntime({
-		...(config.harnesses.configPath ? { configPath: config.harnesses.configPath } : {}),
-		...(config.harnesses.opusSlots !== undefined ? { opusSlots: config.harnesses.opusSlots } : {}),
-		...(config.toolsDir ? { toolsDir: config.toolsDir } : {}),
-		...(config.harnesses.agyHome ? { agyHome: config.harnesses.agyHome } : {}),
+		config,
 		models: () => createBumblebeeModels(config),
 	});
 	const readiness = await harnesses.checkReadiness();

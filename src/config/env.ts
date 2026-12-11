@@ -178,6 +178,8 @@ export type HarnessEnvConfig = {
 	readonly configPath?: string;
 	readonly agyHome?: string;
 	readonly opusSlots?: number;
+	/** Explicit legacy env overrides (`BB_HUNT_PARALLEL`, `BB_CHECK_PARALLEL`) folded into harness role concurrency. */
+	readonly roleConcurrencyOverrides?: Readonly<Partial<Record<"hunt" | "check" | "check_deep", number>>>;
 };
 
 export type AtlasConfig = {
@@ -302,6 +304,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 	].filter((f): f is string => Boolean(f));
 	const sentryEnvironment = parsed.SENTRY_ENVIRONMENT ?? (env.NODE_ENV?.trim() || "development");
 
+	const roleConcurrencyOverrides: Partial<Record<"hunt" | "check" | "check_deep", number>> = {};
+	if (env.BB_HUNT_PARALLEL?.trim()) roleConcurrencyOverrides.hunt = parsed.BB_HUNT_PARALLEL;
+	if (env.BB_CHECK_PARALLEL?.trim()) {
+		roleConcurrencyOverrides.check = parsed.BB_CHECK_PARALLEL;
+		roleConcurrencyOverrides.check_deep = parsed.BB_CHECK_PARALLEL;
+	}
+
 	return {
 		BB_DATA_DIR: d,
 		BB_PORT: parsed.BB_PORT,
@@ -322,6 +331,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 			...(parsed.BB_HARNESS_CONFIG ? { configPath: parsed.BB_HARNESS_CONFIG } : {}),
 			...(parsed.BB_AGY_HOME ? { agyHome: parsed.BB_AGY_HOME } : {}),
 			...(parsed.BB_OPUS_SLOTS !== undefined ? { opusSlots: parsed.BB_OPUS_SLOTS } : {}),
+			...(Object.keys(roleConcurrencyOverrides).length > 0 ? { roleConcurrencyOverrides } : {}),
 		},
 		embed: {
 			model: parsed.BB_EMBED_MODEL,

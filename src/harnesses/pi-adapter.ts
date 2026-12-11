@@ -161,6 +161,10 @@ export type PiClaudeCodeAdapterDeps = {
 	readonly models: () => Promise<MutableModels> | MutableModels;
 };
 
+/** Short-lived positive auth cache per `MutableModels` instance to avoid spawning `claude auth status` on every job. */
+const AUTH_CACHE_TTL_MS = 60_000;
+const authCheckedUntil = new WeakMap<MutableModels, number>();
+
 export function createPiClaudeCodeAdapter(deps: PiClaudeCodeAdapterDeps): HarnessAdapter {
 	return {
 		kind: "pi-claude-code",
@@ -177,12 +181,14 @@ export function createPiClaudeCodeAdapter(deps: PiClaudeCodeAdapterDeps): Harnes
 			const models = await deps.models();
 			const ok = (await models.checkAuth("claude-code").catch(() => undefined)) !== undefined;
 			if (!ok) {
+				authCheckedUntil.delete(models);
 				return {
 					ok: false,
 					what: "Claude Code CLI (`claude-code`) is not signed in",
 					fix: "run `claude auth login`",
 				};
 			}
+			authCheckedUntil.set(models, Date.now() + AUTH_CACHE_TTL_MS);
 			return { ok: true };
 		},
 
@@ -194,14 +200,17 @@ export function createPiClaudeCodeAdapter(deps: PiClaudeCodeAdapterDeps): Harnes
 		): Promise<HarnessResult<T>> {
 			const models = await deps.models();
 			const modelId = resolved.model ?? "claude-opus-5-5";
-			const authed = (await models.checkAuth("claude-code").catch(() => undefined)) !== undefined;
+			const cachedAuth = (authCheckedUntil.get(models) ?? 0) > Date.now();
+			const authed = cachedAuth || (await models.checkAuth("claude-code").catch(() => undefined)) !== undefined;
 			if (!authed) {
+				authCheckedUntil.delete(models);
 				return {
 					status: "unavailable",
 					failureKind: "auth",
 					detail: "claude-code: not configured (run `claude auth login`)",
 				};
 			}
+			if (!cachedAuth) authCheckedUntil.set(models, Date.now() + AUTH_CACHE_TTL_MS);
 			if (!models.getModel("claude-code", modelId)) {
 				return {
 					status: "unavailable",
@@ -279,6 +288,7 @@ export function createPiClaudeCodeAdapter(deps: PiClaudeCodeAdapterDeps): Harnes
 				const rawDetail = isRecord(result) && "detail" in result ? result.detail : "";
 				const detail = JSON.stringify(rawDetail ?? "").slice(0, 400);
 				const kind = mapPiFailure(reason, detail);
+				if (kind === "auth") authCheckedUntil.delete(models);
 				const retryAt = kind === "rate_limit" ? retryAfterHint(`${reason} ${detail}`, Date.now()) : undefined;
 				return {
 					status: kind === "auth" || kind === "billing" ? "unavailable" : "failed",

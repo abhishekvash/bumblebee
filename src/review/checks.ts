@@ -12,7 +12,6 @@ import type { Context } from "@earendil-works/chord/context";
 import { z } from "zod";
 import { untrusted } from "../agents/prompts.ts";
 import { ReportedFindingSchema } from "../agents/tools.ts";
-import { PIPELINE_DEFAULTS } from "../config/constants.ts";
 import { type CheckDef, matchesAny } from "../config/repo-config.ts";
 import { pool } from "../core/async.ts";
 import type { Finding } from "../core/finding.ts";
@@ -175,7 +174,7 @@ export async function runChecks(
 		aiSkip?: string;
 		/** The review plan: LLM checks read its units (packed), never their own diff. */
 		plan: ReviewPlan;
-		/** Concurrent LLM check conversations (default PIPELINE_DEFAULTS.checkParallel). */
+		/** Concurrent LLM check conversations (default from `harnesses.yml` check role concurrency). */
 		parallel?: number;
 	},
 	context: Context,
@@ -370,7 +369,12 @@ export async function runChecks(
 						}
 					: { failed: st.jobs.length > 1 ? `part ${j + 1}/${st.jobs.length}: ${r.detail}` : r.detail };
 		};
-		const parallel = a.parallel ?? PIPELINE_DEFAULTS.checkParallel;
+		const parallel =
+			a.parallel ??
+			Math.max(
+				services().harnesses.resolve("check").concurrency,
+				services().harnesses.resolve("check_deep").concurrency,
+			);
 		await pool(jobs, parallel, runJob);
 		const retry = jobs.filter((x) => !x.job.result || "failed" in x.job.result);
 		if (retry.length) await pool(retry, parallel, runJob);

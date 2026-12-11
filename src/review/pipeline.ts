@@ -102,6 +102,9 @@ export type ReviewSource =
 			/** Commit expressions: `HEAD`, a branch, `origin/main`, `HEAD~2`, a sha. */
 			head: string;
 			base: string;
+			/** Optional original ref expressions when `head`/`base` were pre-resolved to SHAs. */
+			headRef?: string;
+			baseRef?: string;
 			/**
 			 * Names the run's worktree and refs. A stopped review's next run reuses it (src/local/run.ts), and only one
 			 * process runs a review at a time; a new review gets a new one.
@@ -168,34 +171,29 @@ async function locate(source: ReviewSource, workspace: Workspace): Promise<Locat
 	}
 	const top = (await git(source.path, ["rev-parse", "--show-toplevel"]).catch(() => "")).trim();
 	if (!top) throw new Error(`${source.path} is not inside a git repository`);
-	const headSha = await localCommit(top, source.head, "head");
-	const baseSha = await localCommit(top, source.base, "base");
-	const names = localNames(await fs.realpath(top), headSha, source.run);
-	// a fetch names refs, not commits (a repository won't serve an arbitrary one): bring its branches, remote-tracking
-	// branches and HEAD, then pin the two commits under refs of this run's own (a concurrent run has its own)
-	const mirror = await fetch(names.repo, top, undefined, [
-		"+HEAD:refs/bb/local/fetched/HEAD",
-		"+refs/heads/*:refs/bb/local/fetched/heads/*",
-		"+refs/remotes/*:refs/bb/local/fetched/remotes/*",
+	const [headSha, baseSha, realTop] = await Promise.all([
+		localCommit(top, source.head, "head"),
+		localCommit(top, source.base, "base"),
+		fs.realpath(top),
 	]);
-	for (const [ref, sha, what] of [
-		[names.headRef, headSha, source.head],
-		[names.baseRef, baseSha, source.base],
-	] as const) {
-		await git(mirror, ["cat-file", "-e", `${sha}^{commit}`]).catch(() => {
-			throw new Error(
-				`\`${what}\` (${sha.slice(0, 7)}) isn't on any branch of ${top}: put it on one, or pass a branch`,
-			);
+	const names = localNames(realTop, headSha, source.run);
+	const headExpr = source.headRef ?? source.head;
+	const baseExpr = source.baseRef ?? source.base;
+	await workspace
+		.syncLocalRefs(names.repo, top, [
+			{ ref: names.headRef, sha: headSha, expr: headExpr, label: headExpr },
+			{ ref: names.baseRef, sha: baseSha, expr: baseExpr, label: baseExpr },
+		])
+		.catch((e: unknown) => {
+			throw new Error(redactSecrets(errorMessage(e)));
 		});
-		await git(mirror, ["update-ref", ref, sha]);
-	}
 	return {
 		repo: names.repo,
 		headSha,
 		baseSha,
 		worktreeName: names.worktree,
 		policyRef: names.baseRef,
-		policyName: source.base,
+		policyName: baseExpr,
 	};
 }
 
@@ -287,9 +285,8 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 	const base = await loadBaseConfig(co.mirror, configSha);
 	// the whole PR's diff (anchors for inline comments) leaves out huge generated, lock or excluded files: no reviewer
 	// reads them, and a few of them could overflow git's output buffer and fail the review on size alone
-	const bigNonCode = hugeNonCode(await fileWeights(co.mirror, co.mergeBase, at.headSha), (p) =>
-		matchesAny(p, base.config.exclude),
-	);
+	const wholeWeights = await fileWeights(co.mirror, co.mergeBase, at.headSha);
+	const bigNonCode = hugeNonCode(wholeWeights, (p) => matchesAny(p, base.config.exclude));
 	const diff = await prDiff(co.mirror, co.mergeBase, at.headSha, [], bigNonCode);
 	// paths no reviewer read last time are reviewed whole (from the merge base), also when this push touches them again:
 	// their earlier changes were never read. A full review reads everything anyway
@@ -306,6 +303,7 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 		checks: base.checks,
 		wholeDiffChars: diff.length,
 		bigNonCode,
+		...(deltaFrom === co.mergeBase ? { precomputedWeights: wholeWeights, precomputedDeltaDiff: diff } : {}),
 		// the import graph is built at head (new files link too); a full-repo parse costs ~30s on a monorepo
 		graph: () => graphFor(co.mirror, at.headSha, at.repo, i.atlasDir),
 		...(semanticGroup ? { semanticGroup: (concerns) => semanticGroup(co.worktree, concerns) } : {}),

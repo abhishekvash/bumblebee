@@ -192,11 +192,8 @@ export async function reviewLocal(o: LocalReviewOptions): Promise<LocalOutcome> 
 	mkdirSync(config.paths.auth, { recursive: true, mode: 0o700 });
 	const models = o.models ?? (await createBumblebeeModels(config));
 	const { harnessesConfig, admission, harnesses } = createHarnessRuntime({
+		config,
 		...(o.harnessesConfig ? { harnessesConfig: o.harnessesConfig } : {}),
-		...(config.harnesses.configPath ? { configPath: config.harnesses.configPath } : {}),
-		...(config.harnesses.opusSlots !== undefined ? { opusSlots: config.harnesses.opusSlots } : {}),
-		...(config.toolsDir ? { toolsDir: config.toolsDir } : {}),
-		...(config.harnesses.agyHome ? { agyHome: config.harnesses.agyHome } : {}),
 		models: () => models,
 		...(o.adapters ? { adapters: o.adapters } : {}),
 		observer: { job: progressJob, wait: progressWait },
@@ -304,7 +301,15 @@ async function reviewRun(
 	}
 }
 
-const sourceOf = (i: LocalInput) => ({ kind: "local" as const, path: i.path, head: i.head, base: i.base, run: i.run });
+const sourceOf = (i: LocalInput) => ({
+	kind: "local" as const,
+	path: i.path,
+	head: i.head,
+	base: i.base,
+	headRef: i.headLabel,
+	baseRef: i.baseLabel,
+	run: i.run,
+});
 
 /**
  * What else decides a review's output besides the commits and flags: `harnesses.yml` digest and pipeline settings.
@@ -437,8 +442,6 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 				progress(
 					`reviewing ${prepared.changedPaths.length} file(s), ${prepared.plan.units.length} unit(s) (${i.baseLabel}…${i.headLabel} @ ${prepared.headSha.slice(0, 7)})`,
 				);
-				progress("running scanners…");
-				const scans = await scan(prepared, s.scanners, scratchFor(prepared.worktree, "scan"), runtime.signal);
 				const aiOn = i.ai && prepared.base.config.ai;
 				const huntResolved = services().harnesses.resolve("hunt");
 				const huntCap =
@@ -448,9 +451,15 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 				const codeUnits = prepared.plan.units.filter((u) => !u.aux).length;
 				const files = readableFiles(prepared.plan.units);
 				const refused = aiOn && prepared.plan.size === "tooLarge" && !i.force;
+				// Overlap security/advisory scanners with Stage 1 AI (Stage 1 doesn't read scanner output; Stage 2 verify awaits scansP).
+				const scansP = scan(prepared, s.scanners, scratchFor(prepared.worktree, "scan"), runtime.signal);
+				// Prevent unhandledRejection if an error fires before `runStages` attaches to `scansP`.
+				void scansP.catch(() => undefined);
 				if (aiOn && !refused) {
 					const e = estimate(codeUnits, files, slots);
-					progress(`AI review: ~${e.low}–${e.high} min…`);
+					progress(`running scanners & AI review (~${e.low}–${e.high} min)…`);
+				} else {
+					progress("running scanners…");
 				}
 				const title = await commitTitle(prepared);
 				const carriedStages =
@@ -460,7 +469,7 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 						runtime,
 						{
 							prepared,
-							scans,
+							scans: scansP,
 							pr: { title, body: "" },
 							aiOn,
 							aiOffReason: i.ai ? "AI review disabled in repo config" : "AI review not requested (--no-ai)",
@@ -489,6 +498,7 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 							() => use(runtime.taskId, carried, stages),
 						)
 					: await use(runtime.taskId, carried, stages);
+				const scans = await scansP;
 				const verified = r.funnel.verify;
 				const a = assess({
 					prepared,

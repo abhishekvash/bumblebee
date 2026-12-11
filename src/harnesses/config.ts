@@ -45,21 +45,21 @@ const HarnessesFileSchema = z.object({
 });
 
 export const DEFAULT_HARNESS_ENTRIES: Record<HarnessKind, HarnessEntry> = {
-	agy: { bin: "agy", pool: "antigravity", concurrency: MODEL_DEFAULTS.poolCaps.antigravity ?? 3, timeoutMin: 15 },
-	"pi-claude-code": { pool: "claude", concurrency: MODEL_DEFAULTS.poolCaps.claude ?? 2, timeoutMin: 20 },
+	agy: { bin: "agy", pool: "antigravity", concurrency: MODEL_DEFAULTS.poolCaps.antigravity ?? 8, timeoutMin: 15 },
+	"pi-claude-code": { pool: "claude", concurrency: MODEL_DEFAULTS.poolCaps.claude ?? 6, timeoutMin: 20 },
 };
 
 export const DEFAULT_ROLE_CONFIGS: Record<RoleName, RoleHarnessConfig> = {
-	plan_group: { harness: "pi-claude-code", model: MODEL_DEFAULTS.opusModel, effort: "high" },
+	plan_group: { harness: "agy", model: MODEL_DEFAULTS.agyModel, effort: "high" },
 	precision: { harness: "agy", stage1: true, model: MODEL_DEFAULTS.agyModel, effort: "high" },
 	hunt: { harness: "pi-claude-code", stage1: true, model: MODEL_DEFAULTS.opusModel, effort: "high" },
 	design: { harness: "agy", model: MODEL_DEFAULTS.agyModel, effort: "high" },
-	check: { harness: "pi-claude-code", model: MODEL_DEFAULTS.opusModel, effort: "high", concurrency: 1 },
-	check_deep: { harness: "pi-claude-code", model: MODEL_DEFAULTS.opusModel, effort: "high", concurrency: 1 },
+	check: { harness: "pi-claude-code", model: MODEL_DEFAULTS.opusModel, effort: "high", concurrency: 3 },
+	check_deep: { harness: "pi-claude-code", model: MODEL_DEFAULTS.opusModel, effort: "high", concurrency: 3 },
 	verify: { harness: "pi-claude-code", model: MODEL_DEFAULTS.opusModel, effort: "high" },
-	recheck: { harness: "pi-claude-code", model: MODEL_DEFAULTS.opusModel, effort: "high" },
+	recheck: { harness: "agy", model: MODEL_DEFAULTS.agyModel, effort: "high" },
 	consolidate: { harness: "pi-claude-code", model: MODEL_DEFAULTS.opusModel, effort: "high" },
-	describe: { harness: "pi-claude-code", model: MODEL_DEFAULTS.opusModel, effort: "high" },
+	describe: { harness: "agy", model: MODEL_DEFAULTS.agyModel, effort: "high" },
 	atlas: { harness: "agy", model: MODEL_DEFAULTS.agyModel, effort: "high" },
 	reply: { harness: "pi-claude-code", model: MODEL_DEFAULTS.opusModel, effort: "high" },
 };
@@ -145,6 +145,25 @@ export function resolveRole(cfg: HarnessesConfig, role: RoleName): ResolvedRoleH
 /** Roles marked `stage1: true` in `harnesses.yml` (run in parallel per chunk during Stage 1). */
 export function stage1Roles(cfg: HarnessesConfig): RoleName[] {
 	return ROLE_NAMES.filter((r) => cfg.roles[r].stage1 === true);
+}
+
+/** Apply optional per-role concurrency overrides (e.g. legacy env vars) onto a loaded `HarnessesConfig`. */
+export function withRoleConcurrencyOverrides(
+	cfg: HarnessesConfig,
+	overrides?: Readonly<Partial<Record<RoleName, number>>>,
+): HarnessesConfig {
+	if (!overrides) return cfg;
+	const entries = Object.entries(overrides).filter((e): e is [RoleName, number] => e[1] !== undefined);
+	if (entries.length === 0) return cfg;
+	const roles: Record<RoleName, RoleHarnessConfig> = { ...cfg.roles };
+	for (const [role, concurrency] of entries) {
+		roles[role] = { ...roles[role], concurrency };
+	}
+	return {
+		...cfg,
+		roles,
+		digest: computeDigest(cfg.harnesses, roles),
+	};
 }
 
 /** Concurrency caps by quota pool (`claude`, `antigravity`, ...), honoring `BB_OPUS_SLOTS` override for `claude`. */

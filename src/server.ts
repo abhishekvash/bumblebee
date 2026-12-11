@@ -183,10 +183,7 @@ export async function startServer(config: Config): Promise<void> {
 	const app = new GitHubApp(gh);
 	const models = await createBumblebeeModels(config);
 	const { harnessesConfig, admission, harnesses } = createHarnessRuntime({
-		...(config.harnesses.configPath ? { configPath: config.harnesses.configPath } : {}),
-		...(config.harnesses.opusSlots !== undefined ? { opusSlots: config.harnesses.opusSlots } : {}),
-		...(config.toolsDir ? { toolsDir: config.toolsDir } : {}),
-		...(config.harnesses.agyHome ? { agyHome: config.harnesses.agyHome } : {}),
+		config,
 		models: () => models,
 		logger: log,
 	});

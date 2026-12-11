@@ -403,8 +403,22 @@ export async function buildImportGraph(mirror: string, sha: string, maxFiles = 2
 }
 
 const KEEP_GRAPHS = 8;
+const MAX_MEM_GRAPHS = 4;
+const graphMemCache = new Map<string, ImportGraph>();
+const inFlightGraphs = new Map<string, Promise<ImportGraph | undefined>>();
 
-/** Import graph at `sha`, cached on disk under `cacheRoot` per repo (newest KEEP_GRAPHS SHAs kept). Best-effort. */
+function rememberGraph(key: string, g: ImportGraph): ImportGraph {
+	graphMemCache.delete(key);
+	graphMemCache.set(key, g);
+	while (graphMemCache.size > MAX_MEM_GRAPHS) {
+		const oldest = graphMemCache.keys().next().value;
+		if (oldest === undefined) break;
+		graphMemCache.delete(oldest);
+	}
+	return g;
+}
+
+/** Import graph at `sha`, cached in memory + on disk under `cacheRoot` per repo (deduplicates concurrent builds). */
 export async function graphFor(
 	mirror: string,
 	sha: string,
@@ -413,35 +427,49 @@ export async function graphFor(
 ): Promise<ImportGraph | undefined> {
 	const dir = join(cacheRoot, repo.replace("/", "__"));
 	const file = join(dir, `imports-v${GRAPH_VERSION}-${sha}.json`);
-	const cached = await fs
-		.readFile(file, "utf8")
-		.then((t) => VersionedImportGraphSchema.parse(JSON.parse(t)))
-		.catch(() => undefined);
-	if (cached) {
-		await fs.utimes(file, new Date(), new Date()).catch(() => undefined);
-		return cached;
-	}
-	const g = await buildImportGraph(mirror, sha).catch(() => undefined);
-	if (!g) return undefined;
+	const mem = graphMemCache.get(file);
+	if (mem) return rememberGraph(file, mem);
+	const existing = inFlightGraphs.get(file);
+	if (existing) return existing;
+
+	const work = (async (): Promise<ImportGraph | undefined> => {
+		const cached = await fs
+			.readFile(file, "utf8")
+			.then((t) => VersionedImportGraphSchema.parse(JSON.parse(t)))
+			.catch(() => undefined);
+		if (cached) {
+			await fs.utimes(file, new Date(), new Date()).catch(() => undefined);
+			return rememberGraph(file, cached);
+		}
+		const g = await buildImportGraph(mirror, sha).catch(() => undefined);
+		if (!g) return undefined;
+		try {
+			await fs.mkdir(dir, { recursive: true });
+			const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+			await fs.writeFile(tmp, JSON.stringify(g));
+			await fs.rename(tmp, file).catch(async (e: unknown) => {
+				await fs.rm(tmp, { force: true });
+				throw e;
+			});
+			const published = await Promise.all(
+				(await fs.readdir(dir))
+					.filter((f) => /^imports(?:-v\d+)?-[0-9a-f]+\.json$/.test(f))
+					.map(async (f) => ({ f, t: (await fs.stat(join(dir, f)).catch(() => undefined))?.mtimeMs ?? 0 })),
+			);
+			published.sort((a, b) => b.t - a.t);
+			for (const { f } of published.slice(KEEP_GRAPHS)) await fs.rm(join(dir, f), { force: true });
+		} catch {
+			/* the graph is still usable without the cache */
+		}
+		return rememberGraph(file, g);
+	})();
+
+	inFlightGraphs.set(file, work);
 	try {
-		await fs.mkdir(dir, { recursive: true });
-		const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
-		await fs.writeFile(tmp, JSON.stringify(g));
-		await fs.rename(tmp, file).catch(async (e: unknown) => {
-			await fs.rm(tmp, { force: true });
-			throw e;
-		});
-		const published = await Promise.all(
-			(await fs.readdir(dir))
-				.filter((f) => /^imports(?:-v\d+)?-[0-9a-f]+\.json$/.test(f))
-				.map(async (f) => ({ f, t: (await fs.stat(join(dir, f)).catch(() => undefined))?.mtimeMs ?? 0 })),
-		);
-		published.sort((a, b) => b.t - a.t);
-		for (const { f } of published.slice(KEEP_GRAPHS)) await fs.rm(join(dir, f), { force: true });
-	} catch {
-		/* the graph is still usable without the cache */
+		return await work;
+	} finally {
+		if (inFlightGraphs.get(file) === work) inFlightGraphs.delete(file);
 	}
-	return g;
 }
 
 /** Files that (transitively, up to `depth`) import any of `changed`. Excludes the changed files themselves. */

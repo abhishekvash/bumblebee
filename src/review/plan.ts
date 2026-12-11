@@ -203,6 +203,10 @@ export type PlanInput = {
 	wholeDiffChars: number;
 	/** Huge generated/lock/excluded files (areas.ts hugeNonCode), left out of whole-PR diffs. */
 	bigNonCode?: readonly string[];
+	/** Optional precomputed `fileWeights(mirror, from, head)` to avoid running git diff --numstat twice. */
+	precomputedWeights?: readonly FileWeight[];
+	/** Optional precomputed `prDiff(mirror, from, head, [], bigNonCode)` to avoid running git diff twice. */
+	precomputedDeltaDiff?: string;
 	graph: () => Promise<ImportGraph | undefined>;
 	/**
 	 * Optional semantic grouping callback for multi-unit PRs (`wholeDiffChars > budget`): given the initial delta
@@ -227,7 +231,8 @@ export async function buildPlan(i: PlanInput): Promise<ReviewPlan> {
 
 	// weights and sizes: a failure throws (prepare fails closed), never an empty plan
 	const weightOf = new Map<string, FileWeight>();
-	for (const w of await fileWeights(i.mirror, i.from, i.head)) if (deltaSet.has(w.path)) weightOf.set(w.path, w);
+	const deltaWeights = i.precomputedWeights ?? (await fileWeights(i.mirror, i.from, i.head));
+	for (const w of deltaWeights) if (deltaSet.has(w.path)) weightOf.set(w.path, w);
 	if (carried.length)
 		for (const w of await fileWeights(i.mirror, i.mergeBase, i.head))
 			if (carriedSet.has(w.path)) weightOf.set(w.path, w);
@@ -260,7 +265,11 @@ export async function buildPlan(i: PlanInput): Promise<ReviewPlan> {
 		if (matching.length && matching.every((p) => skippedSet.has(p))) for (const p of matching) aux.add(p);
 	}
 	const bigNonCode = (i.bigNonCode ?? []).filter((p) => !aux.has(p) && (skippedSet.has(p) || excludedSet.has(p)));
-	addSizes(await prDiff(i.mirror, i.from, i.head, [], bigNonCode), deltaSet);
+	const deltaDiff =
+		i.precomputedDeltaDiff !== undefined && bigNonCode.length === (i.bigNonCode?.length ?? 0)
+			? i.precomputedDeltaDiff
+			: await prDiff(i.mirror, i.from, i.head, [], bigNonCode);
+	addSizes(deltaDiff, deltaSet);
 	if (carried.length) {
 		const olds = carried.map((p) => weightOf.get(p)?.renamedFrom).filter((x): x is string => !!x);
 		addSizes(await prDiff(i.mirror, i.mergeBase, i.head, [...carried, ...olds]), carriedSet);

@@ -164,11 +164,22 @@ export async function runDesignCheck(
 		consumeCall: consumeGemini,
 	});
 
-	// 1. Build/load base & head import graphs first so structural anomalies can override triage "skip".
-	const [baseGraph, headGraph, renames] = await Promise.all([
+	// 1 & 2. Run base/head import graphs, renames, and whole-PR triage in parallel.
+	const skipHuge = p.plan.bigNonCode.length ? ["--", ...p.plan.bigNonCode.map((f) => `:(exclude,literal)${f}`)] : [];
+	const [baseGraph, headGraph, renames, triage] = await Promise.all([
 		graphFor(p.mirror, p.mergeBase, p.repo, s.config.paths.atlas).catch(() => undefined),
 		graphFor(p.mirror, p.headSha, p.repo, s.config.paths.atlas).catch(() => undefined),
 		wholePrRenames(p.mirror, p.mergeBase, p.headSha),
+		(async () => {
+			const [stat, hunks] = await Promise.all([
+				git(p.mirror, ["diff", "--stat", `${p.mergeBase}..${p.headSha}`, ...skipHuge]),
+				git(p.mirror, ["diff", "-U0", `${p.mergeBase}..${p.headSha}`, ...skipHuge]),
+			]);
+			const triageKey = `design-triage:${createHash("sha256").update(stat).update("\0").update(hunks).digest("hex").slice(0, 16)}`;
+			return finishedMemo(runtime, triageKey, TriageSchema, context, async () =>
+				TriageSchema.parse(await decisions.triage(stat, hunks)),
+			);
+		})(),
 	]);
 	const graphDiff = headGraph
 		? diffImportGraphs(baseGraph, headGraph, {
@@ -178,15 +189,6 @@ export async function runDesignCheck(
 				changedPaths: p.changedPaths,
 			})
 		: undefined;
-
-	// 2. Triage on the whole PR diff (memoized + carried), with host structural anomaly override.
-	const skipHuge = p.plan.bigNonCode.length ? ["--", ...p.plan.bigNonCode.map((f) => `:(exclude,literal)${f}`)] : [];
-	const stat = await git(p.mirror, ["diff", "--stat", `${p.mergeBase}..${p.headSha}`, ...skipHuge]);
-	const hunks = await git(p.mirror, ["diff", "-U0", `${p.mergeBase}..${p.headSha}`, ...skipHuge]);
-	const triageKey = `design-triage:${createHash("sha256").update(stat).update("\0").update(hunks).digest("hex").slice(0, 16)}`;
-	const triage = await finishedMemo(runtime, triageKey, TriageSchema, context, async () =>
-		TriageSchema.parse(await decisions.triage(stat, hunks)),
-	);
 	let effectiveTier = triage.tier;
 	let triageOverrideNote = "";
 	if (effectiveTier === "skip") {
@@ -206,55 +208,57 @@ export async function runDesignCheck(
 		}
 	}
 
-	// 3. Ensure shared Gemini Embedding 2 mirror snapshot is up to date & lazily load PR-head overlay.
+	// 3. Kick off Gemini Embedding 2 mirror snapshot refresh + PR-head overlay concurrently with Dossier sections 1–5.
 	const snapshotDir = join(s.config.paths.index, p.repo.replace("/", "__"));
 	const cacheDir = join(s.config.paths.index, "cache");
-	let degraded: string | null = null;
-	const existingSnap = await loadSnapshotMeta(snapshotDir).catch(() => undefined);
-	const compatible = existingSnap !== undefined && snapshotMatchesConfig(existingSnap, s.config.embed);
-	const current = compatible ? existingSnap.sha : "";
-	const want = p.defaultSha;
-	const needsBuild =
-		want &&
-		(!compatible || (want !== current && (!current || (await isAncestor(p.mirror, current, want).catch(() => false)))));
-	if (needsBuild) {
-		if (!s.config.embed.apiKey) degraded = current ? null : "GEMINI_API_KEY not set";
-		else {
-			await buildSnapshot(p.mirror, want, snapshotDir, {
-				cacheDir,
-				config: s.config.embed,
-				signal: runtime.signal,
-				consumeCall: consumeGemini,
-				forwardOnly: (cur) => isAncestor(p.mirror, cur, want).catch(() => false),
-			}).catch((e: unknown) => {
-				if (runtime.signal.aborted) throw e;
-				degraded = `index ${current ? "refresh" : "build"} failed: ${errorMessage(e).slice(0, 200)}`;
-			});
+	const indexReadyP: Promise<{ index?: SearchIndex; degraded?: string }> = (async () => {
+		let degraded: string | null = null;
+		const existingSnap = await loadSnapshotMeta(snapshotDir).catch(() => undefined);
+		const compatible = existingSnap !== undefined && snapshotMatchesConfig(existingSnap, s.config.embed);
+		const current = compatible ? existingSnap.sha : "";
+		const want = p.defaultSha;
+		const needsBuild =
+			want &&
+			(!compatible ||
+				(want !== current && (!current || (await isAncestor(p.mirror, current, want).catch(() => false)))));
+		if (needsBuild) {
+			if (!s.config.embed.apiKey) degraded = current ? null : "GEMINI_API_KEY not set";
+			else {
+				await buildSnapshot(p.mirror, want, snapshotDir, {
+					cacheDir,
+					config: s.config.embed,
+					signal: runtime.signal,
+					consumeCall: consumeGemini,
+					forwardOnly: (cur) => isAncestor(p.mirror, cur, want).catch(() => false),
+				}).catch((e: unknown) => {
+					if (runtime.signal.aborted) throw e;
+					degraded = `index ${current ? "refresh" : "build"} failed: ${errorMessage(e).slice(0, 200)}`;
+				});
+			}
 		}
-	}
-
-	let atHead: Promise<SearchIndex | undefined> | undefined;
-	const loadIndex = async (): Promise<{ index?: SearchIndex; degraded?: string }> => {
 		try {
-			const got = await (atHead ??= snapshotAt(snapshotDir, p.mirror, p.headSha, {
+			const got = await snapshotAt(snapshotDir, p.mirror, p.headSha, {
 				cacheDir,
 				config: s.config.embed,
 				signal: runtime.signal,
 				consumeCall: consumeGemini,
-			}));
-			return got ? { index: got } : { degraded: degraded ?? "no similarity index for this repo yet" };
+			});
+			return got
+				? { index: got, ...(degraded ? { degraded } : {}) }
+				: { degraded: degraded ?? "no similarity index for this repo yet" };
 		} catch (e: unknown) {
 			if (runtime.signal.aborted) throw e;
-			atHead = undefined;
 			const why = `index at PR head failed (${errorMessage(e).slice(0, 160)}); searched default branch`;
+			const combined = [degraded, why].filter(Boolean).join("; ");
 			const shared = await loadSnapshot(snapshotDir).catch(() => undefined);
 			return shared && snapshotMatchesConfig(shared, s.config.embed)
-				? { index: shared, degraded: why }
-				: { degraded: why };
+				? { index: shared, degraded: combined }
+				: { degraded: combined };
 		}
-	};
+	})();
+	void indexReadyP.catch(() => undefined);
 
-	// 4. Build the bounded Architectural Dossier on the host.
+	// 4. Build the bounded Architectural Dossier on the host (sections 1–5 run in parallel with indexReadyP).
 	const dossier = await buildArchitecturalDossier({
 		prepared: p,
 		pr,
@@ -262,9 +266,8 @@ export async function runDesignCheck(
 		...(headGraph ? { headGraph } : {}),
 		...(baseGraph ? { baseGraph } : {}),
 		renames,
-		loadIndex,
+		loadIndex: () => indexReadyP,
 		decisions,
-		degraded,
 		signal: runtime.signal,
 	});
 

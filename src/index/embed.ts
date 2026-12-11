@@ -18,6 +18,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { EMBED_DEFAULTS } from "../config/constants.ts";
 import type { EmbedConfig } from "../config/env.ts";
+import { pool } from "../core/async.ts";
 import { errorCode } from "../core/errors.ts";
 import { KeyedQueue } from "../core/keyed-queue.ts";
 import { must } from "../core/must.ts";
@@ -181,20 +182,29 @@ class VectorCache {
 	/** Evicts the oldest entries beyond `maxBytes`, never one of `keep`. Best-effort. */
 	async prune(maxBytes: number, keep: ReadonlySet<string>): Promise<void> {
 		const entries: { p: string; size: number; t: number; hash: string }[] = [];
-		for (const shard of await fs.readdir(this.#dir).catch((): string[] => []))
-			for (const f of await fs.readdir(join(this.#dir, shard)).catch((): string[] => [])) {
-				const p = join(this.#dir, shard, f);
-				const st = await fs.stat(p).catch(() => undefined);
-				if (st?.isFile()) entries.push({ p, size: st.size, t: st.mtimeMs, hash: f.replace(/\..*$/, "") });
-			}
+		const shards = await fs.readdir(this.#dir).catch((): string[] => []);
+		await pool(shards, 16, async (shard) => {
+			const files = await fs.readdir(join(this.#dir, shard)).catch((): string[] => []);
+			const stats = await Promise.all(
+				files.map(async (f) => {
+					const p = join(this.#dir, shard, f);
+					const st = await fs.stat(p).catch(() => undefined);
+					return st?.isFile() ? { p, size: st.size, t: st.mtimeMs, hash: f.replace(/\..*$/, "") } : undefined;
+				}),
+			);
+			for (const s of stats) if (s) entries.push(s);
+		});
 		let total = entries.reduce((n, e) => n + e.size, 0);
+		if (total <= maxBytes) return;
 		entries.sort((a, b) => a.t - b.t);
+		const victims: string[] = [];
 		for (const e of entries) {
 			if (total <= maxBytes) break;
 			if (keep.has(e.hash)) continue;
-			await fs.rm(e.p, { force: true }).catch(() => undefined);
+			victims.push(e.p);
 			total -= e.size;
 		}
+		await pool(victims, 32, (p) => fs.rm(p, { force: true }).catch(() => undefined));
 	}
 }
 
@@ -233,6 +243,8 @@ export class DailyCallBudget {
 	}
 }
 
+const EMBED_BATCH_CONCURRENCY = 6;
+
 export async function embed(texts: readonly string[], opts: EmbedOptions = {}): Promise<Float32Array[]> {
 	const apiKey = opts.apiKey;
 	if (!apiKey) throw new Error("GEMINI_API_KEY is not set (needed for the design-check similarity index)");
@@ -240,7 +252,8 @@ export async function embed(texts: readonly string[], opts: EmbedOptions = {}): 
 	const dims = opts.dims ?? EMBED_DEFAULTS.dims;
 	const baseUrl = (opts.baseUrl ?? EMBED_DEFAULTS.geminiBaseUrl).replace(/\/+$/, "");
 	const url = `${baseUrl}/models/${encodeURIComponent(model)}:batchEmbedContents`;
-	const out: Float32Array[] = [];
+
+	const batches: { offset: number; input: string[] }[] = [];
 	for (let i = 0; i < texts.length;) {
 		const input: string[] = [];
 		let size = 0;
@@ -252,6 +265,12 @@ export async function embed(texts: readonly string[], opts: EmbedOptions = {}): 
 			size += sz;
 			input.push(next);
 		}
+		batches.push({ offset: i, input });
+		i += input.length;
+	}
+
+	const out = Array.from<Float32Array>({ length: texts.length });
+	await pool(batches, EMBED_BATCH_CONCURRENCY, async ({ offset, input }) => {
 		let attempt = 0;
 		let vectors: Float32Array[];
 		opts.signal?.throwIfAborted();
@@ -292,10 +311,12 @@ export async function embed(texts: readonly string[], opts: EmbedOptions = {}): 
 			}
 			throw new Error(`gemini embeddings HTTP ${res.status}: ${String(body).slice(0, 300)}`);
 		}
-		await opts.onBatch?.(i, vectors);
-		out.push(...vectors);
-		i += input.length;
-	}
+		await opts.onBatch?.(offset, vectors);
+		for (let k = 0; k < vectors.length; k++) {
+			const v = vectors[k];
+			if (v) out[offset + k] = v;
+		}
+	});
 	return out;
 }
 
@@ -440,7 +461,7 @@ async function buildSnapshotLocked(
 		await fs.rm(join(dir, `${old}.json`), { force: true });
 		await fs.rm(join(dir, `${old}.f32`), { force: true });
 	}
-	await cache.prune(cacheMaxBytes, new Set(chunks.map((c) => c.hash))).catch(() => undefined);
+	if (embedded > 0) await cache.prune(cacheMaxBytes, new Set(chunks.map((c) => c.hash))).catch(() => undefined);
 	return {
 		files: files.length,
 		chunks: chunks.length,
@@ -480,12 +501,14 @@ async function fillVectors(
 				...(signal ? { signal } : {}),
 				...(consumeCall ? { consumeCall } : {}),
 				onBatch: async (offset, vectors) => {
-					for (const [k, v] of vectors.entries()) {
-						const idx = must(missing[offset + k], `missing index at ${offset + k}`);
-						const chunk = must(chunks[idx], `missing chunk at ${idx}`);
-						matrix.set(normalize(v), (row0 + idx) * dims);
-						await cache.put(chunk.hash, v);
-					}
+					await Promise.all(
+						vectors.map(async (v, k) => {
+							const idx = must(missing[offset + k], `missing index at ${offset + k}`);
+							const chunk = must(chunks[idx], `missing chunk at ${idx}`);
+							matrix.set(normalize(v), (row0 + idx) * dims);
+							await cache.put(chunk.hash, v);
+						}),
+					);
 				},
 			},
 		);

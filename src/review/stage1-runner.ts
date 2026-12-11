@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import type { z } from "zod";
 import { untrusted } from "../agents/prompts.ts";
+import type { ReadSpan } from "../agents/tools.ts";
 import { PIPELINE_DEFAULTS } from "../config/constants.ts";
 import { pool } from "../core/async.ts";
 import { BINARY_FILE } from "../core/files.ts";
@@ -21,6 +22,7 @@ import { services } from "../runtime.ts";
 import type { UnitReads } from "./coverage.ts";
 import { progressPlan } from "./progress.ts";
 import { excludeHint } from "./prompts.ts";
+import { preReadBatchFiles } from "./repo-context.ts";
 
 export type Stage1Unit = {
 	index: number;
@@ -42,6 +44,8 @@ export type Stage1Batch = {
 	paths: string[];
 	diff: string;
 	label: string;
+	/** Exact worktree line spans pre-injected into the prompt so the model doesn't waste Turn 1 re-reading them. */
+	hostExcerpts?: ReadSpan[];
 };
 
 export type Stage1BatchDone<T> = {
@@ -87,6 +91,8 @@ export async function runStage1Units<T>(
 		batchFiles?: number;
 		maxTurns?: number;
 		found?: (data: T) => number;
+		/** Optional callback fired immediately as each batch succeeds (enables streaming downstream verification). */
+		onBatchDone?: (done: Stage1BatchDone<T>) => void;
 	},
 	context: Context,
 ): Promise<Stage1RunOutcome<T>> {
@@ -121,6 +127,7 @@ export async function runStage1Units<T>(
 					`- ${p.name}: ${p.paths.slice(0, 12).join(", ")}${p.paths.length > 12 ? `, … (${p.paths.length - 12} more)` : ""}`,
 			)
 			.join("\n");
+	const parallel = a.parallel ?? services().harnesses.resolve(a.role).concurrency;
 	const areaCount = new Set(units.map((u) => u.area)).size;
 	const batchFiles = a.batchFiles ?? PIPELINE_DEFAULTS.huntBatchFiles;
 	const partName = (x: Stage1Unit) => (x.of > 1 ? `${x.areaName} (part ${x.part + 1} of ${x.of})` : x.areaName);
@@ -155,6 +162,8 @@ export async function runStage1Units<T>(
 		const otherAreas = a.areas.filter((_, ai) => ai !== unit.area);
 		const siblings = units.filter((x) => x.area === unit.area && x.index !== unit.index);
 		const otherBatches = (batchesByUnit.get(unit.index) ?? []).filter((x) => x !== bt);
+		const pre = await preReadBatchFiles(a.worktree, bt.paths, bt.diff).catch(() => ({ text: "", spans: [] }));
+		bt.hostExcerpts = pre.spans;
 		const input = [
 			areaCount > 1 || otherAreas.length > 0
 				? `This pull request is large, so it is reviewed in ${a.areas.length} areas by separate reviewers. Yours is area ${unit.area + 1} (named in the block below). Review your area's files in depth. Other reviewers cover the other areas, so don't review their files, but DO check how your area's changes interact with them (callers, contracts, shared state): read their files whenever a contract crosses the boundary using the repository file tree and caller/import index below.\n\n${untrusted("area", unit.areaName)}\n\nOther areas in this PR:\n${untrusted("other-areas", list(otherAreas))}`
@@ -179,6 +188,9 @@ export async function runStage1Units<T>(
 			unit.repoTree
 				? `Repository file tree at HEAD (exact repo-relative paths; only pass known paths to read_file):\n${untrusted("repo-files", unit.repoTree)}`
 				: "",
+			pre.text
+				? `Pre-read changed file context at HEAD (exact 1-based line numbers; do NOT waste turns re-reading these shown line ranges with read_file — jump straight to reading callers, dependencies, or lines outside these spans):\n${untrusted("changed-files", pre.text)}`
+				: "",
 			untrusted("diff", bt.diff),
 		]
 			.filter(Boolean)
@@ -202,11 +214,12 @@ export async function runStage1Units<T>(
 		tokens += r.tokens;
 		reads += r.calls;
 		model = `${r.harness}/${r.model}`;
-		completed.push({ batch: bt, result: r });
+		const done: Stage1BatchDone<T> = { batch: bt, result: r };
+		completed.push(done);
+		a.onBatchDone?.(done);
 		return undefined;
 	}
 
-	const parallel = a.parallel ?? PIPELINE_DEFAULTS.huntParallel;
 	const batches: Stage1Batch[] = [];
 	for (const u of units) {
 		const bs = await batchesOf(u);

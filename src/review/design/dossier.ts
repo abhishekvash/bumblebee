@@ -557,7 +557,7 @@ export async function buildArchitecturalDossier(o: {
 			const screenedEntries: ScreenedEntry[] = [];
 			const seenDecisionNote = new Set<string>();
 
-			await pool(groups, 6, async (g) => {
+			await pool(groups, 10, async (g) => {
 				o.signal?.throwIfAborted();
 				const srcLines = changedLinesMap.get(g.source.file);
 				if (!srcLines) return;

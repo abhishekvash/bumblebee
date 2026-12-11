@@ -45,9 +45,13 @@ function stagePart(s: StageView): string {
 export function progressLine(s: ProgressSnapshot, o: { timeZone?: "UTC" | "local"; width?: number } = {}): string {
 	const parts: string[] = [`[${clock(s.elapsedMs)}]`];
 	if (s.step) {
-		// a stage with nothing to do (no focused checks configured) is noise
-		const stages = s.stages.filter((x) => STEP_OF[x.name] === s.step && x.total !== 0);
-		parts.push(`step ${s.step}/3 ${STEP[s.step]}: ${stages.map(stagePart).join(" · ")}`);
+		// a stage with nothing to do (no focused checks configured) is noise; keep earlier-step stages visible while they overlap
+		const currentStep = s.step;
+		const stages = s.stages.filter(
+			(x) =>
+				x.total !== 0 && (STEP_OF[x.name] === currentStep || (STEP_OF[x.name] < currentStep && x.state === "running")),
+		);
+		parts.push(`step ${currentStep}/3 ${STEP[currentStep]}: ${stages.map(stagePart).join(" · ")}`);
 		for (const x of stages) if (x.note) parts.push(x.note);
 	}
 	const facts: string[] = [];
