@@ -61,9 +61,16 @@ let writeLog = (line: string): void => {
 	process.stderr.write(line);
 };
 
-/** Route stderr log lines through `w` (a terminal's live status line clears itself around them). */
-export function setLogWriter(w: (line: string) => void): void {
+/** Route stderr log lines through `w` and return a disposer that restores the previous writer. */
+export function setLogWriter(w: (line: string) => void): () => void {
+	const prev = writeLog;
 	writeLog = w;
+	let restored = false;
+	return () => {
+		if (restored) return;
+		restored = true;
+		if (writeLog === w) writeLog = prev;
+	};
 }
 
 /** Commands that print a report on stdout (`bumblebee review`) set BB_LOG_STDERR=1 before anything imports this. */

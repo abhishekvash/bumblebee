@@ -1,9 +1,12 @@
 /**
  * bumblebee CLI. Talks to the running server over unix socket (admin) or HTTP (Atlas MCP/sync), never opening
- * the server's SQLite storage. `review`, `status`, `index`, and `refresh-osv` also work locally when no server
- * is running.
+ * the server's SQLite storage. `tui`, `review`, `status`, `index`, and `refresh-osv` work locally without a server.
  *
- *   bumblebee review [--base <ref>] [--head <ref>] [--repo <path>] [--no-ai] [--force] [--wait]
+ *   bumblebee                                  (opens TUI in interactive TTY; prints usage otherwise)
+ *   bumblebee tui [--repo <path>]
+ *   bumblebee review [--base <ref>] [--head <ref>] [--repo <path>] [--working-tree|--only-uncommitted|--committed]
+ *                    [--no-ai] [--no-design] [--no-untracked] [--no-history] [--force] [--wait]
+ *                    [--agent [--min-severity critical|high|medium|low] [--include-design]]
  *                    [--format text|md|json] [--out <file>]
  *   bumblebee index [path] [--ref <ref>]
  *   bumblebee status
@@ -20,9 +23,31 @@ import { AtlasBundleSchema, type JournalEntry, toAtlasBundle } from "./atlas/sch
 import { ADMIN_DEFAULTS } from "./config/constants.ts";
 import { cliAtlasHeaders, cliAtlasUrl, cliPaths, loadLocalConfig } from "./config/env.ts";
 import { errorMessage, isRecord } from "./core/errors.ts";
+import type { Severity } from "./core/finding.ts";
 import { redactSecrets } from "./core/redact.ts";
+import { clockTime } from "./core/time.ts";
+import type { LocalOutcome, LocalReviewScope } from "./local/types.ts";
 
 const [command, ...args] = process.argv.slice(2);
+
+const ROOT_USAGE = [
+	"usage: bumblebee [tui|review|index|status|refresh-osv|reconcile|atlas ...]",
+	"",
+	"  bumblebee                     Open the interactive TUI (in a TTY)",
+	"  bumblebee tui [--repo <dir>]  Open the TUI on a repository",
+	"  bumblebee review [flags]      Review a local branch or working tree (use --agent for closed-loop agents)",
+	"  bumblebee status              Show harness, scanner, and OSV readiness",
+	"  bumblebee refresh-osv         Refresh the offline OSV vulnerability database",
+	"  bumblebee index [dir]         Pre-warm the Gemini Embedding 2 codebase snapshot",
+	"  bumblebee reconcile           Trigger catch-up sync on a running server",
+	"  bumblebee atlas <cmd>         Manage Atlas bundles & journal",
+].join("\n");
+
+const REVIEW_USAGE =
+	"usage: bumblebee review [--base <ref>] [--head <ref>] [--repo <path>] [--working-tree|--only-uncommitted|--committed] [--no-ai] [--no-design] [--no-untracked] [--no-history] [--force] [--wait] [--agent [--min-severity critical|high|medium|low] [--include-design]] [--format text|md|json] [--out <file>]";
+
+const VALID_MIN_SEVERITY = new Set<Severity>(["critical", "high", "medium", "low"]);
+const AGENT_STDOUT_CAP = 24_000;
 
 function takeFlag(list: readonly string[], name: string): { value?: string; rest: string[] } {
 	const rest: string[] = [];
@@ -252,12 +277,14 @@ async function runAtlasCommand(atlasArgs: readonly string[]): Promise<void> {
 	}
 }
 
-const REVIEW_USAGE =
-	"usage: bumblebee review [--base <ref>] [--head <ref>] [--repo <path>] [--no-ai] [--force] [--wait] [--format text|md|json] [--out <file>]";
+function agentTrailer(payload: Record<string, unknown>): string {
+	return `BUMBLEBEE_RESULT ${JSON.stringify(payload)}\n`;
+}
 
 /**
- * Exit codes: 0 the gate passed, 1 it failed (blocking findings or incomplete scanners), 2 the review couldn't
- * finish (setup missing, a model rate-limited, cancelled).
+ * Exit codes:
+ * - Standard mode: 0 gate passed, 1 gate failed, 2 couldn't finish.
+ * - `--agent` mode: 0 clean, 1 fixable findings remain, 2 infra/blocked/AI failed, 3 rate-limited, 130 cancelled.
  */
 async function runReviewCommand(list: readonly string[]): Promise<void> {
 	let rest = [...list];
@@ -271,76 +298,360 @@ async function runReviewCommand(list: readonly string[]): Promise<void> {
 		rest = r.rest;
 		return r.present;
 	};
+	if (bool("--help") || bool("-h")) {
+		console.log(REVIEW_USAGE);
+		process.exitCode = 0;
+		return;
+	}
 	const base = flag("--base");
 	const head = flag("--head");
 	const repo = flag("--repo") ?? ".";
 	const formatFlag = flag("--format");
 	const format = formatFlag ?? "text";
 	const outFile = flag("--out");
+	const minSeverityFlag = flag("--min-severity");
 	const noAi = bool("--no-ai");
+	const noDesign = bool("--no-design");
+	const includeDesign = bool("--include-design");
+	const noUntracked = bool("--no-untracked");
+	const noHistory = bool("--no-history");
 	const force = bool("--force");
 	const wait = bool("--wait");
-	if (rest.length || (format !== "text" && format !== "md" && format !== "json")) {
+	const agent = bool("--agent");
+	const workingTree = bool("--working-tree");
+	const onlyUncommitted = bool("--only-uncommitted");
+	const committed = bool("--committed");
+
+	const scopeCount = Number(workingTree) + Number(onlyUncommitted) + Number(committed);
+	if (
+		rest.length > 0 ||
+		scopeCount > 1 ||
+		(format !== "text" && format !== "md" && format !== "json") ||
+		(!agent && (minSeverityFlag !== undefined || includeDesign))
+	) {
 		console.error(REVIEW_USAGE);
 		process.exitCode = 2;
 		return;
 	}
-	// loaded here, not at the top: the review pulls in the whole pipeline, which other commands don't need
+	const minSeverity: Severity = (minSeverityFlag ?? "medium") as Severity;
+	if (minSeverityFlag !== undefined && !VALID_MIN_SEVERITY.has(minSeverity)) {
+		console.error(`invalid --min-severity "${minSeverityFlag}": expected critical, high, medium, or low`);
+		process.exitCode = 2;
+		return;
+	}
+	const scope: LocalReviewScope = onlyUncommitted
+		? "uncommitted-only"
+		: workingTree
+			? "working-tree"
+			: committed
+				? "committed"
+				: agent
+					? "working-tree"
+					: "committed";
+	if (scope !== "committed" && head && head !== "HEAD") {
+		console.error("--head cannot be combined with --working-tree or --only-uncommitted");
+		process.exitCode = 2;
+		return;
+	}
+
 	const { reviewLocal } = await import("./local/review.ts");
 	const { renderLocal } = await import("./local/render.ts");
-	const { humanLog, terminalStatus } = await import("./local/progress-view.ts");
+	const { humanLog, progressLine, terminalStatus } = await import("./local/progress-view.ts");
 	const { setLogWriter } = await import("./log.ts");
-	const status = terminalStatus(process.stderr, { prefix: "🐝 " });
-	// warnings go above the live status line, not through it, as a line a person reads (not pino's JSON)
-	setLogWriter((line) => status.raw(humanLog(line)));
-	const out = await reviewLocal({
-		repo,
-		...(head ? { head } : {}),
-		...(base ? { base } : {}),
-		ai: !noAi,
-		force,
-		wait,
-		onProgress: (line) => status.line(line),
-		onSnapshot: (snap) => status.progress(snap),
-	}).finally(() => status.close());
+
+	const controller = new AbortController();
+	const onSignal = () => controller.abort();
+	process.once("SIGINT", onSignal);
+	process.once("SIGTERM", onSignal);
+	process.once("SIGHUP", onSignal);
+
+	let lastHeartbeat = 0;
+	const status = agent ? undefined : terminalStatus(process.stderr, { prefix: "🐝 " });
+	const restoreLog = status ? setLogWriter((line) => status.raw(humanLog(line))) : undefined;
+
+	try {
+		const out = await reviewLocal({
+			repo,
+			...(head ? { head } : {}),
+			...(base ? { base } : {}),
+			scope,
+			includeUntracked: !noUntracked,
+			ai: !noAi,
+			design: !noDesign,
+			force,
+			wait,
+			...(!noHistory ? { historySource: agent ? "agent" : "cli" } : {}),
+			signal: controller.signal,
+			...(status
+				? {
+						onProgress: (line) => status.line(line),
+						onSnapshot: (snap) => status.progress(snap),
+					}
+				: {
+						// Quiet stderr in `--agent`: only 1 plain heartbeat line per minute so agent harnesses don't think it hung
+						onSnapshot: (snap) => {
+							const now = Date.now();
+							if (!snap.finished && now - lastHeartbeat >= 60_000) {
+								lastHeartbeat = now;
+								process.stderr.write(`bumblebee: ${progressLine(snap)}\n`);
+							}
+						},
+					}),
+		});
+
+		if (agent) {
+			await handleAgentOutcome(out, {
+				minSeverity,
+				noAi,
+				includeDesign,
+				...(formatFlag ? { formatFlag } : {}),
+				...(outFile ? { outFile } : {}),
+				scope,
+			});
+			return;
+		}
+
+		switch (out.kind) {
+			case "blocked":
+				for (const p of out.problems) console.error(`${p.level}: ${p.what}\n  fix: ${p.fix}`);
+				process.exitCode = 2;
+				return;
+			case "cancelled":
+				console.error("cancelled");
+				process.exitCode = 2;
+				return;
+			case "running":
+				console.error(`this review (same repository, commits and options) is already running in process ${out.pid}`);
+				process.exitCode = 2;
+				return;
+			case "failed":
+				console.error(`the review failed: ${out.message}`);
+				process.exitCode = 2;
+				return;
+			case "disabled":
+				console.error(
+					"Bumblebee is disabled for this repository (`enabled: false` in the base's .bumblebee/config.yml)",
+				);
+				process.exitCode = 0;
+				return;
+			case "unavailable":
+				console.error(
+					out.gaveUp
+						? `${out.note}. Gave up after waiting; run it again later.`
+						: `${out.note}. Run it again then, or with --wait to wait for it.`,
+				);
+				process.exitCode = 2;
+				return;
+			case "done": {
+				const text = renderLocal(out.report, format);
+				if (outFile) {
+					writeFileSync(outFile, formatFlag ? text : renderLocal(out.report, "md"));
+					console.error(`report written to ${outFile}`);
+					if (!formatFlag) process.stdout.write(text);
+				} else process.stdout.write(text);
+				process.exitCode = out.report.gate.conclusion === "failure" ? 1 : 0;
+				return;
+			}
+		}
+	} finally {
+		status?.close();
+		restoreLog?.();
+		process.removeListener("SIGINT", onSignal);
+		process.removeListener("SIGTERM", onSignal);
+		process.removeListener("SIGHUP", onSignal);
+	}
+}
+
+async function handleAgentOutcome(
+	out: LocalOutcome,
+	opts: {
+		minSeverity: Severity;
+		noAi: boolean;
+		includeDesign: boolean;
+		formatFlag?: string;
+		outFile?: string;
+		scope: LocalReviewScope;
+	},
+): Promise<void> {
+	const { defaultExportPath, exportFixSpec, renderFixSpec, selectAgentFindings } = await import("./local/fix-spec.ts");
+	const { findLatestReviewForBranch } = await import("./local/history.ts");
+	const { renderLocal } = await import("./local/render.ts");
+
 	switch (out.kind) {
 		case "blocked":
 			for (const p of out.problems) console.error(`${p.level}: ${p.what}\n  fix: ${p.fix}`);
+			process.stdout.write(agentTrailer({ exit: 2, kind: "blocked" }));
 			process.exitCode = 2;
 			return;
 		case "cancelled":
 			console.error("cancelled");
-			process.exitCode = 2;
+			process.stdout.write(agentTrailer({ exit: 130, kind: "cancelled" }));
+			process.exitCode = 130;
 			return;
 		case "running":
-			console.error(`this review (same repository, commits and options) is already running in process ${out.pid}`);
+			console.error(`review already running in process ${out.pid}`);
+			process.stdout.write(agentTrailer({ exit: 2, kind: "running", pid: out.pid }));
 			process.exitCode = 2;
 			return;
 		case "failed":
-			console.error(`the review failed: ${out.message}`);
+			console.error(`review failed: ${out.message}`);
+			process.stdout.write(agentTrailer({ exit: 2, kind: "failed" }));
 			process.exitCode = 2;
 			return;
+		case "unavailable": {
+			const retryNote = out.retryAt ? ` (retry after ${clockTime(out.retryAt, { timeZone: "local" })})` : "";
+			console.error(`${out.note}${retryNote}`);
+			process.stdout.write(
+				agentTrailer({ exit: 3, kind: "unavailable", ...(out.retryAt ? { retryAt: out.retryAt } : {}) }),
+			);
+			process.exitCode = 3;
+			return;
+		}
 		case "disabled":
-			console.error("Bumblebee is disabled for this repository (`enabled: false` in the base's .bumblebee/config.yml)");
+			process.stdout.write("Bumblebee review skipped: disabled by repository policy (`enabled: false`).\n");
+			process.stdout.write(agentTrailer({ exit: 0, kind: "disabled", findings: 0, blocking: 0 }));
 			process.exitCode = 0;
 			return;
-		case "unavailable":
-			console.error(
-				out.gaveUp
-					? `${out.note}. Gave up after waiting; run it again later.`
-					: `${out.note}. Run it again then, or with --wait to wait for it.`,
-			);
-			process.exitCode = 2;
-			return;
 		case "done": {
-			const text = renderLocal(out.report, format);
-			if (outFile) {
-				// with no --format, the file gets markdown and the terminal the text report; otherwise the file gets it as asked
-				writeFileSync(outFile, formatFlag ? text : renderLocal(out.report, "md"));
-				console.error(`report written to ${outFile}`);
-				if (!formatFlag) process.stdout.write(text);
-			} else process.stdout.write(text);
-			process.exitCode = out.report.gate.conclusion === "failure" ? 1 : 0;
+			const r = out.report;
+			// Prevent false-clean exit 0 when AI was requested but refused (tooLarge) or failed
+			if (!opts.noAi && r.files > 0) {
+				if (r.plan.size === "refused") {
+					console.error(
+						`Diff exceeds automatic AI review ceiling (${r.plan.units} units). Split changes, update exclude, or pass --force.`,
+					);
+					process.stdout.write(
+						agentTrailer({
+							exit: 2,
+							kind: "ai_refused",
+							units: r.plan.units,
+							...(out.savedId ? { reviewId: out.savedId } : {}),
+						}),
+					);
+					process.exitCode = 2;
+					return;
+				}
+				if (r.ai.status === "failed") {
+					console.error(`AI review failed: ${r.ai.detail ?? "unknown error"}`);
+					process.stdout.write(
+						agentTrailer({ exit: 2, kind: "ai_failed", ...(out.savedId ? { reviewId: out.savedId } : {}) }),
+					);
+					process.exitCode = 2;
+					return;
+				}
+			}
+
+			const config = loadLocalConfig();
+			const branchKey = r.branch && r.branch !== "HEAD" && r.branch !== "WIP" ? r.branch : undefined;
+			const priorLatest = branchKey
+				? findLatestReviewForBranch(config.paths.localHistory, r.repo, branchKey, out.savedId)
+				: undefined;
+			const priorTriaged = branchKey
+				? findLatestReviewForBranch(config.paths.localHistory, r.repo, branchKey, out.savedId, { preferTriaged: true })
+				: undefined;
+			const { items, suppressedByPriorDrop } = selectAgentFindings(r, {
+				minSeverity: opts.minSeverity,
+				...(priorLatest ? { prior: { report: priorLatest.report, triage: priorLatest.triage } } : {}),
+				...(priorTriaged && priorTriaged.id !== priorLatest?.id
+					? { priorTriage: { report: priorTriaged.report, triage: priorTriaged.triage } }
+					: {}),
+			});
+
+			// Any incomplete security scanner or blocking check with 0 code findings is unfixable in working tree -> exit 2
+			if (items.length === 0 && r.gate.blocking.length === 0 && r.gate.incomplete.length > 0) {
+				for (const inc of r.gate.incomplete) {
+					console.error(
+						`incomplete check/scanner \`${inc.scanner}\` (${inc.completion})${inc.detail ? `: ${inc.detail}` : ""}`,
+					);
+				}
+				for (const p of r.problems) console.error(`fix: ${p.fix}`);
+				process.stdout.write(
+					agentTrailer({
+						exit: 2,
+						kind: "incomplete_scanner",
+						findings: 0,
+						blocking: 0,
+						...(out.savedId ? { reviewId: out.savedId } : {}),
+					}),
+				);
+				process.exitCode = 2;
+				return;
+			}
+
+			if (items.length === 0 && r.gate.conclusion !== "failure") {
+				const aiDisabledByRepo =
+					r.ai.status === "disabled" && r.aiCoverage.reasons.includes("AI review disabled in repo config");
+				if (!opts.noAi && !aiDisabledByRepo && r.files > 0 && !r.aiCoverage.full) {
+					const reason = r.aiCoverage.reasons.join("; ") || r.ai.detail || "incomplete AI review";
+					console.error(`AI review coverage incomplete (${reason}); cannot report clean.`);
+					process.stdout.write(
+						agentTrailer({
+							exit: 2,
+							kind: "ai_partial",
+							findings: 0,
+							blocking: 0,
+							files: r.files,
+							...(out.savedId ? { reviewId: out.savedId } : {}),
+						}),
+					);
+					process.exitCode = 2;
+					return;
+				}
+				const coverageNote = opts.noAi
+					? "deterministic checks only; AI not run"
+					: aiDisabledByRepo
+						? "deterministic checks only; AI disabled in repo config"
+						: "full coverage";
+				const untrackedNote = r.includedUntracked?.length
+					? `, ${r.includedUntracked.length} untracked included`
+					: r.skippedUntracked?.length
+						? `, ${r.skippedUntracked.length} untracked skipped`
+						: "";
+				process.stdout.write(
+					`Bumblebee review clean: ${r.files} file(s) (${r.base.ref}..${r.head.ref}, scope: ${opts.scope}${untrackedNote}; ${coverageNote}), gate passed, 0 findings at/above ${opts.minSeverity}.\n`,
+				);
+				process.stdout.write(
+					agentTrailer({
+						exit: 0,
+						findings: 0,
+						blocking: 0,
+						files: r.files,
+						...(out.savedId ? { reviewId: out.savedId } : {}),
+					}),
+				);
+				process.exitCode = 0;
+				return;
+			}
+
+			const specMarkdown = renderFixSpec({
+				report: r,
+				items,
+				includeDesign: opts.includeDesign,
+				mode: "agent",
+				suppressedByPriorDrop,
+			});
+			const specPath = opts.outFile ?? defaultExportPath(config.paths.exports, r, "agent");
+			exportFixSpec({ path: specPath, markdown: specMarkdown });
+
+			if (opts.formatFlag === "json") {
+				process.stdout.write(renderLocal(r, "json"));
+			} else if (specMarkdown.length > AGENT_STDOUT_CAP) {
+				process.stdout.write(
+					`${specMarkdown.slice(0, AGENT_STDOUT_CAP)}\n\n… (truncated at ${AGENT_STDOUT_CAP} chars; full fix spec written to ${specPath})\n`,
+				);
+			} else {
+				process.stdout.write(specMarkdown);
+			}
+			process.stdout.write(
+				agentTrailer({
+					exit: 1,
+					findings: items.length,
+					blocking: r.gate.blocking.length,
+					...(out.savedId ? { reviewId: out.savedId } : {}),
+					specPath,
+				}),
+			);
+			process.exitCode = 1;
 			return;
 		}
 	}
@@ -394,52 +705,30 @@ async function runIndexCommand(list: readonly string[]): Promise<void> {
 	);
 }
 
-async function localStatus() {
-	const config = loadLocalConfig();
-	const { createHarnessRuntime } = await import("./harnesses/registry.ts");
-	const { createBumblebeeModels } = await import("./models/index.ts");
-	const { osvDbStatus } = await import("./scanners/registry.ts");
-
-	const { harnessesConfig, harnesses } = createHarnessRuntime({
-		config,
-		models: () => createBumblebeeModels(config),
-	});
-	const readiness = await harnesses.checkReadiness();
-	return {
-		mode: "local",
-		harnessesConfig: harnessesConfig.sourcePath ?? "defaults",
-		harnesses: readiness.map((r) => ({
-			kind: r.harness,
-			pool: harnessesConfig.harnesses[r.harness].pool,
-			concurrency: harnessesConfig.harnesses[r.harness].concurrency,
-			ready: r.status.ok,
-			...(r.status.ok ? {} : { detail: r.status.what, fix: r.status.fix }),
-		})),
-		roles: Object.fromEntries(
-			Object.entries(harnessesConfig.roles).map(([role, cfg]) => [
-				role,
-				{
-					harness: cfg.harness,
-					...(cfg.model ? { model: cfg.model } : {}),
-					effort: cfg.effort,
-					...(cfg.stage1 ? { stage1: true } : {}),
-				},
-			]),
-		),
-		keys: {
-			gemini: Boolean(config.embed.apiKey),
-		},
-		osvDb: osvDbStatus(config.paths.osvDb),
-	};
+async function runTuiCommand(list: readonly string[]): Promise<void> {
+	const repoPick = takeFlag(list, "--repo");
+	const repo = repoPick.value ?? repoPick.rest[0] ?? ".";
+	const { runTui } = await import("./tui/index.ts");
+	await runTui({ repo });
 }
 
 async function main(): Promise<void> {
 	const sockets = cliPaths();
 	switch (command) {
+		case "--help":
+		case "-h":
+		case "help":
+			console.log(ROOT_USAGE);
+			process.exitCode = 0;
+			return;
+		case "tui":
+			await runTuiCommand(args);
+			return;
 		case "status": {
 			if (existsSync(sockets.adminSocket)) {
 				console.log(JSON.stringify(await callAdmin(sockets.adminSocket, "status"), null, 2));
 			} else {
+				const { localStatus } = await import("./local/preflight.ts");
 				console.log(JSON.stringify(await localStatus(), null, 2));
 			}
 			return;
@@ -450,16 +739,10 @@ async function main(): Promise<void> {
 		}
 		case "refresh-osv": {
 			if (!existsSync(sockets.adminSocket)) {
-				// no server here: refresh the local data dir's database (what `review` uses)
-				const { refreshOsvDb } = await import("./scanners/osv.ts");
-				const { binResolver } = await import("./scanners/registry.ts");
+				const { refreshLocalOsvDb } = await import("./local/preflight.ts");
 				const config = loadLocalConfig();
 				console.error(`no server running; refreshing ${config.paths.osvDb} (~260 MB)…`);
-				const r = await refreshOsvDb(
-					binResolver(config.toolsDir)("osv-scanner"),
-					config.paths.osvDb,
-					join(import.meta.dirname, "..", "rules", "osv-probe"),
-				);
+				const r = await refreshLocalOsvDb(config);
 				console.log(r.detail);
 				process.exitCode = r.ok ? 0 : 1;
 				return;
@@ -489,11 +772,15 @@ async function main(): Promise<void> {
 			return;
 		}
 		case undefined:
-			console.log("usage: bumblebee <review|index|status|refresh-osv|reconcile|atlas ...>");
+			if (process.stdin.isTTY && process.stdout.isTTY) {
+				await runTuiCommand([]);
+				return;
+			}
+			console.log(ROOT_USAGE);
 			process.exitCode = 0;
 			return;
 		default:
-			console.log("usage: bumblebee <review|index|status|refresh-osv|reconcile|atlas ...>");
+			console.log(ROOT_USAGE);
 			process.exitCode = 1;
 	}
 }

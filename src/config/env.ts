@@ -259,6 +259,9 @@ export type Config = {
 		readonly lockDb: string;
 		readonly adminSocket: string;
 		readonly osvDb: string;
+		readonly localRuns: string;
+		readonly localHistory: string;
+		readonly exports: string;
 	};
 };
 
@@ -386,6 +389,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 			lockDb: join(run, "server.lock.db"),
 			adminSocket: join(run, "admin.sock"),
 			osvDb: join(d, "osv-db"),
+			localRuns: join(d, "local-runs"),
+			localHistory: join(d, "local-history"),
+			exports: join(d, "exports"),
 		},
 	};
 }
@@ -502,15 +508,51 @@ export function hostProcessEnv(env: NodeJS.ProcessEnv = process.env): {
 	readonly path: string;
 	readonly sanitizedPath: string;
 	readonly home: string;
+	readonly xdgConfigHome?: string;
+	readonly gitConfigGlobal?: string;
 } {
 	const rawPath = env.PATH ?? "";
 	const sanitizedPath = rawPath
 		.split(":")
 		.filter((d) => d.startsWith("/"))
 		.join(":");
+	const xdgConfigHome = env.XDG_CONFIG_HOME?.trim() || undefined;
+	const gitConfigGlobal = env.GIT_CONFIG_GLOBAL?.trim() || undefined;
 	return {
 		path: rawPath || "/usr/bin:/bin",
 		sanitizedPath: sanitizedPath || "/usr/local/bin:/usr/bin:/bin",
 		home: env.HOME ?? "/tmp",
+		...(xdgConfigHome ? { xdgConfigHome } : {}),
+		...(gitConfigGlobal ? { gitConfigGlobal } : {}),
+	};
+}
+
+export type HostTuiEnv = {
+	readonly visual?: string;
+	readonly editor?: string;
+	readonly ssh: boolean;
+	readonly wayland: boolean;
+	readonly x11: boolean;
+	readonly noColor: boolean;
+	readonly themeOverride?: "dark" | "light";
+	readonly colorfgbg?: string;
+};
+
+/** Host terminal/editor environment for the TUI (sole `process.env` reader so `src/tui/` stays oxlint-clean). */
+export function hostTuiEnv(env: NodeJS.ProcessEnv = process.env): HostTuiEnv {
+	const visual = env.VISUAL?.trim() || undefined;
+	const editor = env.EDITOR?.trim() || undefined;
+	const rawTheme = env.BB_THEME?.trim().toLowerCase();
+	const themeOverride = rawTheme === "dark" || rawTheme === "light" ? rawTheme : undefined;
+	const colorfgbg = env.COLORFGBG?.trim() || undefined;
+	return {
+		...(visual ? { visual } : {}),
+		...(editor ? { editor } : {}),
+		ssh: Boolean(env.SSH_TTY?.trim() || env.SSH_CONNECTION?.trim() || env.SSH_CLIENT?.trim()),
+		wayland: Boolean(env.WAYLAND_DISPLAY?.trim()),
+		x11: Boolean(env.DISPLAY?.trim()),
+		noColor: env.NO_COLOR !== undefined && env.NO_COLOR !== "",
+		...(themeOverride ? { themeOverride } : {}),
+		...(colorfgbg ? { colorfgbg } : {}),
 	};
 }

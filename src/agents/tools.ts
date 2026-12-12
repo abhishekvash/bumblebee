@@ -392,7 +392,10 @@ export const reportFindingsTool = defineTool({
 			});
 		}
 		if (services().config.pipeline.debugReport)
-			console.error(`[report] got=${args.findings.length} rejected=${errors.length} ${errors.slice(0, 5).join("; ")}`);
+			services().log.warn(
+				{ got: args.findings.length, rejected: errors.length, errors: errors.slice(0, 5) },
+				"report_findings batch",
+			);
 		// a rejected batch records nothing and keeps the turn going, so the reviewer can correct it and resubmit
 		if (errors.length)
 			return {

@@ -13,11 +13,22 @@
  * two runs never share a worktree.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	linkSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import type { JsonObject } from "@earendil-works/pi-durable";
 import { errorCode, isRecord } from "../core/errors.ts";
 import type { Carried } from "../durable/carry.ts";
+import type { LocalReviewScope } from "./types.ts";
 
 export type RunIdentity = {
 	path: string;
@@ -25,37 +36,103 @@ export type RunIdentity = {
 	base: string;
 	ai: boolean;
 	force: boolean;
+	scope?: LocalReviewScope;
+	policySha?: string;
 	/** Whatever else decides the output (models, modes), serialized: another setting is another review. */
 	settings?: string;
 };
 
+export type RunMeta = {
+	repoPath: string;
+	headRef: string;
+	baseRef: string;
+	headSha: string;
+	parentSha?: string;
+	policyBaseRef?: string;
+	scope: LocalReviewScope;
+	ai: boolean;
+	design: boolean;
+	includeUntracked: boolean;
+	force: boolean;
+	updatedAt: number;
+	finishedJobs: number;
+};
+
+export type ResumeParams = {
+	repoPath: string;
+	base?: string;
+	head?: string;
+	scope: LocalReviewScope;
+	ai: boolean;
+	design: boolean;
+	force: boolean;
+	includeUntracked: boolean;
+};
+
+export type PendingRunInfo = {
+	key: string;
+	id: string;
+	activePid?: number;
+	meta?: RunMeta;
+	hasCarry: boolean;
+	updatedAt: number;
+};
+
 export type LocalRun = {
 	readonly id: string;
+	readonly key: string;
 	readonly carried: Carried | undefined;
 	keep(c: Carried): void;
 	finish(): void;
 	close(): void;
 };
 
-/** A stopped review is picked up for a week; after that it starts over. */
+/** A stopped committed review is picked up for a week; WIP snapshots expire after 24 hours. */
 const MAX_AGE_MS = 7 * 24 * 3600_000;
+const MAX_WIP_AGE_MS = 24 * 3600_000;
 
-export function openRun(dir: string, who: RunIdentity, now = Date.now()): LocalRun | { busy: { pid: number } } {
+export function openRun(
+	dir: string,
+	who: RunIdentity,
+	now = Date.now(),
+	meta?: Omit<RunMeta, "updatedAt" | "finishedJobs">,
+): LocalRun | { busy: { pid: number } } {
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	const key = createHash("sha256")
-		.update(JSON.stringify([who.path, who.head, who.base, who.ai, who.force, who.settings ?? ""]))
+		.update(
+			JSON.stringify([
+				who.path,
+				who.head,
+				who.base,
+				who.ai,
+				who.force,
+				who.scope ?? "committed",
+				who.policySha ?? "",
+				who.settings ?? "",
+			]),
+		)
 		.digest("hex")
 		.slice(0, 24);
 	const lock = join(dir, `${key}.lock`);
 	const file = join(dir, `${key}.json`);
-	const holder = takeLock(lock);
-	if (holder !== undefined) return { busy: { pid: holder } };
+	const holderPid = takeLock(lock);
+	if (holderPid !== undefined) return { busy: { pid: holderPid } };
 	const prior = read(file, now);
 	const id = prior?.id ?? randomUUID().slice(0, 8);
 	// written whole, then renamed into place: a crash mid-write never leaves a torn record
 	const write = (carried: Carried | undefined) => {
 		const tmp = `${file}.${process.pid}.tmp`;
-		writeFileSync(tmp, JSON.stringify({ id, ...(carried ? { carried } : {}) }), { mode: 0o600 });
+		const finishedJobs = carried ? Object.keys(carried.subagents).length + Object.keys(carried.stages).length : 0;
+		const fullMeta: RunMeta | undefined = meta
+			? { ...meta, updatedAt: Date.now(), finishedJobs }
+			: prior?.meta
+				? { ...prior.meta, updatedAt: Date.now(), finishedJobs }
+				: undefined;
+		writeFileSync(
+			tmp,
+			JSON.stringify({ id, ...(carried ? { carried } : {}), ...(fullMeta ? { meta: fullMeta } : {}) }),
+			{ mode: 0o600 },
+		);
 		renameSync(tmp, file);
 	};
 	// the id is kept from the start so a run that stops mid-flight reuses its worktree on resume
@@ -68,6 +145,7 @@ export function openRun(dir: string, who: RunIdentity, now = Date.now()): LocalR
 	let open = true;
 	return {
 		id,
+		key,
 		carried: prior?.carried,
 		keep: (c) => write(c),
 		finish: () => rmSync(file, { force: true }),
@@ -77,6 +155,78 @@ export function openRun(dir: string, who: RunIdentity, now = Date.now()): LocalR
 			rmSync(lock, { force: true });
 		},
 	};
+}
+
+/** List stopped resumable runs (and any live locked runs) under `dir`, optionally filtered to one repository path. */
+export function listPendingRuns(dir: string, repoPath?: string, now = Date.now()): PendingRunInfo[] {
+	if (!existsSync(dir)) return [];
+	const out: PendingRunInfo[] = [];
+	for (const name of readdirSync(dir)) {
+		if (!name.endsWith(".json")) continue;
+		const key = name.slice(0, -".json".length);
+		const file = join(dir, name);
+		const rec = read(file, now);
+		if (!rec) {
+			// prune expired WIP/committed run files when not locked
+			const lock = join(dir, `${key}.lock`);
+			const pid = holder(lock);
+			if (pid === undefined || !alive(pid)) rmSync(file, { force: true });
+			continue;
+		}
+		if (repoPath && rec.meta?.repoPath !== repoPath) continue;
+		const lock = join(dir, `${key}.lock`);
+		const pid = holder(lock);
+		const activePid = pid !== undefined && alive(pid) ? pid : undefined;
+		const hasCarry = Boolean(rec.carried);
+		if (!hasCarry && activePid === undefined) continue;
+		const updatedAt = rec.meta?.updatedAt ?? mtime(file) ?? now;
+		out.push({
+			key,
+			id: rec.id,
+			...(activePid !== undefined ? { activePid } : {}),
+			...(rec.meta ? { meta: rec.meta } : {}),
+			hasCarry,
+			updatedAt,
+		});
+	}
+	return out.sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+/** Whether a stopped pending run's checkpoint no longer matches the repository's current HEAD. */
+export function isPendingRunStale(run: PendingRunInfo, currentHeadSha?: string): boolean {
+	if (run.activePid !== undefined || !run.meta || !currentHeadSha) return false;
+	if (run.meta.scope === "committed") return run.meta.headSha !== currentHeadSha;
+	return run.meta.parentSha !== undefined && run.meta.parentSha !== currentHeadSha;
+}
+
+/**
+ * Reconstruct exact launch parameters from a pending run's stored metadata so resuming computes the exact same
+ * `RunIdentity` key (including `design`, `includeUntracked`, and `policyBaseRef` for `uncommitted-only` runs).
+ */
+export function resumeParamsFor(run: PendingRunInfo): ResumeParams | undefined {
+	const m = run.meta;
+	if (!m || run.activePid !== undefined) return undefined;
+	const base = m.scope === "uncommitted-only" ? m.policyBaseRef : m.baseRef;
+	return {
+		repoPath: m.repoPath,
+		...(base ? { base } : {}),
+		...(m.scope === "committed" ? { head: m.headRef } : {}),
+		scope: m.scope,
+		ai: m.ai,
+		design: m.design,
+		force: m.force,
+		includeUntracked: m.includeUntracked,
+	};
+}
+
+/** Discard a stopped pending run record (refuses if a live process holds its lock). */
+export function discardPendingRun(dir: string, key: string): boolean {
+	const lock = join(dir, `${key}.lock`);
+	const pid = holder(lock);
+	if (pid !== undefined && alive(pid)) return false;
+	rmSync(join(dir, `${key}.json`), { force: true });
+	rmSync(lock, { force: true });
+	return true;
 }
 
 /**
@@ -160,16 +310,42 @@ function alive(pid: number): boolean {
 	}
 }
 
-function read(file: string, now: number): { id: string; carried?: Carried } | undefined {
+function read(file: string, now: number): { id: string; carried?: Carried; meta?: RunMeta } | undefined {
 	try {
-		if (now - statSync(file).mtimeMs > MAX_AGE_MS) return undefined;
 		const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
 		if (!isRecord(raw) || typeof raw.id !== "string" || !/^[\w-]{1,32}$/.test(raw.id)) return undefined;
+		const meta = parseMeta(raw.meta);
+		const maxAge = meta && meta.scope !== "committed" ? MAX_WIP_AGE_MS : MAX_AGE_MS;
+		if (now - statSync(file).mtimeMs > maxAge) return undefined;
 		const carried = parseCarried(raw.carried);
-		return { id: raw.id, ...(carried ? { carried } : {}) };
+		return { id: raw.id, ...(carried ? { carried } : {}), ...(meta ? { meta } : {}) };
 	} catch {
 		return undefined;
 	}
+}
+
+function parseMeta(raw: unknown): RunMeta | undefined {
+	if (!isRecord(raw)) return undefined;
+	if (typeof raw.repoPath !== "string" || typeof raw.headRef !== "string" || typeof raw.baseRef !== "string")
+		return undefined;
+	return {
+		repoPath: raw.repoPath,
+		headRef: raw.headRef,
+		baseRef: raw.baseRef,
+		headSha: typeof raw.headSha === "string" ? raw.headSha : "",
+		...(typeof raw.parentSha === "string" && raw.parentSha ? { parentSha: raw.parentSha } : {}),
+		...(typeof raw.policyBaseRef === "string" && raw.policyBaseRef ? { policyBaseRef: raw.policyBaseRef } : {}),
+		scope:
+			raw.scope === "working-tree" || raw.scope === "uncommitted-only" || raw.scope === "committed"
+				? raw.scope
+				: "committed",
+		ai: raw.ai === true,
+		design: raw.design !== false,
+		includeUntracked: raw.includeUntracked !== false,
+		force: raw.force === true,
+		updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : Date.now(),
+		finishedJobs: typeof raw.finishedJobs === "number" ? raw.finishedJobs : 0,
+	};
 }
 
 function parseCarried(raw: unknown): Carried | undefined {

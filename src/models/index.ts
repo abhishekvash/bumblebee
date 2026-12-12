@@ -7,6 +7,7 @@ import { existsSync } from "node:fs";
 import { createModels, type MutableModels } from "@earendil-works/pi-ai/models";
 import type { ProviderId } from "../config/constants.ts";
 import type { Config } from "../config/env.ts";
+import { log } from "../log.ts";
 import { FileCredentialStore } from "./credential-store.ts";
 
 export type { ProviderId };
@@ -19,7 +20,7 @@ export async function createBumblebeeModels(config: Config): Promise<MutableMode
 		const { createClaudeCodeProvider } = await import("../../vendor/pi-claude-code/dist/provider.js");
 		models.setProvider(createClaudeCodeProvider());
 	} else {
-		console.error("claude-code provider not built (vendor/pi-claude-code/dist); run `pnpm build:vendor`");
+		log.warn("claude-code provider not built (vendor/pi-claude-code/dist); run `pnpm build:vendor`");
 	}
 	return models;
 }

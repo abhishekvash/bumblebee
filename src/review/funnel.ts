@@ -453,6 +453,64 @@ function refutationWords(f: Finding): string {
 	}
 }
 
+export type ClassifiedFunnelEntry = {
+	finding: Finding;
+	fp: string;
+	note?: string;
+};
+
+export type ClassifiedFunnel = {
+	review: ClassifiedFunnelEntry[];
+	minor: ClassifiedFunnelEntry[];
+	unchecked: ClassifiedFunnelEntry[];
+	refuted: ClassifiedFunnelEntry[];
+};
+
+/**
+ * Single owner of funnel tier classification (shared by `funnelSummary()` and local TUI/`--agent` hydration).
+ */
+export function classifyFunnelFindings(
+	findings: readonly Finding[],
+	minSeverity: Severity,
+	alreadyListed: ReadonlySet<string> = new Set(),
+): ClassifiedFunnel {
+	const v = (f: Finding) => f.meta?.verify;
+	const placed = (f: Finding) => f.meta?.placement;
+	const listed = findings.filter(
+		(f) =>
+			!f.blocking &&
+			v(f) !== "refuted" &&
+			!alreadyListed.has(fingerprint(f)) &&
+			f.origin.kind !== "design" &&
+			(placed(f) === "summary" ||
+				(placed(f) === undefined &&
+					(v(f) === "unverified" || (v(f) === "confirmed" && SEVERITY_RANK[f.severity] < SEVERITY_RANK[minSeverity])))),
+	);
+	const review: ClassifiedFunnelEntry[] = [];
+	const minor: ClassifiedFunnelEntry[] = [];
+	const unchecked: ClassifiedFunnelEntry[] = [];
+	for (const f of listed) {
+		const fp = fingerprint(f);
+		const hunter = f.origin.kind === "ai" && f.origin.reviewer === "hunt";
+		if (hunter) review.push({ finding: f, fp, ...(v(f) === "confirmed" ? {} : { note: "not verified" }) });
+		else if (f.origin.kind !== "scanner" && v(f) === "confirmed" && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.medium)
+			review.push({ finding: f, fp });
+		else if (f.origin.kind === "ai" && v(f) === "unverified" && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.high)
+			review.push({
+				finding: f,
+				fp,
+				note: f.meta?.verifierTitle === true ? "not verified" : "not checked by the verifier",
+			});
+		else if (f.origin.kind === "ai" && v(f) === "unverified" && f.meta?.verifierTitle !== true)
+			unchecked.push({ finding: f, fp });
+		else minor.push({ finding: f, fp, ...(v(f) === "unverified" ? { note: "unverified" } : {}) });
+	}
+	const refuted: ClassifiedFunnelEntry[] = findings
+		.filter((f) => v(f) === "refuted")
+		.map((f) => ({ finding: f, fp: fingerprint(f), note: refutationWords(f) }));
+	return { review, minor, unchecked, refuted };
+}
+
 /**
  * Summary data: counts, and the funnel's non-inline findings in tiers. Only `review` (confirmed medium and above, and
  * the hunter's rows) is shown in the PR; confirmed lows, unverified claims and linter rows, claims the verifier never
@@ -466,44 +524,22 @@ export function funnelSummary(
 	alreadyListed: ReadonlySet<string> = new Set(),
 ): FunnelSummary {
 	const v = (f: Finding) => f.meta?.verify;
-	const row = (f: Finding, note?: string): FunnelRow => ({
-		title: f.title,
-		path: f.path,
-		line: f.startLine,
-		severity: f.severity,
-		source: sourceLabel(f).replace(/^AI review \((.*)\)$/, "$1"),
-		verified: v(f) === "confirmed",
-		...(isDeterministic(f) ? { deterministic: true } : {}),
-		...(typeof f.meta?.rank === "number" ? { rank: f.meta.rank } : {}),
-		...(note ? { note } : {}),
+	const row = (e: ClassifiedFunnelEntry): FunnelRow => ({
+		title: e.finding.title,
+		path: e.finding.path,
+		line: e.finding.startLine,
+		severity: e.finding.severity,
+		source: sourceLabel(e.finding).replace(/^AI review \((.*)\)$/, "$1"),
+		verified: v(e.finding) === "confirmed",
+		...(isDeterministic(e.finding) ? { deterministic: true } : {}),
+		...(typeof e.finding.meta?.rank === "number" ? { rank: e.finding.meta.rank } : {}),
+		...(e.note ? { note: e.note } : {}),
 	});
-	const placed = (f: Finding) => f.meta?.placement;
-	const listed = findings.filter(
-		(f) =>
-			!f.blocking &&
-			v(f) !== "refuted" &&
-			!alreadyListed.has(fingerprint(f)) &&
-			f.origin.kind !== "design" &&
-			(placed(f) === "summary" ||
-				(placed(f) === undefined &&
-					(v(f) === "unverified" || (v(f) === "confirmed" && SEVERITY_RANK[f.severity] < SEVERITY_RANK[minSeverity])))),
-	);
-	const review: FunnelRow[] = [];
-	const minor: FunnelRow[] = [];
-	const unchecked: FunnelRow[] = [];
-	for (const f of listed) {
-		const hunter = f.origin.kind === "ai" && f.origin.reviewer === "hunt";
-		if (hunter) review.push(row(f, v(f) === "confirmed" ? undefined : "not verified"));
-		else if (f.origin.kind !== "scanner" && v(f) === "confirmed" && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.medium)
-			review.push(row(f));
-		// an unverified AI claim at high or critical is too costly to hide in the check run: listed, marked as such
-		else if (f.origin.kind === "ai" && v(f) === "unverified" && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.high)
-			review.push(row(f, f.meta?.verifierTitle === true ? "not verified" : "not checked by the verifier"));
-		// an AI claim the verifier gave no title: its "title" is the reviewer's first sentence, shown as a quote
-		else if (f.origin.kind === "ai" && v(f) === "unverified" && f.meta?.verifierTitle !== true) unchecked.push(row(f));
-		else minor.push(row(f, v(f) === "unverified" ? "unverified" : undefined));
-	}
-	const refuted = findings.filter((f) => v(f) === "refuted").map((f) => row(f, refutationWords(f)));
+	const classified = classifyFunnelFindings(findings, minSeverity, alreadyListed);
+	const review = classified.review.map(row);
+	const minor = classified.minor.map(row);
+	const unchecked = classified.unchecked.map(row);
+	const refuted = classified.refuted.map(row);
 	const checks = Object.values(fw.verify?.checks ?? {});
 	return {
 		...(fw.verify

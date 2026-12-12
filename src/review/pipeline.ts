@@ -106,6 +106,17 @@ export type ReviewSource =
 			headRef?: string;
 			baseRef?: string;
 			/**
+			 * True when `head` is a pre-snapshotted WIP commit already residing in Bumblebee's bare mirror
+			 * (created once before `openRun()` so rate-limit retries never re-snapshot or drift).
+			 */
+			headInMirror?: boolean;
+			/**
+			 * Optional separate trusted policy base commit/ref (used in `uncommitted-only` mode so policy comes from
+			 * the default branch rather than the branch under review's `HEAD`).
+			 */
+			policyBase?: string;
+			policyBaseRef?: string;
+			/**
 			 * Names the run's worktree and refs. A stopped review's next run reuses it (src/local/run.ts), and only one
 			 * process runs a review at a time; a new review gets a new one.
 			 */
@@ -172,29 +183,61 @@ async function locate(source: ReviewSource, workspace: Workspace): Promise<Locat
 	const top = (await git(source.path, ["rev-parse", "--show-toplevel"]).catch(() => "")).trim();
 	if (!top) throw new Error(`${source.path} is not inside a git repository`);
 	const [headSha, baseSha, realTop] = await Promise.all([
-		localCommit(top, source.head, "head"),
+		source.headInMirror ? Promise.resolve(source.head) : localCommit(top, source.head, "head"),
 		localCommit(top, source.base, "base"),
 		fs.realpath(top),
 	]);
+	const policySha = source.policyBase ? await localCommit(top, source.policyBase, "policy base") : baseSha;
 	const names = localNames(realTop, headSha, source.run);
 	const headExpr = source.headRef ?? source.head;
 	const baseExpr = source.baseRef ?? source.base;
-	await workspace
-		.syncLocalRefs(names.repo, top, [
-			{ ref: names.headRef, sha: headSha, expr: headExpr, label: headExpr },
-			{ ref: names.baseRef, sha: baseSha, expr: baseExpr, label: baseExpr },
-		])
-		.catch((e: unknown) => {
-			throw new Error(redactSecrets(errorMessage(e)));
-		});
+	const policyExpr = source.policyBaseRef ?? source.policyBase ?? baseExpr;
+	const mirror = workspace.mirrorPath(names.repo);
+
+	const targets = [
+		...(source.headInMirror ? [] : [{ ref: names.headRef, sha: headSha, expr: headExpr, label: headExpr }]),
+		{ ref: names.baseRef, sha: baseSha, expr: baseExpr, label: baseExpr },
+		...(policySha !== baseSha ? [{ ref: names.policyRef, sha: policySha, expr: policyExpr, label: policyExpr }] : []),
+	];
+	await workspace.syncLocalRefs(names.repo, top, targets).catch((e: unknown) => {
+		throw new Error(redactSecrets(errorMessage(e)));
+	});
+	if (source.headInMirror) {
+		const present = await git(mirror, ["cat-file", "-e", `${headSha}^{commit}`])
+			.then(() => true)
+			.catch(() => false);
+		if (!present)
+			throw new Error(`pre-snapshotted working-tree commit \`${headSha.slice(0, 7)}\` is missing from mirror`);
+		await git(mirror, ["update-ref", names.headRef, headSha]);
+	}
 	return {
 		repo: names.repo,
 		headSha,
 		baseSha,
 		worktreeName: names.worktree,
-		policyRef: names.baseRef,
-		policyName: baseExpr,
+		policyRef: policySha !== baseSha ? names.policyRef : names.baseRef,
+		policyName: policyExpr,
 	};
+}
+
+/**
+ * Snapshot a local repository's working tree ONCE before `openRun()` into Bumblebee's bare mirror, syncing
+ * `parentSha` into the mirror first so `snapshotWorkingTree` always has the parent commit.
+ */
+export async function snapshotLocalWorkingTree(
+	workspace: Workspace,
+	realTop: string,
+	parentSha: string,
+	opts: { includeUntracked: boolean; subject: string },
+) {
+	const repo = localRepoId(realTop);
+	const parentRef = `refs/bb/local/parent/${parentSha.slice(0, 12)}`;
+	await workspace.syncLocalRefs(repo, realTop, [{ ref: parentRef, sha: parentSha, expr: "HEAD", label: "HEAD" }]);
+	try {
+		return await workspace.snapshotWorkingTree(repo, realTop, parentSha, opts);
+	} finally {
+		await git(workspace.mirrorPath(repo), ["update-ref", "-d", parentRef]).catch(() => undefined);
+	}
 }
 
 /** Any commit expression (`HEAD`, `feat`, `origin/main`, `HEAD~2`, a sha) as a commit of the repository at `top`. */
@@ -206,7 +249,7 @@ export async function localCommit(top: string, name: string, what = "commit"): P
 	return sha;
 }
 
-/** A local run's names in Bumblebee's mirror: its repo id, its worktree, and the refs pinning its two commits. */
+/** A local run's names in Bumblebee's mirror: its repo id, its worktree, and the refs pinning its commits. */
 function localNames(realTop: string, headSha: string, run: string) {
 	const repo = localRepoId(realTop);
 	return {
@@ -214,6 +257,7 @@ function localNames(realTop: string, headSha: string, run: string) {
 		worktree: `local-${headSha.slice(0, 8)}-${run}`,
 		headRef: `refs/bb/local/run/${run}/head`,
 		baseRef: `refs/bb/local/run/${run}/base`,
+		policyRef: `refs/bb/local/run/${run}/policy`,
 	};
 }
 
@@ -230,7 +274,13 @@ export async function releaseLocal(
 	await workspace
 		.remove({ mirror, worktree: workspace.worktreePath(names.repo, names.worktree) })
 		.catch(() => undefined);
-	for (const ref of [names.headRef, names.baseRef]) await git(mirror, ["update-ref", "-d", ref]).catch(() => undefined);
+	for (const ref of [
+		names.headRef,
+		names.baseRef,
+		names.policyRef,
+		...(source.headInMirror ? [`refs/bb/local/wip/${headSha}`] : []),
+	])
+		await git(mirror, ["update-ref", "-d", ref]).catch(() => undefined);
 }
 
 /**

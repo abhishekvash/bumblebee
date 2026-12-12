@@ -62,6 +62,8 @@ export type StagesInput = {
 	pr: { title: string; body: string };
 	/** Whether the AI review runs at all. */
 	aiOn: boolean;
+	/** Optional override to skip the holistic Design Review stage (e.g. fast inner `--agent --no-design` iterations). */
+	design?: boolean;
 	/** Why it doesn't, for the coverage note (e.g. "AI review skipped for bot PR"). */
 	aiOffReason?: string;
 	/** A writer forced the review: above the size ceiling it still reads code (one active slot per pool). */
@@ -218,7 +220,7 @@ export async function runStages(runtime: AnyRuntime, i: StagesInput, context: Co
 					detail: TOO_LARGE,
 					findings: [],
 				})
-			: p.base.config.checks.design === false || !aiOn
+			: i.design === false || p.base.config.checks.design === false || !aiOn
 				? i.memo(
 						"design",
 						(): Promise<DesignOutcome> =>

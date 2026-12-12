@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "bumblebee": "./bin/bumblebee.mjs"
+  },
   "engines": {
     "node": ">=24.0.0"
   },
@@ -15,6 +18,8 @@
     "spike:durable": "node spikes/durable-toy/run.ts",
     "start": "node --import ./src/instrument.ts src/main.ts",
     "cli": "node src/cli.ts",
+    "tui": "node src/cli.ts tui",
+    "install:bin": "node scripts/install-bin.mjs",
     "build:vendor": "tsc -p vendor/pi-claude-code/tsconfig.json && cp vendor/pi-claude-code/src/inert-mcp.mjs vendor/pi-claude-code/dist/",
     "check": "tsc --noEmit && oxlint --type-aware --deny-warnings src spikes tests && oxfmt --check src spikes tests"
   },
@@ -25,6 +30,7 @@
     "@earendil-works/pi-codemode": "1.5.2",
     "@earendil-works/pi-durable": "1.5.2",
     "@earendil-works/pi-schema": "1.5.2",
+    "@earendil-works/pi-tui": "1.5.2",
     "@hono/node-server": "2.1.9",
     "@octokit/auth-app": "8.3.1",
     "@octokit/core": "7.0.8",

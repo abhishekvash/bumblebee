@@ -1,21 +1,21 @@
 /**
- * A review of a local branch, with nothing GitHub-related running: the same scanners, AI stages, gate, findings and
- * Merge Confidence as a PR review (src/review/stages.ts, src/review/assess.ts), printed instead of published.
+ * A review of a local branch (or working tree), with nothing GitHub-related running: the same scanners, AI stages,
+ * gate, findings and Merge Confidence as a PR review (src/review/stages.ts, src/review/assess.ts), printed or
+ * explored in the TUI instead of published.
  *
  *   const out = await reviewLocal({ repo: ".", base: "origin/main", ai: true });
  *
- * Everything else is in here: checking what's installed (src/local/preflight.ts), booting the services without a
- * GitHub App, fetching the branch into a mirror of its own (the working tree is never touched; only commits are
- * reviewed), running it as a durable task on in-memory storage (the AI stages need one), what to do when a model is
- * rate-limited (stop and say until when, or wait with `wait`), cleaning up on Ctrl-C, and the report.
+ * Callers cancel via `o.signal` (CLI wires SIGINT/SIGTERM/SIGHUP; TUI wires raw-mode Ctrl-C/cancel). Working-tree
+ * scopes (`working-tree`, `uncommitted-only`) snapshot the working tree ONCE before `openRun()` into Bumblebee's
+ * bare mirror (zero writes to the target repo) so rate-limit `--wait` reruns review the exact same snapshot.
  */
 import { mkdirSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import type { MutableModels } from "@earendil-works/pi-ai/models";
 import { defineTask, type JsonObject, MemoryStorage, type Tx } from "@earendil-works/pi-durable";
 import { type Config, loadLocalConfig } from "../config/env.ts";
+import { loadBaseConfig } from "../config/repo-config.ts";
 import { errorMessage } from "../core/errors.ts";
 import { fingerprint, type Finding, isDeterministic, SEVERITY_RANK } from "../core/finding.ts";
 import { must } from "../core/must.ts";
@@ -35,9 +35,19 @@ import type { Admission } from "../models/admission.ts";
 import { createBumblebeeModels } from "../models/index.ts";
 import type { Placed } from "../review/aggregate.ts";
 import { type Assessment, assess } from "../review/assess.ts";
-import type { ConfidenceCoverage, ConfidenceResult, HumanReviewTrigger } from "../review/confidence.ts";
-import type { GateResult } from "../review/gate.ts";
-import { localCommit, type Prepared, prepare, releaseLocal, scan, scratchFor } from "../review/pipeline.ts";
+import type { ConfidenceResult } from "../review/confidence.ts";
+import { classifyFunnelFindings } from "../review/funnel.ts";
+import {
+	changedPathsOf,
+	localCommit,
+	localRepoId,
+	type Prepared,
+	prepare,
+	releaseLocal,
+	scan,
+	scratchFor,
+	snapshotLocalWorkingTree,
+} from "../review/pipeline.ts";
 import { estimate, estimateSteps, planSettings, readableFiles } from "../review/plan.ts";
 import {
 	progressJob,
@@ -47,30 +57,61 @@ import {
 	withProgress,
 } from "../review/progress.ts";
 import { sourceLabel } from "../review/render.ts";
-import type { FunnelSummary } from "../review/render.ts";
 import { makeSemanticGrouper } from "../review/semantic-group.ts";
-import { runStages, type SizeKind, type StageMemo, storableStage } from "../review/stages.ts";
+import { runStages, type StageMemo, storableStage } from "../review/stages.ts";
 import { services, setServices } from "../runtime.ts";
 import { scannerSettingsFor } from "../scanners/registry.ts";
+import type { ScanResult } from "../scanners/types.ts";
+import { saveReviewReport } from "./history.ts";
 import { type Problem, preflight } from "./preflight.ts";
+import { captureFindingContexts, defaultBase, findDefaultBase } from "./repo.ts";
 import { type LocalRun, openRun } from "./run.ts";
+import type {
+	LocalFinding,
+	LocalFindingContext,
+	LocalHistorySource,
+	LocalOutcome,
+	LocalReport,
+	LocalReviewScope,
+	ScanProgressEvent,
+} from "./types.ts";
+
+export type {
+	LocalFinding,
+	LocalFindingContext,
+	LocalHistorySource,
+	LocalOutcome,
+	LocalReport,
+	LocalReviewScope,
+	ScanProgressEvent,
+};
 
 export type LocalReviewOptions = {
 	/** A path inside the repository. */
 	repo: string;
-	/** The branch (or ref) under review. Default: HEAD. */
+	/** The branch (or ref) under review. Default: HEAD. Rejected when !== "HEAD" with WIP scopes. */
 	head?: string;
 	/** What it's compared with, and where policy is read from. Default: origin's default branch, else main/master. */
 	base?: string;
+	/** Review scope: committed branch (default), branch + working tree (`base..WIP`), or uncommitted only (`HEAD..WIP`). */
+	scope?: LocalReviewScope;
+	/** Include guarded untracked files when `scope !== "committed"` (default: true). */
+	includeUntracked?: boolean;
 	/** Run the AI review (otherwise scanners, deterministic checks and the gate only). */
 	ai: boolean;
+	/** Run holistic Design Review when AI is enabled (default: true; false for fast inner `--agent --no-design` loops). */
+	design?: boolean;
 	/** Review in full even above the size ceiling. */
 	force?: boolean;
 	/** Wait for a rate-limited model instead of stopping. */
 	wait?: boolean;
-	/** Progress for people (stderr). */
+	/** Persist completed non-empty reports into `config.paths.localHistory` under this source tag. */
+	historySource?: LocalHistorySource;
+	/** Progress for people (stderr or TUI). */
 	onProgress?: (line: string) => void;
-	/** Cancels the review like Ctrl-C (which it also listens for). */
+	/** Deterministic scanner lifecycle events (fires even when `--no-ai` skips `withProgress`). */
+	onScanProgress?: (ev: ScanProgressEvent) => void;
+	/** Cancels the review cleanly (preserving carried work). */
 	signal?: AbortSignal;
 	/** Live progress of the AI stages (counts, what's being read, cost so far, ETA), as it changes. */
 	onSnapshot?: (s: ProgressSnapshot) => void;
@@ -82,115 +123,76 @@ export type LocalReviewOptions = {
 	harnessesConfig?: HarnessesConfig;
 };
 
-export type LocalFinding = {
-	fp: string;
-	path: string;
-	line: number;
-	endLine: number;
-	severity: Finding["severity"];
-	title: string;
-	body: string;
-	source: string;
-	blocking: boolean;
-	verified: boolean;
-	/** From a deterministic tool (a scanner, an ast-grep check): there's nothing to verify. */
-	deterministic?: boolean;
-	suggestion?: string;
-};
-
-export type LocalReport = {
-	repo: string;
-	head: { ref: string; sha: string };
-	base: { ref: string; sha: string };
-	mergeBase: string;
-	files: number;
-	plan: { units: number; lines: number; size: SizeKind; skipped: string[] };
-	gate: GateResult;
-	scans: { scanner: string; completion: string; security: boolean; findings: number; detail?: string }[];
-	/**
-	 * "Fix before merge": exactly the findings Merge Confidence counts (blocking ones are listed under the gate), so the
-	 * list and the score can't disagree.
-	 */
-	fix: LocalFinding[];
-	/** Shown (inline or in the summary on a PR) but not scored: lows, which Merge Confidence never counts. */
-	alsoOpen?: LocalFinding[];
-	/** Would be inline comments on a PR. */
-	inline: LocalFinding[];
-	/** New, visible, but not on a changed line: the summary on a PR. */
-	summaryOnly: LocalFinding[];
-	/** The funnel's lists (worth a look, minor, refuted…), when the AI review ran. */
-	funnel: FunnelSummary | null;
-	confidence: { band: number; headline: string; reason: string; counted: number };
-	humanTriggers: HumanReviewTrigger[];
-	aiCoverage: ConfidenceCoverage;
-	ai: { status: string; detail?: string; models: string[]; tokens: number; usd: number };
-	design?: { status: string; markdown?: string; detail?: string };
-	/** What a stage that ran didn't read, and why (a failed design job, an OCR file it skipped…). */
-	gaps: { stage: string; paths: string[]; reason: string }[];
-	configErrors: string[];
-	problems: Problem[];
-	/** What the run measured about itself: where the time went, and the verifier's counts. */
-	measured?: {
-		timings?: ProgressTimings;
-		verifier?: {
-			claims: number;
-			chunks: number;
-			failedChunks: number;
-			/** Chunks run again because too few answers cited what they read. */
-			reruns: number;
-			/** Verdicts the evidence rules turned into "unverified" (no checked quote from a connected file). */
-			invalidRefutations: number;
-			invalidConfirmations: number;
-		};
-	};
-};
-
-export type LocalOutcome =
-	| { kind: "done"; report: LocalReport }
-	/** A model is rate-limited (and `wait` was off, or the retries ran out). */
-	| { kind: "unavailable"; note: string; retryAt?: number; gaveUp: boolean }
-	/** Preflight found something that keeps the review from starting. */
-	| { kind: "blocked"; problems: Problem[] }
-	| { kind: "failed"; message: string }
-	/** The base's `.bumblebee/config.yml` has `enabled: false`. */
-	| { kind: "disabled" }
-	| { kind: "cancelled" }
-	/** The same review (repository, commits, options) is already running in another process. */
-	| { kind: "running"; pid: number };
-
 type LocalInput = {
 	path: string;
 	/** The commits under review, resolved once (a rerun after a wait reviews the same ones). */
 	head: string;
 	base: string;
+	/** Real `HEAD` commit when `head` is a synthetic WIP snapshot (for `commitTitle` and carry metadata). */
+	parentHead?: string;
+	/** True when `head` is a pre-snapshotted WIP commit already stored in Bumblebee's bare mirror. */
+	headInMirror: boolean;
+	/** Separate trusted policy base commit/ref when `scope === "uncommitted-only"`. */
+	policyBase?: string;
+	policyBaseRef?: string;
+	/** Actual git branch name when reviewed (for cross-iteration branch matching). */
+	branch: string;
 	/** What the user named them, for the report. */
 	headLabel: string;
 	baseLabel: string;
+	scope: LocalReviewScope;
 	run: string;
 	ai: boolean;
+	design: boolean;
 	force: boolean;
 	wait: boolean;
 	problems: Problem[];
+	skippedUntracked: string[];
+	includedUntracked: string[];
+	policyWarning?: string;
 };
+
 type LocalResult =
 	| { kind: "done"; report: LocalReport }
 	| { kind: "disabled" }
 	| { kind: "unavailable"; note: string; retryAt?: number; gaveUp: boolean };
 
-/** In-process progress sink for the task (it runs in this process; the hook isn't durable state). */
-let progress: (line: string) => void = () => undefined;
-/** Open runs (src/local/run.ts) by run id, for their task's phase: its id, what a stopped run left, the lock. */
-const runs = new Map<string, LocalRun>();
-let snapshots: { sink: (s: ProgressSnapshot) => void; startedAt: number } | undefined;
+type ActiveRunCtx = {
+	run: LocalRun;
+	progress: (line: string) => void;
+	scanProgress?: (ev: ScanProgressEvent) => void;
+	snapshots?: { sink: (s: ProgressSnapshot) => void; startedAt: number };
+};
+
+/** Per-run handles & callbacks keyed by run id, always cleared in `finally` (never leaked between TUI reviews). */
+const activeRuns = new Map<string, ActiveRunCtx>();
+/** Process-scoped Gemini daily call budget shared across multiple TUI reviews in one process. */
+let sharedGeminiBudget: { limit: number; budget: DailyCallBudget } | undefined;
+
+function geminiBudgetFor(limit: number): DailyCallBudget {
+	if (!sharedGeminiBudget || sharedGeminiBudget.limit !== limit) {
+		sharedGeminiBudget = { limit, budget: new DailyCallBudget(limit) };
+	}
+	return sharedGeminiBudget.budget;
+}
 
 export async function reviewLocal(o: LocalReviewOptions): Promise<LocalOutcome> {
-	progress = o.onProgress ?? (() => undefined);
-	snapshots = o.onSnapshot ? { sink: o.onSnapshot, startedAt: Date.now() } : undefined;
+	const emit = o.onProgress ?? (() => undefined);
+	if (o.signal?.aborted) return { kind: "cancelled" };
+
+	const scope: LocalReviewScope = o.scope ?? "committed";
+	if (scope !== "committed" && o.head && o.head !== "HEAD") {
+		return { kind: "failed", message: "--head cannot be combined with --working-tree or --only-uncommitted" };
+	}
+
 	const config = loadLocalConfig();
 	for (const dir of [config.paths.mirrors, config.paths.worktrees, config.paths.index, config.paths.atlas])
 		mkdirSync(dir, { recursive: true });
 	mkdirSync(config.paths.auth, { recursive: true, mode: 0o700 });
+
 	const models = o.models ?? (await createBumblebeeModels(config));
+	if (o.signal?.aborted) return { kind: "cancelled" };
+
 	const { harnessesConfig, admission, harnesses } = createHarnessRuntime({
 		config,
 		...(o.harnessesConfig ? { harnessesConfig: o.harnessesConfig } : {}),
@@ -200,90 +202,304 @@ export async function reviewLocal(o: LocalReviewOptions): Promise<LocalOutcome> 
 		logger: log,
 	});
 	const problems = await preflight(config, harnesses, { ai: o.ai });
+	if (o.signal?.aborted) return { kind: "cancelled" };
 	if (problems.some((p) => p.level === "error")) return { kind: "blocked", problems };
-	if (problems.length) progress(`${problems.length} setup warning(s): see "Setup" at the end of the report`);
+	if (problems.length) emit(`${problems.length} setup warning(s): see "Setup" at the end of the report`);
 
 	const top = (await git(o.repo, ["rev-parse", "--show-toplevel"]).catch(() => "")).trim();
-	if (!top) throw new Error(`${o.repo} is not inside a git repository`);
-	const dirty = (await git(top, ["status", "--porcelain", "--untracked-files=no"]).catch(() => "")).trim();
-	if (dirty) progress("warning: uncommitted changes are not reviewed (only commits are)");
-	const headLabel = o.head ?? "HEAD";
-	const baseLabel = o.base ?? (await defaultBase(top));
-	let head: string;
+	if (!top) return { kind: "failed", message: `${o.repo} is not inside a git repository` };
+	const realTop = realpathSync(top);
+	if (o.signal?.aborted) return { kind: "cancelled" };
+
+	const headLabel = o.head ?? (scope === "committed" ? "HEAD" : "WIP");
+	let baseLabel: string;
 	let base: string;
+	let parentHead: string;
+	let policyBase: string | undefined;
+	let policyBaseRef: string | undefined;
+	let policyWarning: string | undefined;
+
 	try {
-		head = await localCommit(top, headLabel, "head");
-		base = await localCommit(top, baseLabel, "base");
+		parentHead = await localCommit(realTop, o.head ?? "HEAD", "head");
 	} catch (e: unknown) {
 		return { kind: "failed", message: errorMessage(e) };
 	}
 
-	// the same review running elsewhere would share this one's worktree: one at a time
-	const opened = openRun(join(dirname(config.paths.db), "local-runs"), {
-		// one review whichever path (a symlink, /tmp vs /private/tmp) it was started from
-		path: realpathSync(top),
-		head,
-		base,
-		ai: o.ai,
-		force: !!o.force,
-		settings: reviewSettings(config, harnessesConfig),
-	});
-	if ("busy" in opened) return { kind: "running", pid: opened.busy.pid };
-	const run = opened;
-	runs.set(run.id, run);
+	if (scope === "uncommitted-only") {
+		baseLabel = "HEAD";
+		base = parentHead;
+		// Trusted policy comes from `--base` (strict: fail if bad) or default base branch (stacked-PR precedent)
+		if (o.base) {
+			try {
+				policyBase = await localCommit(realTop, o.base, "policy base");
+				policyBaseRef = o.base;
+			} catch (e: unknown) {
+				return { kind: "failed", message: errorMessage(e) };
+			}
+		} else {
+			const trustedRef = await findDefaultBase(realTop);
+			if (trustedRef) {
+				const trustedSha = await localCommit(realTop, trustedRef, "policy base").catch(() => undefined);
+				if (trustedSha) {
+					policyBase = trustedSha;
+					policyBaseRef = trustedRef;
+				}
+			}
+			if (!policyBase) {
+				policyWarning = "No default base branch resolved; policy was read from HEAD.";
+			}
+		}
+	} else {
+		try {
+			baseLabel = o.base ?? (await defaultBase(realTop));
+			base = await localCommit(realTop, baseLabel, "base");
+		} catch (e: unknown) {
+			return { kind: "failed", message: errorMessage(e) };
+		}
+	}
+
+	if (o.signal?.aborted) return { kind: "cancelled" };
+
+	const realBranch =
+		o.head && o.head !== "HEAD"
+			? o.head
+			: (await git(realTop, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => "")).trim() || headLabel;
+	const workspace = new Workspace(config.paths.mirrors, config.paths.worktrees);
+	const repoId = localRepoId(realTop);
+	let head = parentHead;
+	let headInMirror = false;
+	let skippedUntracked: string[] = [];
+	let includedUntracked: string[] = [];
+	let wipPinned = false;
+	const releaseWipRef = async () => {
+		if (!wipPinned) return;
+		wipPinned = false;
+		await git(workspace.mirrorPath(repoId), ["update-ref", "-d", `refs/bb/local/wip/${head}`]).catch(() => undefined);
+		void workspace.pruneMirror(repoId);
+	};
+
+	const includeUntracked = o.includeUntracked ?? true;
+	const designOn = o.design ?? true;
+
 	try {
-		return await reviewRun(o, config, models, admission, harnesses, problems, {
-			top,
-			head,
-			base,
-			headLabel,
-			baseLabel,
+		if (scope === "committed") {
+			const dirty = (await git(realTop, ["status", "--porcelain", "--untracked-files=normal"]).catch(() => "")).trim();
+			if (dirty) emit("warning: uncommitted changes are not reviewed (only commits are)");
+		} else {
+			emit("snapshotting working tree…");
+			const realSubject =
+				(await git(realTop, ["log", "-1", "--format=%s", parentHead]).catch(() => "")).trim() || "working tree";
+			const snap = await snapshotLocalWorkingTree(workspace, realTop, parentHead, {
+				includeUntracked,
+				subject: `${realSubject} (bumblebee working tree snapshot)`,
+			});
+			skippedUntracked = snap.skippedUntracked;
+			includedUntracked = snap.includedUntracked;
+			if (snap.dirty) {
+				head = snap.sha;
+				headInMirror = true;
+				wipPinned = true;
+			}
+			if (o.signal?.aborted) {
+				await releaseWipRef();
+				return { kind: "cancelled" };
+			}
+			if (!snap.dirty && scope === "uncommitted-only") {
+				const baseCfg = await loadBaseConfig(realTop, policyBase ?? base);
+				if (!baseCfg.config.enabled) return { kind: "disabled" };
+				return {
+					kind: "done",
+					report: emptyLocalReport({
+						repo: repoId,
+						repoPath: realTop,
+						branch: realBranch,
+						scope,
+						headRef: headLabel,
+						headSha: parentHead,
+						baseRef: baseLabel,
+						baseSha: base,
+						problems,
+						skippedUntracked,
+						includedUntracked,
+						...(policyWarning ? { policyWarning } : {}),
+					}),
+				};
+			}
+		}
+
+		// 0-file fast path when `base === head` (still honouring base-branch `enabled: false` policy first)
+		if (head === base) {
+			const baseCfg = await loadBaseConfig(realTop, policyBase ?? base);
+			if (!baseCfg.config.enabled) return { kind: "disabled" };
+			return {
+				kind: "done",
+				report: emptyLocalReport({
+					repo: repoId,
+					repoPath: realTop,
+					branch: realBranch,
+					scope,
+					headRef: headLabel,
+					headSha: head,
+					baseRef: baseLabel,
+					baseSha: base,
+					problems,
+					skippedUntracked,
+					includedUntracked,
+					...(policyWarning ? { policyWarning } : {}),
+				}),
+			};
+		}
+
+		const opened = openRun(
+			config.paths.localRuns,
+			{
+				path: realTop,
+				head,
+				base,
+				ai: o.ai,
+				force: !!o.force,
+				scope,
+				policySha: policyBase ?? base,
+				settings: reviewSettings(config, harnessesConfig, designOn),
+			},
+			Date.now(),
+			{
+				repoPath: realTop,
+				headRef: headLabel,
+				baseRef: baseLabel,
+				headSha: head,
+				...(headInMirror ? { parentSha: parentHead } : {}),
+				...(policyBaseRef ? { policyBaseRef } : {}),
+				scope,
+				ai: o.ai,
+				design: designOn,
+				includeUntracked,
+				force: !!o.force,
+			},
+		);
+		if ("busy" in opened) {
+			await releaseWipRef();
+			return { kind: "running", pid: opened.busy.pid };
+		}
+		const run = opened;
+		// `reviewRun`'s finally calls `releaseLocal()` which owns `refs/bb/local/wip/<head>` from here on
+		wipPinned = false;
+		activeRuns.set(run.id, {
 			run,
+			progress: emit,
+			...(o.onScanProgress ? { scanProgress: o.onScanProgress } : {}),
+			...(o.onSnapshot ? { snapshots: { sink: o.onSnapshot, startedAt: Date.now() } } : {}),
 		});
-	} finally {
-		run.close();
-		runs.delete(run.id);
+		try {
+			const outcome = await reviewRun(o, config, workspace, models, admission, harnesses, problems, {
+				top: realTop,
+				head,
+				base,
+				...(headInMirror ? { parentHead } : {}),
+				headInMirror,
+				...(policyBase ? { policyBase } : {}),
+				...(policyBaseRef ? { policyBaseRef } : {}),
+				branch: realBranch,
+				headLabel,
+				baseLabel,
+				scope,
+				design: designOn,
+				skippedUntracked,
+				includedUntracked,
+				...(policyWarning ? { policyWarning } : {}),
+				run,
+			});
+			if (outcome.kind === "done" && o.historySource && outcome.report.files > 0) {
+				try {
+					const saved = saveReviewReport(config.paths.localHistory, outcome.report, {
+						repoPath: realTop,
+						scope,
+						source: o.historySource,
+					});
+					return { kind: "done", report: saved.report, savedId: saved.id };
+				} catch (e: unknown) {
+					log.warn({ err: errorMessage(e) }, "local review: failed to persist report to local history");
+				}
+			}
+			return outcome;
+		} finally {
+			run.close();
+			activeRuns.delete(run.id);
+			if (headInMirror) void workspace.pruneMirror(repoId);
+		}
+	} catch (e: unknown) {
+		await releaseWipRef();
+		throw e;
 	}
 }
 
 async function reviewRun(
 	o: LocalReviewOptions,
 	config: Config,
+	workspace: Workspace,
 	models: MutableModels,
 	admission: Admission,
 	harnesses: HarnessRunner,
 	problems: Problem[],
-	r: { top: string; head: string; base: string; headLabel: string; baseLabel: string; run: LocalRun },
+	r: {
+		top: string;
+		head: string;
+		base: string;
+		parentHead?: string;
+		headInMirror: boolean;
+		policyBase?: string;
+		policyBaseRef?: string;
+		branch: string;
+		headLabel: string;
+		baseLabel: string;
+		scope: LocalReviewScope;
+		design: boolean;
+		skippedUntracked: string[];
+		includedUntracked: string[];
+		policyWarning?: string;
+		run: LocalRun;
+	},
 ): Promise<LocalOutcome> {
 	const { top, head, base, headLabel, baseLabel, run } = r;
-	boot(config, models, admission, harnesses);
+	boot(config, workspace, models, admission, harnesses);
 	const harness = await openHarness(new MemoryStorage(), models, { tasks: [LocalReviewTask] });
 	harness.resume();
 	const input: LocalInput = {
 		path: top,
 		head,
 		base,
+		...(r.parentHead ? { parentHead: r.parentHead } : {}),
+		headInMirror: r.headInMirror,
+		...(r.policyBase ? { policyBase: r.policyBase } : {}),
+		...(r.policyBaseRef ? { policyBaseRef: r.policyBaseRef } : {}),
+		branch: r.branch,
 		headLabel,
 		baseLabel,
+		scope: r.scope,
 		run: run.id,
 		ai: o.ai,
+		design: r.design,
 		force: !!o.force,
 		wait: !!o.wait,
 		problems,
+		skippedUntracked: r.skippedUntracked,
+		includedUntracked: r.includedUntracked,
+		...(r.policyWarning ? { policyWarning: r.policyWarning } : {}),
 	};
 	const id = await harness.commit(async (tx: Tx) => {
 		const conv = await tx.createConversation({ ownership: { kind: "ownerless" } });
 		return tx.createTask(LocalReviewTask, input, { ownership: { kind: "conversation" }, conversationId: conv.id });
 	}, ctx);
 	let cancelled = false;
-	const onInt = () => {
+	const onAbort = () => {
+		if (cancelled) return;
 		cancelled = true;
-		progress("cancelling…");
+		activeRuns.get(run.id)?.progress("cancelling…");
 		harnesses.shutdown();
 		void harness.abortTask(id, ctx).catch(() => undefined);
 	};
-	process.once("SIGINT", onInt);
-	o.signal?.addEventListener("abort", onInt, { once: true });
+	if (o.signal?.aborted) onAbort();
+	else o.signal?.addEventListener("abort", onAbort, { once: true });
 	try {
 		const settled = await harness.waitForTask(id, ctx);
 		const outcome = settled.state.outcome;
@@ -292,11 +508,10 @@ async function reviewRun(
 		const err = outcome && "error" in outcome ? (outcome.error as { message?: unknown }) : undefined;
 		return { kind: "failed", message: typeof err?.message === "string" ? err.message : (outcome?.status ?? "unknown") };
 	} finally {
-		process.removeListener("SIGINT", onInt);
-		o.signal?.removeEventListener("abort", onInt);
+		o.signal?.removeEventListener("abort", onAbort);
 		harnesses.shutdown();
 		await harness.close(ctx).catch(() => undefined);
-		// whatever happened (done, failed, stopped for a model, Ctrl-C mid-wait): the run's worktree and refs go
+		// whatever happened (done, failed, stopped for a model, cancelled mid-wait): the run's worktree and refs go
 		await releaseLocal(services().workspace, sourceOf(input), head);
 	}
 }
@@ -308,38 +523,31 @@ const sourceOf = (i: LocalInput) => ({
 	base: i.base,
 	headRef: i.headLabel,
 	baseRef: i.baseLabel,
+	...(i.headInMirror ? { headInMirror: true } : {}),
+	...(i.policyBase ? { policyBase: i.policyBase } : {}),
+	...(i.policyBaseRef ? { policyBaseRef: i.policyBaseRef } : {}),
 	run: i.run,
 });
 
-/**
- * What else decides a review's output besides the commits and flags: `harnesses.yml` digest and pipeline settings.
- * A stopped run's work is only picked up under the same ones.
- */
-function reviewSettings(config: Config, harnessesConfig: HarnessesConfig): string {
-	return JSON.stringify({ harnesses: harnessesConfig.digest, pipeline: config.pipeline });
+function reviewSettings(config: Config, harnessesConfig: HarnessesConfig, design: boolean): string {
+	return JSON.stringify({ harnesses: harnessesConfig.digest, pipeline: config.pipeline, design });
 }
 
-/** origin's default branch (`origin/main`), else a local main or master. */
-async function defaultBase(top: string): Promise<string> {
-	const remote = (await git(top, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).catch(() => ""))
-		.trim()
-		.replace(/^refs\/remotes\//, "");
-	if (remote) return remote;
-	for (const b of ["main", "master"])
-		if ((await git(top, ["rev-parse", "--verify", "--quiet", `refs/heads/${b}`]).catch(() => "")).trim()) return b;
-	throw new Error("can't tell the base branch: pass --base <ref>");
-}
-
-/** The services a review needs, without a GitHub App: anything that reaches for GitHub fails loudly. */
-function boot(config: Config, models: MutableModels, admission: Admission, harnesses: HarnessRunner): void {
+function boot(
+	config: Config,
+	workspace: Workspace,
+	models: MutableModels,
+	admission: Admission,
+	harnesses: HarnessRunner,
+): void {
 	setServices({
 		config,
 		log,
 		models,
 		harnesses,
 		admission,
-		geminiBudget: new DailyCallBudget(config.embed.dailyCalls),
-		workspace: new Workspace(config.paths.mirrors, config.paths.worktrees),
+		geminiBudget: geminiBudgetFor(config.embed.dailyCalls),
+		workspace,
 		scanners: scannerSettingsFor(config),
 		github: () => {
 			throw new Error("a local review has no GitHub access");
@@ -349,10 +557,6 @@ function boot(config: Config, models: MutableModels, admission: Admission, harne
 	});
 }
 
-/**
- * Stage outputs memoized in the task (a phase rerun after a wait doesn't pay for finished stages twice), or carried
- * from an earlier run of the same review.
- */
 function memoFor(runtime: AnyRuntime, context: Context, carried?: Readonly<Record<string, string>>): StageMemo {
 	return async <T>(name: string, run: () => Promise<T>, accept?: (cached: T) => boolean): Promise<T> => {
 		const ok = (v: T | undefined): v is T => v !== undefined && (!accept || accept(v));
@@ -367,7 +571,6 @@ function memoFor(runtime: AnyRuntime, context: Context, carried?: Readonly<Recor
 	};
 }
 
-/** Hand what this run finished to the next run of the same review (best effort: a failure just doesn't). */
 async function keepCarry(runtime: AnyRuntime, run: LocalRun, planDigest: string, context: Context): Promise<void> {
 	try {
 		const c = await collect(
@@ -386,17 +589,12 @@ async function keepCarry(runtime: AnyRuntime, run: LocalRun, planDigest: string,
 	}
 }
 
-/** How many times this run already waited for a model (write-once memo markers). */
 async function waitsSoFar(runtime: AnyRuntime, context: Context): Promise<number> {
 	let n = 0;
 	while (await runtime.memo<boolean>(`wait:${n}`, context)) n++;
 	return n;
 }
 
-/**
- * bb.localReview: one phase (prepare → scan → AI stages → verdict). A rate-limited model ends it with a note, or
- * (with `wait`) sleeps until the model is back and reruns the phase; finished stages come back from their memos.
- */
 export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, LocalResult>({
 	name: "bb.localReview",
 	version: 1,
@@ -406,8 +604,8 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 			const s = services();
 			const i = task.input;
 			const waits = await waitsSoFar(runtime, context);
-			// what an earlier run of this same review finished before it stopped (src/local/run.ts)
-			const run = must(runs.get(i.run), "local review run not open");
+			const active = must(activeRuns.get(i.run), "local review run not open");
+			const { run, progress, scanProgress, snapshots } = active;
 			const carried = run.carried;
 			let started: Prepared | undefined;
 			try {
@@ -429,7 +627,6 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 					}),
 				);
 				started = prepared;
-				// the base turned Bumblebee off for this repository: as on GitHub, nothing runs
 				if (!prepared.base.config.enabled) {
 					run.finish();
 					const disabled: LocalResult = { kind: "disabled" };
@@ -451,17 +648,33 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 				const codeUnits = prepared.plan.units.filter((u) => !u.aux).length;
 				const files = readableFiles(prepared.plan.units);
 				const refused = aiOn && prepared.plan.size === "tooLarge" && !i.force;
-				// Overlap security/advisory scanners with Stage 1 AI (Stage 1 doesn't read scanner output; Stage 2 verify awaits scansP).
-				const scansP = scan(prepared, s.scanners, scratchFor(prepared.worktree, "scan"), runtime.signal);
-				// Prevent unhandledRejection if an error fires before `runStages` attaches to `scansP`.
+
+				scanProgress?.({ state: "running" });
+				const scansP = scan(prepared, s.scanners, scratchFor(prepared.worktree, "scan"), runtime.signal).then(
+					(res) => {
+						scanProgress?.({
+							state: "done",
+							totalScanners: res.length,
+							findings: res.reduce((n, x) => n + x.findings.length, 0),
+							failedScanners: res.filter((x) => x.completion !== "ok" && x.completion !== "skipped").length,
+						});
+						return res;
+					},
+					(err: unknown) => {
+						scanProgress?.({ state: "failed" });
+						throw err;
+					},
+				);
 				void scansP.catch(() => undefined);
+
 				if (aiOn && !refused) {
 					const e = estimate(codeUnits, files, slots);
 					progress(`running scanners & AI review (~${e.low}–${e.high} min)…`);
 				} else {
 					progress("running scanners…");
 				}
-				const title = await commitTitle(prepared);
+				// Use the real HEAD commit subject rather than any synthetic WIP commit message
+				const title = await commitTitle(prepared, i.parentHead);
 				const carriedStages =
 					carried && (!carried.planDigest || carried.planDigest === prepared.plan.digest) ? carried.stages : undefined;
 				const stages = () =>
@@ -472,6 +685,7 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 							scans: scansP,
 							pr: { title, body: "" },
 							aiOn,
+							design: i.design,
 							aiOffReason: i.ai ? "AI review disabled in repo config" : "AI review not requested (--no-ai)",
 							forced: i.force,
 							memo: memoFor(runtime, context, carriedStages),
@@ -482,14 +696,12 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 					progress(
 						`picking up where the last run of this review stopped (${Object.keys(carried.subagents).length} finished job(s))…`,
 					);
-				const live = snapshots;
-				// tracked whenever the AI runs, watched or not: the report says where the time went
 				let timings: ProgressTimings | undefined;
 				const r = aiOn
 					? await withProgress(
 							{
-								sink: live?.sink ?? (() => undefined),
-								...(live ? { startedAt: live.startedAt } : { tickMs: 0 }),
+								sink: snapshots?.sink ?? (() => undefined),
+								...(snapshots ? { startedAt: snapshots.startedAt } : { tickMs: 0 }),
 								estimate: estimateSteps(codeUnits, files, slots),
 								onTimings: (t) => {
 									timings = t;
@@ -512,8 +724,63 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 					ledger: {},
 				});
 				const v = await a.settle();
+
+				const untrackedSet = new Set(i.includedUntracked);
+				const blockingFindings = hydrateBlockingFindings(a, scans, r.checks.findings ?? [], untrackedSet);
+				const fix = fixList(a, v.confidence, untrackedSet);
+				const also = alsoOpen(a, v.confidence, untrackedSet);
+				const inline = a.agg.inline.flatMap((g) => g.members.map((m) => localFinding(m, untrackedSet)));
+				const summaryOnly = a.agg.summaryOnly.map((m) => localFinding(m, untrackedSet));
+				const classified = classifyFunnelFindings(
+					a.findings,
+					prepared.base.config.minSeverity,
+					new Set([...blockingFindings, ...fix, ...also].map((x) => x.fp)),
+				);
+				const projectEntry = (e: { finding: Finding; fp: string; note?: string }): LocalFinding => ({
+					...findingToLocal(e.finding, e.fp, untrackedSet),
+					...(e.note ? { note: e.note } : {}),
+				});
+				const worthFindings = classified.review.map(projectEntry);
+				const unchecked = classified.unchecked.map(projectEntry);
+				const refuted = classified.refuted.map(projectEntry);
+
+				// Capture bounded code & diff snippets while mirror is live so persisted history is self-contained
+				await captureFindingContexts(prepared.mirror, prepared.mergeBase, prepared.headSha, [
+					...blockingFindings,
+					...fix,
+					...worthFindings,
+					...also,
+					...unchecked,
+					...refuted,
+				]).catch(() => undefined);
+
+				// Flag if the diff itself touches policy or ignore files
+				const touchedPolicy = await changedPathsOf(prepared.mirror, prepared.mergeBase, prepared.headSha)
+					.then((paths) =>
+						paths.filter(
+							(p) =>
+								p.startsWith(".bumblebee/") ||
+								p === ".gitignore" ||
+								p.endsWith("/.gitignore") ||
+								p === ".gitleaksignore",
+						),
+					)
+					.catch(() => []);
+				const policyWarning = [
+					i.policyWarning,
+					touchedPolicy.length > 0
+						? `Diff touches policy/ignore files (${touchedPolicy.slice(0, 5).join(", ")}). Base-branch policy was applied.`
+						: undefined,
+				]
+					.filter(Boolean)
+					.join(" ");
+
 				const report: LocalReport = {
+					schemaVersion: 1,
 					repo: prepared.repo,
+					repoPath: i.path,
+					branch: i.branch,
+					scope: i.scope,
 					head: { ref: i.headLabel, sha: prepared.headSha },
 					base: { ref: i.baseLabel, sha: prepared.baseSha },
 					mergeBase: prepared.mergeBase,
@@ -532,10 +799,13 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 						findings: x.findings.length,
 						...(x.detail ? { detail: redactSecrets(x.detail).slice(0, 300) } : {}),
 					})),
-					fix: fixList(a, v.confidence),
-					alsoOpen: alsoOpen(a, v.confidence),
-					inline: a.agg.inline.flatMap((g) => g.members.map(localFinding)),
-					summaryOnly: a.agg.summaryOnly.map(localFinding),
+					blockingFindings,
+					fix,
+					...(worthFindings.length ? { worthFindings } : {}),
+					alsoOpen: also,
+					...(unchecked.length || refuted.length ? { funnelFindings: { unchecked, refuted } } : {}),
+					inline,
+					summaryOnly,
 					funnel: v.funnel,
 					confidence: {
 						band: v.confidence.band,
@@ -560,6 +830,9 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 					gaps: r.coverage.gaps.map((g) => ({ stage: g.stage, paths: [...g.paths], reason: g.reason })),
 					configErrors: prepared.base.configErrors,
 					problems: i.problems,
+					...(i.skippedUntracked.length ? { skippedUntracked: i.skippedUntracked } : {}),
+					...(i.includedUntracked.length ? { includedUntracked: i.includedUntracked } : {}),
+					...(policyWarning ? { policyWarning } : {}),
 					...(timings || verified
 						? {
 								measured: {
@@ -580,14 +853,10 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 							}
 						: {}),
 				};
-				// a plain JSON value (it's the task's stored result), with anything credential-shaped redacted: model
-				// output and quotes can repeat a secret from the diff
 				const result = deepRedact(JSON.parse(JSON.stringify({ kind: "done", report }))) as LocalResult;
 				await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result } }), context);
 				run.finish();
 			} catch (e: unknown) {
-				// a run that ends here (cancelled, failed, stopped for a model) keeps what it finished for the next one;
-				// one that waits for a model reruns this phase and gets it back from its own memos
 				const keep = () => (started ? keepCarry(runtime, run, started.plan.digest, context) : Promise.resolve());
 				if (runtime.signal.aborted) {
 					await keep();
@@ -595,7 +864,6 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 				}
 				if (!(e instanceof RetryLater)) {
 					await keep();
-					// an ordinary failure ends the task with its message (the CLI prints it), not as a durable fault
 					const message = redactSecrets(errorMessage(e)).slice(0, 2000);
 					await runtime.commit(
 						() => ({ status: "terminal", outcome: { status: "failed", error: { message } } }),
@@ -605,7 +873,6 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 				}
 				const d = decideUnavailable(e, { policy: i.wait ? "wait" : "fail", retries: waits, timeZone: "local" });
 				if (d.kind === "wait") {
-					// a Ctrl-C during the wait ends the run with no phase running: keep the finished work now
 					await keep();
 					progress(`${d.note}; waiting (until ${clockTime(d.until, { timeZone: "local" })}, Ctrl-C to stop)…`);
 					await runtime.memo(`wait:${waits}`, true, context);
@@ -624,13 +891,101 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 		runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted", reason: "cancelled" } }), context),
 });
 
-/** The newest commit's subject stands in for a PR title (the reviewers read it as the author's stated intent). */
-async function commitTitle(p: Prepared): Promise<string> {
-	return (await git(p.mirror, ["log", "-1", "--format=%s", p.headSha]).catch(() => "")).trim();
+function emptyLocalReport(o: {
+	repo: string;
+	repoPath: string;
+	branch: string;
+	scope: LocalReviewScope;
+	headRef: string;
+	headSha: string;
+	baseRef: string;
+	baseSha: string;
+	problems: Problem[];
+	skippedUntracked: string[];
+	includedUntracked: string[];
+	policyWarning?: string;
+}): LocalReport {
+	return {
+		schemaVersion: 1,
+		repo: o.repo,
+		repoPath: o.repoPath,
+		branch: o.branch,
+		scope: o.scope,
+		head: { ref: o.headRef, sha: o.headSha },
+		base: { ref: o.baseRef, sha: o.baseSha },
+		mergeBase: o.baseSha,
+		files: 0,
+		plan: { units: 0, lines: 0, size: "normal", skipped: [] },
+		gate: { conclusion: "success", reasons: [], blocking: [], incomplete: [], waived: [] },
+		scans: [],
+		blockingFindings: [],
+		fix: [],
+		alsoOpen: [],
+		inline: [],
+		summaryOnly: [],
+		funnel: null,
+		confidence: { band: 5, headline: "Nothing to review", reason: "No changed files in scope.", counted: 0 },
+		humanTriggers: [],
+		aiCoverage: { full: true, reasons: [] },
+		ai: { status: "skipped", detail: "no changed files", models: [], tokens: 0, usd: 0 },
+		design: { status: "skipped", detail: "no changed files" },
+		gaps: [],
+		configErrors: [],
+		problems: o.problems,
+		...(o.skippedUntracked.length ? { skippedUntracked: o.skippedUntracked } : {}),
+		...(o.includedUntracked.length ? { includedUntracked: o.includedUntracked } : {}),
+		...(o.policyWarning ? { policyWarning: o.policyWarning } : {}),
+	};
 }
 
-/** What Merge Confidence counts, most severe first, without the gate's blocking findings (listed on their own). */
-function fixList(a: Assessment, c: ConfidenceResult): LocalFinding[] {
+/** The newest real commit's subject stands in for a PR title (never a synthetic WIP commit subject). */
+async function commitTitle(p: Prepared, parentHead?: string): Promise<string> {
+	const sha = parentHead ?? p.headSha;
+	return (await git(p.mirror, ["log", "-1", "--format=%s", sha]).catch(() => "")).trim();
+}
+
+/** Hydrate `blockingFindings` 1:1 with `computeGate()`'s raw source (`scans` + deterministic blocking checks). */
+function hydrateBlockingFindings(
+	a: Assessment,
+	scans: readonly ScanResult[],
+	checkFindings: readonly Finding[],
+	untracked: ReadonlySet<string>,
+): LocalFinding[] {
+	const rawByFp = new Map<string, Finding>();
+	for (const s of scans) {
+		for (const f of s.findings) {
+			if (isDeterministic(f) && f.blocking) rawByFp.set(fingerprint(f), f);
+		}
+	}
+	for (const f of checkFindings) {
+		if (f.origin.kind === "check" && isDeterministic(f) && f.blocking) rawByFp.set(fingerprint(f), f);
+	}
+	const aggByFp = new Map<string, Placed>();
+	for (const p of a.agg.all) aggByFp.set(p.fp, p);
+
+	return a.gate.blocking.map((b) => {
+		const raw = rawByFp.get(b.fp);
+		if (raw) return findingToLocal(raw, b.fp, untracked);
+		const placed = aggByFp.get(b.fp);
+		if (placed) return localFinding(placed, untracked);
+		return {
+			fp: b.fp,
+			path: b.path,
+			line: 1,
+			endLine: 1,
+			severity: "critical",
+			title: b.title,
+			body: `Blocking finding reported by \`${b.tool}\`.`,
+			source: b.tool,
+			blocking: true,
+			verified: true,
+			deterministic: true,
+			...(untracked.has(b.path) ? { untracked: true } : {}),
+		};
+	});
+}
+
+function fixList(a: Assessment, c: ConfidenceResult, untracked: ReadonlySet<string>): LocalFinding[] {
 	const counted = new Set(c.counted.filter((x) => x.weight > 0).map((x) => x.fp));
 	const blocking = new Set(a.gate.blocking.map((b) => b.fp));
 	return a.agg.all
@@ -642,22 +997,20 @@ function fixList(a: Assessment, c: ConfidenceResult): LocalFinding[] {
 				x.finding.path.localeCompare(y.finding.path) ||
 				x.finding.startLine - y.finding.startLine,
 		)
-		.map(localFinding);
+		.map((p) => localFinding(p, untracked));
 }
 
-/** Findings placed to be shown (inline or in the summary) that Merge Confidence doesn't count: lows. */
-function alsoOpen(a: Assessment, c: ConfidenceResult): LocalFinding[] {
+function alsoOpen(a: Assessment, c: ConfidenceResult, untracked: ReadonlySet<string>): LocalFinding[] {
 	const counted = new Set(c.counted.map((x) => x.fp));
 	const blocking = new Set(a.gate.blocking.map((b) => b.fp));
 	return [...a.agg.inline.flatMap((g) => g.members), ...a.agg.summaryOnly]
 		.filter((p) => !counted.has(p.fp) && !blocking.has(p.fp))
-		.map(localFinding);
+		.map((p) => localFinding(p, untracked));
 }
 
-function localFinding(x: Placed): LocalFinding {
-	const f = x.finding;
+function findingToLocal(f: Finding, fp: string, untracked: ReadonlySet<string>): LocalFinding {
 	return {
-		fp: x.fp || fingerprint(f),
+		fp,
 		path: f.path,
 		line: f.startLine,
 		endLine: f.endLine,
@@ -669,5 +1022,11 @@ function localFinding(x: Placed): LocalFinding {
 		verified: f.meta?.verify === "confirmed",
 		...(isDeterministic(f) ? { deterministic: true } : {}),
 		...(f.suggestion ? { suggestion: f.suggestion } : {}),
+		...(f.side ? { side: f.side } : {}),
+		...(untracked.has(f.path) ? { untracked: true } : {}),
 	};
+}
+
+function localFinding(x: Placed, untracked: ReadonlySet<string>): LocalFinding {
+	return findingToLocal(x.finding, x.fp || fingerprint(x.finding), untracked);
 }

@@ -12,11 +12,12 @@
  */
 import type { Context } from "@earendil-works/chord/context";
 import { PIPELINE_DEFAULTS } from "../config/constants.ts";
+import { clockTime } from "../core/time.ts";
 import { RetryLater } from "../models/admission.ts";
 import { services } from "../runtime.ts";
 import type { AnyRuntime } from "./util.ts";
 
-export { RetryLater };
+export { clockTime, RetryLater };
 
 export type UnavailablePolicy = "wait" | "fail";
 
@@ -35,17 +36,6 @@ export const MAX_MODEL_RETRIES = PIPELINE_DEFAULTS.modelRetries;
  */
 export function retryFloorMs(retries: number): number {
 	return 5 * 60_000 * 2 ** Math.max(0, retries);
-}
-
-/** Clock time for people: `14:30 UTC` (server) or the local `14:30` (CLI), with the date when it isn't today. */
-export function clockTime(at: number, opts: { timeZone?: "UTC" | "local"; now?: number } = {}): string {
-	const local = opts.timeZone === "local";
-	const tz = local ? undefined : "UTC";
-	const d = new Date(at);
-	const today = new Date(opts.now ?? Date.now());
-	const day = (x: Date) => x.toLocaleDateString("en-CA", tz ? { timeZone: tz } : {});
-	const time = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", ...(tz ? { timeZone: tz } : {}) });
-	return `${day(d) === day(today) ? "" : `${day(d)} `}${time}${local ? "" : " UTC"}`;
 }
 
 /** "claude-code/claude-opus-5-5 is rate-limited until 14:30 UTC" (or "…; retrying after ~14:30 UTC" for a guess). */

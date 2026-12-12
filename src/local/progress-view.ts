@@ -3,12 +3,12 @@
  * and `terminalStatus` keeps it as a live line at the bottom of a TTY (or prints it now and then to a pipe or file,
  * where a live line would only make noise).
  */
-import { clockTime } from "../durable/unavailable.ts";
+import { clockTime } from "../core/time.ts";
 import type { ProgressSnapshot, StageName, StageView, StepNo } from "../review/progress.ts";
 import { STEP_OF } from "../review/progress.ts";
 
 const STEP: Record<StepNo, string> = { 1: "finding issues", 2: "checking them", 3: "merging" };
-const LABEL: Record<StageName, string> = {
+export const STAGE_LABELS: Record<StageName, string> = {
 	precision: "precision",
 	checks: "checks",
 	design: "design",
@@ -20,13 +20,20 @@ const LABEL: Record<StageName, string> = {
 };
 
 const minutes = (ms: number) => Math.max(0, Math.round(ms / 60_000));
+
+/** Human ETA range shared by CLI `progressLine` and TUI `LiveView`. */
+export function formatEta(eta: NonNullable<ProgressSnapshot["eta"]>): string {
+	const lo = minutes(eta.lowMs);
+	const hi = Math.max(lo, minutes(eta.highMs));
+	return hi <= 1 ? "almost done" : lo === hi ? `~${hi}m left` : `~${lo}–${hi}m left`;
+}
 const clock = (ms: number) => {
 	const m = Math.floor(ms / 60_000);
 	return m >= 60 ? `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m` : `${m}m`;
 };
 
 function stagePart(s: StageView): string {
-	const name = LABEL[s.name];
+	const name = STAGE_LABELS[s.name];
 	if (s.state === "cached") return `${name} ✓ (stored)`;
 	const failed = s.failed ? `, ${s.failed} failed` : "";
 	if (s.state === "done") {
@@ -62,9 +69,7 @@ export function progressLine(s: ProgressSnapshot, o: { timeZone?: "UTC" | "local
 	if (s.wait)
 		facts.push(`paused: ${s.wait.why}, back ~${clockTime(s.wait.until, { timeZone: o.timeZone ?? "local" })}`);
 	else if (s.eta) {
-		const lo = minutes(s.eta.lowMs);
-		const hi = Math.max(lo, minutes(s.eta.highMs));
-		facts.push(hi <= 1 ? "almost done" : lo === hi ? `~${hi}m left` : `~${lo}–${hi}m left`);
+		facts.push(formatEta(s.eta));
 	}
 	if (facts.length) parts.push(facts.join(" · "));
 	const line = parts.join(" │ ");

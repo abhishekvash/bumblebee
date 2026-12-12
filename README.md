@@ -146,11 +146,18 @@ confidence:
 | `@bumblebee atlas [query]` | Read | Lists Atlas features for the repo or shows a single-repo feature slice (when `BB_ATLAS_ENABLED=1`). |
 | Reply in a Bumblebee thread | Any | Answers follow-up questions; marking an AI finding as a false positive suppresses it for the PR. |
 
-### Operator CLI (`node src/cli.ts`)
+### Operator CLI & Interactive TUI (`bumblebee` / `node src/cli.ts`)
+
+Install the global `bumblebee` command from your main Bumblebee checkout (symlinks `bin/bumblebee.mjs` into `~/.local/bin/bumblebee` and validates Node ≥ 24):
+
+```sh
+pnpm install && pnpm build:vendor && pnpm run install:bin
+```
 
 | Command | Purpose |
 |---|---|
-| `review [--base <ref>] [--head <ref>] [--no-ai] [--force] [--wait] [--format text\|md\|json] [--out <file>]` | Reviews a local branch's commits with the full pipeline (scanners, AI funnel, gate, Merge Confidence) and prints the report. Nothing GitHub-related runs. See [Reviewing a branch locally](#reviewing-a-branch-locally). |
+| `bumblebee` (in TTY) / `bumblebee tui [--repo <dir>]` | Opens the interactive TUI cockpit (launch/resume reviews on committed or uncommitted work, watch the live 3-step funnel, keep/drop findings with code context & notes, and export an agent-ready Markdown fix-spec). |
+| `review [--base <ref>] [--head <ref>] [--working-tree\|--only-uncommitted\|--committed] [--no-ai] [--no-design] [--no-untracked] [--no-history] [--force] [--wait] [--agent] [--format text\|md\|json] [--out <file>]` | Reviews a local branch or working tree with the full pipeline (scanners, AI funnel, gate, Merge Confidence). Pass `--agent` for the headless closed-loop agent contract (see [`docs/agent-loop.md`](docs/agent-loop.md)). |
 | `index [path] [--ref <ref>]` | Pre-warms the incremental Gemini Embedding 2 codebase snapshot for Design Review. |
 | `status` | Prints harness readiness (`harnesses.yml`), role routing, `GEMINI_API_KEY` status, OSV DB readiness, Sentry state, and active tasks (works locally without a server too). |
 | `refresh-osv` | Refreshes the `/data/osv-db` offline vulnerability database (~260 MB). With no server running, refreshes the local one. |
@@ -193,6 +200,8 @@ pnpm check && pnpm test
 | `pnpm check` | Typecheck (`tsc --noEmit`), lint (`oxlint --type-aware`), and format check (`oxfmt --check`). |
 | `pnpm format` | Format `src/`, `spikes/`, and `tests/` with `oxfmt`. |
 | `pnpm test` | Run unit & integration tests (`node --test "tests/**/*.test.ts"`). |
+| `pnpm tui` | Launch the interactive Bumblebee TUI on the current repo. |
+| `pnpm run install:bin` | Symlink `bin/bumblebee.mjs` into `~/.local/bin/bumblebee` so `bumblebee` works from any repo. |
 | `pnpm build:vendor` | Compile vendored `vendor/pi-claude-code` provider. |
 | `pnpm start` | Start the Bumblebee server locally (with Sentry instrumentation preload). |
 | `pnpm spike:durable` | Run the `pi-durable` crash-semantics verification canary. |
@@ -207,9 +216,9 @@ node src/cli.ts review --no-ai              # scanners, deterministic checks and
 node src/cli.ts review --base main --head feat --format md --out review.md
 ```
 
-- **Committed work only.** Commits are fetched into a mirror of Bumblebee's own; uncommitted changes are not reviewed (you get a warning). `--base`/`--head` take any commit (`main`, `origin/main`, `HEAD~3`, a sha) that is on a branch.
-- **Policy comes from the base**, as on GitHub: `.bumblebee/`, `CODEOWNERS` and scanner configs are read from `--base`, so a branch can't loosen its own review. A base with `enabled: false` turns the local review off too.
-- **State** lives in `~/.local/share/bumblebee` (or `$XDG_DATA_HOME/bumblebee`, or `BB_DATA_DIR`): logins, the OSV database, mirrors and caches. Each run starts fresh (always a full review) and removes its worktree when it ends. The report is redacted like PR comments are.
+- **Uncommitted & committed work.** Plain `review` reviews committed work (`--base`/`--head`); pass `--working-tree` (`base..WIP`) or `--only-uncommitted` (`HEAD..WIP`) — or launch the TUI / `--agent` — to snapshot staged, unstaged, and guarded untracked changes directly into Bumblebee's bare mirror without touching your repo or `.git`.
+- **Policy comes from the base**, as on GitHub: `.bumblebee/`, `CODEOWNERS` and scanner configs are read from `--base` (or the default base branch in `--only-uncommitted`), so a branch can't loosen its own review. A base with `enabled: false` turns the local review off too.
+- **State & history** live in `~/.local/share/bumblebee` (or `$XDG_DATA_HOME/bumblebee`, or `BB_DATA_DIR`): logins, the OSV database, mirrors, resumable checkpoints (`local-runs/`), persisted review history & triage decisions (`local-history/`), and exported agent fix-specs (`exports/`). Pass `--no-history` to skip saving. The report is redacted like PR comments are.
 - **Setup.** The report's "Setup" section lists what's missing. Security scanners (`betterleaks`, `opengrep`, `osv-scanner`) go on PATH or in the checkout's `.tools/`; a missing one fails the gate closed. Run `node src/cli.ts refresh-osv` for the OSV database. Models: see [Vendor modes](#vendor-modes); keep keys and modes in a gitignored `.env.local` and run `node --env-file=.env.local src/cli.ts review`. AI mode refuses to start without an Opus provider.
 - **Cost and waits.** The AI review uses real model quota (the estimate is printed first). A rate-limited model stops the run with the time it's back; `--wait` waits for it instead. A per-minute rate limit (OpenAI's tokens-per-minute cap) is only a short pause: OCR resumes its session. Ctrl-C cancels cleanly. A run that stops (rate limit, failure, Ctrl-C) keeps what it finished, and running the same review again (same commits and flags) picks it up.
 - **Progress.** While the AI stages run, a live line on stderr shows the step (finding issues, checking them, merging), each stage's count (hunters 3/8, OCR 76/120 files, verifier batches), unverified candidate counts, spend so far, the file being read and a self-correcting ETA range, or the pause and when it ends. Piped to a file, it prints a line per step and once a minute instead.
@@ -245,3 +254,4 @@ vendor/       Vendored pi-claude-code provider
 - [`docs/scanners.md`](docs/scanners.md) — Scanner versions, fail-closed blocking policy, OSV DB refresh, and waivers.
 - [`docs/checks.md`](docs/checks.md) — Writing custom `.bumblebee/checks/*.md` rules (LLM and `ast-grep`).
 - [`docs/atlas.md`](docs/atlas.md) — Atlas living product map, laptop bootstrap, network ingress, and MCP client setup.
+- [`docs/agent-loop.md`](docs/agent-loop.md) — Headless closed-loop agent review (`bumblebee review --agent`), exit codes, and reusable agent skill.

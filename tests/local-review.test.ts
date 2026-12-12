@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -535,6 +535,102 @@ describe("local review", () => {
 			for (const k of keys)
 				if (kept[k] === undefined) delete process.env[k];
 				else process.env[k] = kept[k];
+		}
+	});
+
+	it("snapshots uncommitted changes safely (ignores, secret/binary/nested guards, deterministic SHA, trusted base policy)", async () => {
+		const wipRepo = join(root, "wip-repo");
+		mkdirSync(wipRepo, { recursive: true });
+		const wgit = (...args: string[]) =>
+			execFileSync("git", ["-C", wipRepo, ...args], {
+				encoding: "utf8",
+				env: {
+					...process.env,
+					GIT_AUTHOR_NAME: "T",
+					GIT_AUTHOR_EMAIL: "t@example.com",
+					GIT_COMMITTER_NAME: "T",
+					GIT_COMMITTER_EMAIL: "t@example.com",
+				},
+			});
+		wgit("init", "-q", "-b", "main");
+		mkdirSync(join(wipRepo, "src"), { recursive: true });
+		writeFileSync(join(wipRepo, ".gitignore"), "ignored.log\n");
+		writeFileSync(join(wipRepo, "src", "base.ts"), "export const a = 1;\n");
+		writeFileSync(join(wipRepo, "src", "remove.ts"), "export const old = 0;\n");
+		wgit("add", ".");
+		wgit("commit", "-q", "-m", "initial");
+
+		// Commit `enabled: false` on a feature branch: uncommitted-only MUST still read trusted policy from `main`
+		wgit("checkout", "-q", "-b", "feat-wip");
+		mkdirSync(join(wipRepo, ".bumblebee"), { recursive: true });
+		writeFileSync(join(wipRepo, ".bumblebee", "config.yml"), "enabled: false\n");
+		writeFileSync(join(wipRepo, "src", "committed.ts"), "export const c = 2;\n");
+		wgit("add", ".");
+		wgit("commit", "-q", "-m", "feature commit");
+
+		// Add local info/exclude
+		writeFileSync(join(wipRepo, ".git", "info", "exclude"), "local-excluded.txt\n");
+
+		// Dirty working tree: tracked modification, deletion, valid untracked, ignored, excluded, secret-named, binary, nested repo, symlink
+		writeFileSync(join(wipRepo, "src", "base.ts"), "export const a = 42;\n");
+		rmSync(join(wipRepo, "src", "remove.ts"));
+		writeFileSync(join(wipRepo, "src", "untracked.ts"), "export const u = 99;\n");
+		writeFileSync(join(wipRepo, "ignored.log"), "should stay ignored\n");
+		writeFileSync(join(wipRepo, "local-excluded.txt"), "should stay excluded\n");
+		writeFileSync(join(wipRepo, ".env.local"), "SECRET=supersecret\n");
+		writeFileSync(join(wipRepo, "blob.bin"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+		const nested = join(wipRepo, "nested-sub");
+		mkdirSync(nested, { recursive: true });
+		execFileSync("git", ["-C", nested, "init", "-q"], { stdio: "ignore" });
+		writeFileSync(join(nested, "inner.txt"), "nested\n");
+		symlinkSync("/etc/hosts", join(wipRepo, "sym-link"));
+
+		const statusBefore = wgit("status", "--porcelain=v1", "--untracked-files=normal");
+
+		// Reject explicit --head with WIP scope
+		const badHead = await reviewLocal({ repo: wipRepo, base: "main", head: "main", scope: "working-tree", ai: false });
+		assert.equal(badHead.kind, "failed");
+
+		// 1. Branch + WIP (`base..WIP`)
+		const out1 = await reviewLocal({ repo: wipRepo, base: "main", scope: "working-tree", ai: false });
+		assert.equal(out1.kind, "done", JSON.stringify(out1));
+		if (out1.kind !== "done") return;
+		const r1 = out1.report;
+		assert.equal(r1.scope, "working-tree");
+		assert.ok(r1.includedUntracked?.includes("src/untracked.ts"), JSON.stringify(r1.includedUntracked));
+		assert.ok(!r1.includedUntracked?.includes("ignored.log"));
+		assert.ok(!r1.includedUntracked?.includes("local-excluded.txt"));
+		assert.ok(!r1.includedUntracked?.includes(".env.local"));
+		assert.ok(!r1.includedUntracked?.includes("blob.bin"));
+		assert.ok(
+			r1.skippedUntracked?.some((s) => s.includes(".env.local")),
+			JSON.stringify(r1.skippedUntracked),
+		);
+		assert.ok(
+			r1.skippedUntracked?.some((s) => s.includes("blob.bin")),
+			JSON.stringify(r1.skippedUntracked),
+		);
+		assert.ok(
+			r1.skippedUntracked?.some((s) => s.includes("nested-sub")),
+			JSON.stringify(r1.skippedUntracked),
+		);
+		assert.equal(r1.blockingFindings?.length ?? 0, r1.gate.blocking.length);
+
+		// Target repo git status must be 100% untouched
+		const statusAfter = wgit("status", "--porcelain=v1", "--untracked-files=normal");
+		assert.equal(statusAfter, statusBefore);
+
+		// Repeated snapshot on identical working tree yields the exact same deterministic headSha
+		const out2 = await reviewLocal({ repo: wipRepo, base: "main", scope: "working-tree", ai: false });
+		assert.equal(out2.kind, "done");
+		if (out2.kind === "done") assert.equal(out2.report.head.sha, r1.head.sha);
+
+		// 2. Uncommitted-only (`HEAD..WIP`) still reads trusted policy from `main` (so NOT disabled by feat-wip's enabled: false!)
+		const uncomm = await reviewLocal({ repo: wipRepo, scope: "uncommitted-only", ai: false });
+		assert.equal(uncomm.kind, "done", `expected done (policy from main), got ${JSON.stringify(uncomm)}`);
+		if (uncomm.kind === "done") {
+			assert.equal(uncomm.report.scope, "uncommitted-only");
+			assert.ok(uncomm.report.files >= 3, `expected modified+deleted+untracked files, got ${uncomm.report.files}`);
 		}
 	});
 });

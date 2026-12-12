@@ -1,21 +1,24 @@
 /**
- * What a local review needs that isn't there, found before anything runs:
- * scanner binaries, the offline OSV database, active harnesses from `harnesses.yml` (`agy`, `pi-claude-code`), and
- * `GEMINI_API_KEY` for Design Review's embeddings & decisions.
- *
- *   error: the review can't do what was asked (AI review with an unready core harness): it doesn't start;
- *   warn:  it runs, but part of it is missing; the report says so (a missing security scanner fails the gate closed).
+ * Local setup inspection, preflight checks, structured status, and local OSV DB refresh.
+ * Single owner for CLI `status` / `refresh-osv`, `reviewLocal()` preflight, and TUI health views.
  */
-import { type Config, hostProcessEnv } from "../config/env.ts";
+import { join } from "node:path";
+import { type Config, hostProcessEnv, loadLocalConfig } from "../config/env.ts";
 import { findBin } from "../core/bin.ts";
 import { stage1Roles } from "../harnesses/config.ts";
+import { createHarnessRuntime } from "../harnesses/registry.ts";
 import type { HarnessRunner } from "../harnesses/runner.ts";
-import type { RoleName } from "../harnesses/types.ts";
-import { osvDbStatus } from "../scanners/registry.ts";
+import type { HarnessKind, RoleName } from "../harnesses/types.ts";
+import { createBumblebeeModels } from "../models/index.ts";
+import { ROOT } from "../runtime.ts";
+import { refreshOsvDb } from "../scanners/osv.ts";
+import { binResolver, osvDbStatus } from "../scanners/registry.ts";
+import type { Problem } from "./types.ts";
 
 export { findBin };
+export type { Problem };
 
-export type Problem = { level: "error" | "warn"; what: string; fix: string };
+type OsvDbStatus = ReturnType<typeof osvDbStatus>;
 
 const SECURITY_SCANNERS = ["betterleaks", "opengrep", "osv-scanner"] as const;
 const NON_STAGE1_CORE_ROLES: readonly RoleName[] = ["verify", "consolidate"];
@@ -28,33 +31,67 @@ const NON_STAGE1_LOCAL_ROLES: readonly RoleName[] = [
 	"consolidate",
 ];
 
-export async function preflight(config: Config, harnesses: HarnessRunner, o: { ai: boolean }): Promise<Problem[]> {
+export type LocalStatusReport = {
+	mode: "local";
+	installRoot: string;
+	toolsDir?: string;
+	harnessesConfig: string;
+	scanners: { name: (typeof SECURITY_SCANNERS)[number]; found: boolean }[];
+	harnesses: {
+		kind: HarnessKind;
+		pool: string;
+		concurrency: number;
+		ready: boolean;
+		detail?: string;
+		fix?: string;
+	}[];
+	roles: Record<
+		string,
+		{
+			harness: HarnessKind;
+			model?: string;
+			effort: string;
+			stage1?: boolean;
+		}
+	>;
+	keys: { gemini: boolean };
+	osvDb: OsvDbStatus;
+	problems: Problem[];
+};
+
+/** Single unified local readiness evaluator shared by `preflight()` and `localStatus()`. */
+async function evaluateLocalReadiness(config: Config, harnesses: HarnessRunner, o: { ai: boolean }) {
 	const problems: Problem[] = [];
 	const tools = config.toolsDir;
 	const searchPath = hostProcessEnv().sanitizedPath;
-	for (const name of SECURITY_SCANNERS)
-		if (!findBin(name, tools, searchPath))
+	const scanners = SECURITY_SCANNERS.map((name) => {
+		const found = Boolean(findBin(name, tools, searchPath));
+		if (!found) {
 			problems.push({
 				level: "warn",
 				what: `security scanner \`${name}\` not found: the merge gate fails closed (scanner incomplete)`,
-				fix: "install it on PATH, or put it in the checkout's .tools/ (or BB_TOOLS_DIR)",
+				fix: `install \`${name}\` on PATH, or place it in Bumblebee's .tools/ (or set BB_TOOLS_DIR)`,
 			});
-	const osv = osvDbStatus(config.paths.osvDb);
-	if (!osv.ready || osv.stale)
+		}
+		return { name, found };
+	});
+	const osvDb = osvDbStatus(config.paths.osvDb);
+	if (!osvDb.ready || osvDb.stale) {
 		problems.push({
 			level: "warn",
-			what: osv.ready
-				? `the offline OSV database is ${osv.ageHours}h old: a lockfile change fails the gate`
+			what: osvDb.ready
+				? `the offline OSV database is ${osvDb.ageHours}h old: a lockfile change fails the gate`
 				: "the offline OSV database is missing: a lockfile change fails the gate",
-			fix: "run `node src/cli.ts refresh-osv` (~260 MB)",
+			fix: "run `bumblebee refresh-osv` (~260 MB)",
 		});
-	if (!o.ai) return problems;
+	}
+	if (!o.ai) return { scanners, osvDb, readiness: [], problems };
 
 	const activeStage1 = stage1Roles(harnesses.config);
 	const coreSet = new Set<RoleName>([...activeStage1, ...NON_STAGE1_CORE_ROLES]);
 	const localRoles: RoleName[] = [...new Set<RoleName>([...activeStage1, ...NON_STAGE1_LOCAL_ROLES])];
-	const checks = await harnesses.checkReadiness(localRoles);
-	for (const c of checks) {
+	const readiness = await harnesses.checkReadiness(localRoles);
+	for (const c of readiness) {
 		if (c.status.ok) continue;
 		const isCore = c.roles.some((r) => coreSet.has(r));
 		problems.push({
@@ -71,5 +108,59 @@ export async function preflight(config: Config, harnesses: HarnessRunner, o: { a
 			fix: "set GEMINI_API_KEY (or GOOGLE_API_KEY)",
 		});
 	}
+	return { scanners, osvDb, readiness, problems };
+}
+
+export async function preflight(config: Config, harnesses: HarnessRunner, o: { ai: boolean }): Promise<Problem[]> {
+	const { problems } = await evaluateLocalReadiness(config, harnesses, o);
 	return problems;
+}
+
+/** Single shared local readiness inspection for CLI `status` and TUI setup health. */
+export async function localStatus(config: Config = loadLocalConfig()): Promise<LocalStatusReport> {
+	const { harnessesConfig, harnesses } = createHarnessRuntime({
+		config,
+		models: () => createBumblebeeModels(config),
+	});
+	const { scanners, osvDb, readiness, problems } = await evaluateLocalReadiness(config, harnesses, { ai: true });
+
+	return {
+		mode: "local",
+		installRoot: ROOT,
+		...(config.toolsDir ? { toolsDir: config.toolsDir } : {}),
+		harnessesConfig: harnessesConfig.sourcePath ?? "defaults",
+		scanners,
+		harnesses: readiness.map((r) => ({
+			kind: r.harness,
+			pool: harnessesConfig.harnesses[r.harness].pool,
+			concurrency: harnessesConfig.harnesses[r.harness].concurrency,
+			ready: r.status.ok,
+			...(r.status.ok ? {} : { detail: r.status.what, fix: r.status.fix }),
+		})),
+		roles: Object.fromEntries(
+			Object.entries(harnessesConfig.roles).map(([role, cfg]) => [
+				role,
+				{
+					harness: cfg.harness,
+					...(cfg.model ? { model: cfg.model } : {}),
+					effort: cfg.effort,
+					...(cfg.stage1 ? { stage1: true } : {}),
+				},
+			]),
+		),
+		keys: {
+			gemini: Boolean(config.embed.apiKey),
+		},
+		osvDb,
+		problems,
+	};
+}
+
+/** Refresh the local offline OSV database (`~/.local/share/bumblebee/osv-db`). */
+export async function refreshLocalOsvDb(config: Config = loadLocalConfig()): Promise<{ ok: boolean; detail: string }> {
+	return refreshOsvDb(
+		binResolver(config.toolsDir)("osv-scanner"),
+		config.paths.osvDb,
+		join(ROOT, "rules", "osv-probe"),
+	);
 }
