@@ -6,7 +6,7 @@
 import { type Component, isKeyRelease, matchesKey, ScrollView, VStack, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { ReviewHistoryEntry } from "../../local/history.ts";
 import type { LocalStatusReport } from "../../local/preflight.ts";
-import { defaultLocalScope, type RepoInspection } from "../../local/repo.ts";
+import { defaultLocalScope, type RangePreview, type RepoInspection } from "../../local/repo.ts";
 import { isPendingRunStale, type PendingRunInfo, resumeParamsFor } from "../../local/run.ts";
 import type { LocalReviewScope } from "../../local/types.ts";
 import { type BeeTheme, confidenceMeter, fitLine, relativeTime, renderCard, renderKeyBar, splitRow } from "../theme.ts";
@@ -31,13 +31,19 @@ export type HomeCallbacks = {
 	onDeleteHistory: (entry: ReviewHistoryEntry) => void;
 	onDismissPending: (pending: PendingRunInfo) => void;
 	onPickRepo: () => void;
-	onPickBase: (current?: string) => void;
+	/** `policy`: in uncommitted-only scope the base only says where trusted policy is read from. */
+	onPickBase: (current: string | undefined, purpose: "base" | "policy") => void;
 	onPickHead: (current?: string) => void;
 	onOpenSetup: () => void;
 	onViewUntracked: (paths: readonly string[]) => void;
+	/** The committed range a launch would review changed; answer with `setRangePreview`. */
+	onRangeChanged: (range: ReviewRange | undefined) => void;
 	onShowHelp: () => void;
 	onQuit: () => void;
 };
+
+/** The committed range a launch reviews (`base`...`head`); `key` ties an async preview back to it. */
+export type ReviewRange = { key: string; base: string; head: string };
 
 type ListItem =
 	| { kind: "pending"; run: PendingRunInfo; stale: boolean }
@@ -64,7 +70,11 @@ export class HomeView {
 
 	#scope: LocalReviewScope = "committed";
 	#baseOverride: string | undefined;
+	/** Why the override was applied without the user picking it (e.g. "last used"). */
+	#baseNote: string | undefined;
 	#headOverride: string | undefined;
+	#range: ReviewRange | undefined;
+	#rangePreview: RangePreview | undefined;
 	#ai = true;
 	#design = true;
 	#force = false;
@@ -115,12 +125,13 @@ export class HomeView {
 		this.#repo = repo;
 		if (!sameRepo) {
 			this.#baseOverride = undefined;
+			this.#baseNote = undefined;
 			this.#headOverride = undefined;
 			this.#scope = repo.kind === "repo" ? defaultLocalScope(repo.dirty.total) : "committed";
 			this.#selectedIdx = 0;
 			this.#focusZone = "launch";
 		}
-		this.#cb.requestRender();
+		this.#targetChanged();
 	}
 
 	setStatus(status: LocalStatusReport): void {
@@ -142,19 +153,47 @@ export class HomeView {
 		this.#cb.requestRender();
 	}
 
-	setBaseOverride(ref: string): void {
+	/** `note` explains a base the user didn't pick themselves (shown next to it), e.g. "last used". */
+	setBaseOverride(ref: string, note?: string): void {
 		this.#baseOverride = ref;
-		this.#cb.requestRender();
+		this.#baseNote = note;
+		this.#targetChanged();
 	}
 
 	setHeadOverride(ref: string): void {
 		this.#headOverride = ref;
+		this.#targetChanged();
+	}
+
+	/** Ignored unless `key` is still the current range (previews resolve out of order). */
+	setRangePreview(key: string, preview: RangePreview): void {
+		if (this.#range?.key !== key) return;
+		this.#rangePreview = preview;
 		this.#cb.requestRender();
 	}
 
-	#effectiveBase(): string | undefined {
-		if (this.#scope === "uncommitted-only") return "HEAD";
+	/** The ref compared with, or in uncommitted-only scope the ref policy is read from. */
+	#chosenBase(): string | undefined {
 		return this.#baseOverride ?? (this.#repo.kind === "repo" ? this.#repo.baseRef : undefined);
+	}
+
+	#effectiveBase(): string | undefined {
+		return this.#scope === "uncommitted-only" ? "HEAD" : this.#chosenBase();
+	}
+
+	#targetChanged(): void {
+		const base = this.#chosenBase();
+		const head = this.#scope === "committed" ? (this.#headOverride ?? "HEAD") : "HEAD";
+		const range =
+			this.#repo.kind === "repo" && !this.#repo.unbornHead && base && this.#scope !== "uncommitted-only"
+				? { key: `${this.#repo.realTop}\0${this.#repo.headSha}\0${base}\0${head}`, base, head }
+				: undefined;
+		if (range?.key !== this.#range?.key) {
+			this.#range = range;
+			this.#rangePreview = undefined;
+			this.#cb.onRangeChanged(range);
+		}
+		this.#cb.requestRender();
 	}
 
 	#items(): ListItem[] {
@@ -169,8 +208,7 @@ export class HomeView {
 
 	#buildLaunchConfig(): LaunchConfig | undefined {
 		if (this.#repo.kind !== "repo" || this.#repo.unbornHead) return undefined;
-		const base =
-			this.#scope === "uncommitted-only" ? (this.#baseOverride ?? this.#repo.baseRef) : this.#effectiveBase();
+		const base = this.#chosenBase();
 		return {
 			repoPath: this.#repo.realTop,
 			...(base ? { base } : {}),
@@ -210,11 +248,11 @@ export class HomeView {
 		if (matchesKey(data, "m")) {
 			const idx = SCOPE_CYCLE.indexOf(this.#scope);
 			this.#scope = SCOPE_CYCLE[(idx + 1) % SCOPE_CYCLE.length] ?? "working-tree";
-			this.#cb.requestRender();
+			this.#targetChanged();
 			return true;
 		}
 		if (matchesKey(data, "b") && this.#repo.kind === "repo") {
-			this.#cb.onPickBase(this.#effectiveBase());
+			this.#cb.onPickBase(this.#chosenBase(), this.#scope === "uncommitted-only" ? "policy" : "base");
 			return true;
 		}
 		if (matchesKey(data, "shift+o")) {
@@ -375,7 +413,7 @@ export class HomeView {
 			);
 		}
 
-		const baseTxt = this.#effectiveBase() ?? "(set --base)";
+		const baseTxt = this.#effectiveBase() ?? "(no base — press b)";
 		const headTxt = this.#scope === "committed" ? (this.#headOverride ?? "HEAD") : "working tree";
 		const untrackedNote =
 			this.#scope !== "committed" && this.#repo.dirty.untracked > 0
@@ -385,7 +423,10 @@ export class HomeView {
 				: "";
 		const summary = `Review ${theme.bold(headTxt)} against ${theme.bold(baseTxt)} (${SCOPE_LABELS[this.#scope]})${untrackedNote}`;
 		for (const l of wrapTextWithAnsi(theme.text(summary), innerW)) lines.push(l);
+		const rangeLine = this.#renderRangeLine(theme);
+		if (rangeLine) for (const l of wrapTextWithAnsi(rangeLine, innerW)) lines.push(l);
 
+		const note = this.#baseNote ? ` ${theme.dim(`(${this.#baseNote})`)}` : "";
 		const cta = this.#busyStopping
 			? theme.muted(" … cleaning up previous run ")
 			: this.#focusZone === "launch"
@@ -393,7 +434,9 @@ export class HomeView {
 				: theme.honey("[ ↵ Start Review ]");
 		const quickPills = [
 			`${theme.muted("mode")} ${theme.bold(SCOPE_LABELS[this.#scope])} ${theme.dim("[m]")}`,
-			`${theme.muted("base")} ${theme.bold(baseTxt)} ${theme.dim("[b]")}`,
+			this.#scope === "uncommitted-only"
+				? `${theme.muted("policy")} ${theme.bold(this.#chosenBase() ?? "HEAD")}${note} ${theme.dim("[b]")}`
+				: `${theme.muted("base")} ${theme.bold(baseTxt)}${note} ${theme.dim("[b]")}`,
 			`${theme.muted("AI")} ${this.#ai ? theme.success("on") : theme.muted("off")} ${theme.dim("[a]")}`,
 			`${theme.dim(this.#optionsOpen ? "▾ options [O]" : "▸ options [O]")}`,
 		].join("  ");
@@ -427,6 +470,24 @@ export class HomeView {
 			focused: this.#focusZone === "launch",
 			theme,
 		});
+	}
+
+	/** One line on what the chosen base means: how much it covers, or why it can't be used. */
+	#renderRangeLine(theme: BeeTheme): string | undefined {
+		const p = this.#rangePreview;
+		if (!this.#range || !p) return undefined;
+		const base = this.#range.base;
+		if (p.kind === "bad-ref") return theme.danger(`✖ ${base} isn't a commit in this repo — press [b] to pick a base`);
+		if (p.kind === "unrelated") return theme.danger(`✖ ${base} shares no history with ${this.#range.head} — press [b]`);
+		const wip = this.#scope === "working-tree" ? " + uncommitted changes" : "";
+		if (p.commits === 0)
+			return this.#scope === "working-tree"
+				? theme.muted(`No commits since ${base}; uncommitted changes only`)
+				: theme.warning(`▲ No commits since ${base}: nothing to review — press [b] to pick another base`);
+		const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
+		return theme.muted(
+			`${plural(p.commits, "commit")} · ${plural(p.files, "file")} (+${p.insertions} −${p.deletions}) since merge-base ${p.mergeBase.slice(0, 7)}${wip}`,
+		);
 	}
 
 	#renderHistoryList(width: number): string[] {

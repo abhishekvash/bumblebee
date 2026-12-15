@@ -12,6 +12,7 @@ import { errorMessage } from "../core/errors.ts";
 import { defaultExportPath, exportFixSpec, type FixSpecItem, renderFixSpec } from "../local/fix-spec.ts";
 import {
 	deleteReview,
+	lastBaseFor,
 	listRecentRepos,
 	listRepoReviews,
 	loadReview,
@@ -21,7 +22,16 @@ import {
 } from "../local/history.ts";
 import { type LocalStatusReport, localStatus, refreshLocalOsvDb } from "../local/preflight.ts";
 import { humanLog } from "../local/progress-view.ts";
-import { checkLiveFileDrift, inspectLocalRepo, listLocalRefs, type RepoInspection } from "../local/repo.ts";
+import {
+	type BaseCandidate,
+	checkLiveFileDrift,
+	inspectLocalRepo,
+	isNamedRef,
+	listBaseCandidates,
+	listLocalRefs,
+	previewRange,
+	type RepoInspection,
+} from "../local/repo.ts";
 import { reviewLocal } from "../local/review.ts";
 import { discardPendingRun, listPendingRuns, type PendingRunInfo } from "../local/run.ts";
 import type { TriagedFinding, TriageState } from "../local/triage.ts";
@@ -34,6 +44,7 @@ import {
 	createTheme,
 	fitLine,
 	initialScheme,
+	relativeTime,
 	renderCard,
 	safeInline,
 	schemeFromBackground,
@@ -104,7 +115,13 @@ export class BumblebeeTuiApp {
 			onDeleteHistory: (entry) => this.#confirmDeleteHistory(entry),
 			onDismissPending: (pending) => this.#dismissPending(pending),
 			onPickRepo: () => this.#openRepoPicker(),
-			onPickBase: (cur) => void this.#openRefPicker("Base ref", cur, (ref) => this.home.setBaseOverride(ref)),
+			onPickBase: (cur, purpose) => void this.#openBasePicker(cur, purpose),
+			onRangeChanged: (range) => {
+				if (!range || this.#repo.kind !== "repo") return;
+				void previewRange(this.#repo.realTop, range.base, range.head).then((p) => {
+					if (!this.#stopped) this.home.setRangePreview(range.key, p);
+				});
+			},
 			onPickHead: (cur) => void this.#openRefPicker("Head ref", cur, (ref) => this.home.setHeadOverride(ref)),
 			onOpenSetup: () => this.#openSetupOverlay(),
 			onViewUntracked: (paths) => this.#openUntrackedOverlay(paths),
@@ -325,6 +342,7 @@ export class BumblebeeTuiApp {
 			if (info.kind === "repo") {
 				touchRecentRepo(this.#config.paths.localHistory, info.repoId, info.realTop);
 				this.#refreshHistory();
+				if (!opts.preserveOverrides) await this.#restoreLastBase(info, seq);
 			} else {
 				this.home.setHistory([], []);
 			}
@@ -332,6 +350,16 @@ export class BumblebeeTuiApp {
 			if (this.#stopped || seq !== this.#loadSeq) return;
 			this.tui.flash(`Could not inspect repository: ${errorMessage(e)}`, 4000);
 		}
+	}
+
+	/** Come back to a branch on the base its last review used (a stacked branch keeps its parent), if it still resolves. */
+	async #restoreLastBase(info: Extract<RepoInspection, { kind: "repo" }>, seq: number): Promise<void> {
+		const last = lastBaseFor(this.#config.paths.localHistory, info.repoId, info.branch);
+		if (!last || last === info.baseRef) return;
+		// A sha or `HEAD~2` meant one commit back then; only a branch or tag still means the same thing
+		const [named, p] = await Promise.all([isNamedRef(info.realTop, last), previewRange(info.realTop, last)]);
+		if (this.#stopped || seq !== this.#loadSeq || !named || p.kind !== "ok") return;
+		this.home.setBaseOverride(last, "last used");
 	}
 
 	#refreshHistory(): void {
@@ -666,6 +694,35 @@ export class BumblebeeTuiApp {
 		});
 	}
 
+	async #openBasePicker(current: string | undefined, purpose: "base" | "policy"): Promise<void> {
+		if (this.#repo.kind !== "repo") return;
+		const repo = this.#repo;
+		const lastUsed = lastBaseFor(this.#config.paths.localHistory, repo.repoId, repo.branch);
+		const candidates = await listBaseCandidates(repo.realTop, lastUsed);
+		if (this.#stopped || this.#repo !== repo) return;
+		showFuzzyPickerOverlay(this.tui, () => this.#theme, {
+			title: purpose === "policy" ? "Policy Base" : `Review ${repo.branch} against…`,
+			subtitle:
+				purpose === "policy"
+					? "Where .bumblebee/ policy is read from (changes are vs HEAD)"
+					: "Suggested first · type any branch, tag or sha",
+			items: candidates.map((c) => ({
+				value: c.ref,
+				label: c.ref,
+				description: describeCandidate(c, purpose),
+			})),
+			allowCustom: true,
+			...(current ? { selectedValue: current } : {}),
+			onSelect: (ref) => {
+				void previewRange(repo.realTop, ref).then((p) => {
+					if (this.#stopped || this.#repo !== repo) return;
+					if (p.kind === "bad-ref") this.tui.flash(`${ref} isn't a commit in this repo`, 4000);
+					else this.home.setBaseOverride(ref);
+				});
+			},
+		});
+	}
+
 	async #openRefPicker(title: string, current: string | undefined, onChoose: (ref: string) => void): Promise<void> {
 		if (this.#repo.kind !== "repo") return;
 		const refs = await listLocalRefs(this.#repo.realTop);
@@ -770,7 +827,8 @@ export class BumblebeeTuiApp {
 				return [
 					t.honeyBold("Home"),
 					row("Enter", "Start review (or open highlighted history item)"),
-					row("m / b / O", "Cycle scope (WIP/uncommitted/committed), pick base, toggle options"),
+					row("m / O", "Cycle scope (WIP/uncommitted/committed) / toggle options"),
+					row("b", "Pick the base to review against (suggests parent, upstream, last used)"),
 					row("o / s / l", "Open another repo, Setup & OSV refresh, open latest review"),
 					"",
 					t.honeyBold("Triage Workspace"),
@@ -786,6 +844,29 @@ export class BumblebeeTuiApp {
 			},
 		});
 	}
+}
+
+const ROLE_LABELS: Record<BaseCandidate["roles"][number], string> = {
+	"last-used": "last used",
+	upstream: "upstream",
+	parent: "parent branch",
+	default: "default",
+};
+
+/**
+ * Picker hint for one base, most useful first since the column truncates: why it's suggested, how much a review
+ * against it covers (not for a policy base, which doesn't change what's reviewed), how fresh it is.
+ */
+function describeCandidate(c: BaseCandidate, purpose: "base" | "policy"): string {
+	const parts: string[] = [];
+	if (c.roles.length) parts.push(`★ ${c.roles.map((r) => ROLE_LABELS[r]).join(", ")}`);
+	if (purpose === "base") {
+		if (c.ahead === 0) parts.push("contains HEAD, nothing to review");
+		else if (c.ahead !== undefined) parts.push(`${c.ahead} commit${c.ahead === 1 ? "" : "s"}`);
+		if (c.behind) parts.push(`${c.behind} behind`);
+	}
+	if (c.committedAt) parts.push(relativeTime(c.committedAt));
+	return parts.join(" · ");
 }
 
 export function createBumblebeeApp(terminal: Terminal, opts: BumblebeeAppOptions = {}): BumblebeeTuiApp {

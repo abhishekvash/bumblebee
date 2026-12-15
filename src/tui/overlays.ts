@@ -128,6 +128,8 @@ export function showFuzzyPickerOverlay(
 		items: readonly SelectItem[];
 		placeholder?: string;
 		allowCustom?: boolean;
+		/** Item highlighted when the picker opens (e.g. the current choice). */
+		selectedValue?: string;
 		onSelect: (value: string) => void;
 		onCancel?: () => void;
 	},
@@ -135,6 +137,9 @@ export function showFuzzyPickerOverlay(
 	const input = new Input({ prompt: "/ ", placeholder: opts.placeholder ?? "Type to filter…" });
 	let currentItems: SelectItem[] = [...opts.items];
 	let list = new SelectList(currentItems, 10, getTheme().selectList);
+	const initialIdx =
+		opts.selectedValue === undefined ? -1 : currentItems.findIndex((it) => it.value === opts.selectedValue);
+	if (initialIdx > 0) list.setSelectedIndex(initialIdx);
 
 	const rebuildList = (query: string) => {
 		const q = query.trim();

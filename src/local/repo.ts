@@ -4,11 +4,12 @@
  */
 import { existsSync, promises as fs, realpathSync } from "node:fs";
 import { basename, join } from "node:path";
+import { errorMessage } from "../core/errors.ts";
 import { contain, readContainedFile } from "../core/files.ts";
 import { redactSecrets } from "../core/redact.ts";
 import { parseUnifiedDiff } from "../git/diff.ts";
 import { git, prDiff, showFile } from "../git/workspace.ts";
-import { localRepoId } from "../review/pipeline.ts";
+import { localCommit, localRepoId } from "../review/pipeline.ts";
 import type { LocalFinding, LocalFindingContext, LocalFindingContextLine, LocalReviewScope } from "./types.ts";
 
 export type DirtyCounts = {
@@ -131,7 +132,7 @@ export async function listLocalRefs(repoTop: string): Promise<string[]> {
 	const out = await git(repoTop, [
 		"for-each-ref",
 		"--sort=-committerdate",
-		"--format=%(refname:short)",
+		"--format=%(refname)%00%(refname:short)",
 		"refs/heads",
 		"refs/remotes",
 		"refs/tags",
@@ -139,12 +140,166 @@ export async function listLocalRefs(repoTop: string): Promise<string[]> {
 	const seen = new Set<string>();
 	const refs: string[] = [];
 	for (const line of out.split("\n")) {
-		const ref = line.trim();
-		if (!ref || ref.endsWith("/HEAD") || seen.has(ref)) continue;
+		const [full = "", ref = ""] = line.split("\0");
+		// `refs/remotes/origin/HEAD` shortens to a bare `origin`, so filter on the full name
+		if (!ref || full.endsWith("/HEAD") || seen.has(ref)) continue;
 		seen.add(ref);
 		refs.push(ref);
 	}
 	return refs;
+}
+
+export type BaseCandidateRole = "last-used" | "upstream" | "parent" | "default";
+
+export type BaseCandidate = {
+	/** What to review against (`--base`). */
+	ref: string;
+	kind: "branch" | "remote" | "tag" | "other";
+	/** Ranked hints, best first: why this ref is suggested. Empty for ordinary refs. */
+	roles: BaseCandidateRole[];
+	/** HEAD commits this ref lacks: what a review against it covers. Undefined when git can't count (git < 2.41, unborn HEAD). */
+	ahead?: number;
+	/** Commits on this ref that HEAD lacks. */
+	behind?: number;
+	/** Tip commit time, epoch ms (0 when unknown). */
+	committedAt: number;
+};
+
+const ROLE_RANK: Record<BaseCandidateRole, number> = { "last-used": 0, upstream: 1, parent: 2, default: 3 };
+const KIND_RANK: Record<BaseCandidate["kind"], number> = { branch: 0, remote: 1, other: 2, tag: 3 };
+const MAX_TAGS = 15;
+
+/**
+ * Every ref HEAD could sensibly be reviewed against, best first: the base last used for this branch, the branch's
+ * upstream (unpushed work), its nearest parent branch (stacked work), the repo default; then local branches, remote
+ * branches and recent tags by recency. Refs that already contain HEAD (nothing to review) always come last.
+ * Hides the `for-each-ref` format, the fallback for git without `%(ahead-behind)`, dropping HEAD's own branch and
+ * symbolic refs, and parent-branch detection (the branch whose merge-base leaves the fewest HEAD commits to review).
+ */
+export async function listBaseCandidates(top: string, lastUsed?: string): Promise<BaseCandidate[]> {
+	const scopes = ["refs/heads", "refs/remotes", "refs/tags"];
+	const plain = "%(refname)%00%(refname:short)%00%(committerdate:unix)";
+	const forEachRef = (format: string) =>
+		git(top, ["for-each-ref", "--sort=-committerdate", `--format=${format}`, ...scopes]);
+	const [counted, ownBranch, upstream, defaultRef] = await Promise.all([
+		forEachRef(`${plain}%00%(ahead-behind:HEAD)`).catch(() => undefined),
+		git(top, ["symbolic-ref", "--quiet", "HEAD"]).then(
+			(s) => s.trim(),
+			() => "",
+		),
+		git(top, ["rev-parse", "--symbolic-full-name", "@{upstream}"]).then(
+			(s) => s.trim(),
+			() => "",
+		),
+		findDefaultBase(top),
+	]);
+	const out = counted ?? (await forEachRef(plain).catch(() => ""));
+
+	const all: (BaseCandidate & { full: string })[] = [];
+	let tags = 0;
+	for (const line of out.split("\n")) {
+		const [full = "", ref = "", time = "", ab] = line.split("\0");
+		if (!ref || full.endsWith("/HEAD") || full === ownBranch) continue;
+		const kind = full.startsWith("refs/heads/") ? "branch" : full.startsWith("refs/remotes/") ? "remote" : "tag";
+		if (kind === "tag" && ++tags > MAX_TAGS) continue;
+		// `%(ahead-behind:HEAD)` is "<ref-only> <HEAD-only>"
+		const [refOnly, headOnly] = (ab ?? "").split(" ").map((n) => Number.parseInt(n, 10));
+		all.push({
+			full,
+			ref,
+			kind,
+			roles: [],
+			...(Number.isFinite(headOnly) ? { ahead: headOnly } : {}),
+			...(Number.isFinite(refOnly) ? { behind: refOnly } : {}),
+			committedAt: (Number.parseInt(time, 10) || 0) * 1000,
+		});
+	}
+
+	const byRef = (ref: string | undefined) => (ref ? all.find((c) => c.ref === ref || c.full === ref) : undefined);
+	if (lastUsed) {
+		const hit = byRef(lastUsed);
+		if (hit) hit.roles.push("last-used");
+		else all.push({ full: lastUsed, ref: lastUsed, kind: "other", roles: ["last-used"], committedAt: 0 });
+	}
+	// HEAD's branch on a remote is its upstream even when tracking isn't set (pushed with a bare `git push origin x`)
+	const ownShort = ownBranch.replace(/^refs\/heads\//, "");
+	const ups = all.filter(
+		(c) => c.full === upstream || (ownShort && c.kind === "remote" && c.ref.endsWith(`/${ownShort}`)),
+	);
+	for (const c of ups) c.roles.push("upstream");
+	const def = byRef(defaultRef);
+	def?.roles.push("default");
+	// A parent must leave strictly fewer commits to review than the default branch, else it's just a copy of the default
+	const parent = all
+		.filter(
+			(c) =>
+				(c.kind === "branch" || c.kind === "remote") &&
+				!ups.includes(c) &&
+				c !== def &&
+				(c.ahead ?? 0) > 0 &&
+				(def?.ahead === undefined || (c.ahead ?? 0) < def.ahead),
+		)
+		.sort((a, b) => (a.ahead ?? 0) - (b.ahead ?? 0) || KIND_RANK[a.kind] - KIND_RANK[b.kind])[0];
+	parent?.roles.push("parent");
+
+	const rank = (c: BaseCandidate) => Math.min(...c.roles.map((r) => ROLE_RANK[r]), 99);
+	for (const c of all) c.roles.sort((a, b) => ROLE_RANK[a] - ROLE_RANK[b]);
+	return all
+		.sort(
+			(a, b) =>
+				Number(a.ahead === 0) - Number(b.ahead === 0) ||
+				rank(a) - rank(b) ||
+				KIND_RANK[a.kind] - KIND_RANK[b.kind] ||
+				b.committedAt - a.committedAt,
+		)
+		.map(({ full: _full, ...c }) => c);
+}
+
+export type RangePreview =
+	| { kind: "ok"; commits: number; files: number; insertions: number; deletions: number; mergeBase: string }
+	| { kind: "unrelated" }
+	| { kind: "bad-ref"; message: string };
+
+/** Whether `ref` names a branch or tag (stable over time), not a sha or an expression like `HEAD~2`. */
+export async function isNamedRef(top: string, ref: string): Promise<boolean> {
+	const full = await git(top, [
+		"rev-parse",
+		"--verify",
+		"--quiet",
+		"--symbolic-full-name",
+		"--end-of-options",
+		ref,
+	]).then(
+		(s) => s.trim(),
+		() => "",
+	);
+	return full.startsWith("refs/");
+}
+
+/** What a committed review of `base`...`head` covers (merge-base to head), or why that range can't be reviewed. */
+export async function previewRange(top: string, base: string, head = "HEAD"): Promise<RangePreview> {
+	let baseSha: string;
+	let headSha: string;
+	try {
+		[baseSha, headSha] = await Promise.all([localCommit(top, base, "base"), localCommit(top, head, "head")]);
+	} catch (e: unknown) {
+		return { kind: "bad-ref", message: errorMessage(e) };
+	}
+	const mergeBase = (await git(top, ["merge-base", baseSha, headSha]).catch(() => "")).trim();
+	if (!mergeBase) return { kind: "unrelated" };
+	const [count, stat] = await Promise.all([
+		git(top, ["rev-list", "--count", `${mergeBase}..${headSha}`]).catch(() => "0"),
+		git(top, ["diff", "--shortstat", mergeBase, headSha]).catch(() => ""),
+	]);
+	const num = (re: RegExp) => Number.parseInt(re.exec(stat)?.[1] ?? "0", 10);
+	return {
+		kind: "ok",
+		commits: Number.parseInt(count.trim(), 10) || 0,
+		files: num(/(\d+) files? changed/),
+		insertions: num(/(\d+) insertions?/),
+		deletions: num(/(\d+) deletions?/),
+		mergeBase,
+	};
 }
 
 const LOCKFILE_RE =

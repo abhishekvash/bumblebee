@@ -295,6 +295,23 @@ export function listRepoReviews(historyDir: string, repoId: string): ReviewHisto
 	return entries.sort((a, b) => b.meta.createdAt - a.meta.createdAt);
 }
 
+/**
+ * The base the latest saved review of `branch` was compared with, so returning to a stacked branch keeps its base.
+ * Uncommitted-only reviews are skipped: they compare against HEAD.
+ */
+export function lastBaseFor(historyDir: string, repoId: string, branch: string): string | undefined {
+	const repoDir = join(historyDir, safeKey(repoId));
+	if (!existsSync(repoDir)) return undefined;
+	let best: ReviewHistoryMeta | undefined;
+	for (const name of readdirSync(repoDir)) {
+		if (!name.endsWith(".meta.json")) continue;
+		const meta = parseMeta(readJson(join(repoDir, name)));
+		if (!meta || meta.branch !== branch || meta.scope === "uncommitted-only" || meta.baseRef === "HEAD") continue;
+		if (!best || meta.createdAt > best.createdAt) best = meta;
+	}
+	return best?.baseRef;
+}
+
 export function loadReview(historyDir: string, repoId: string, id: string): SavedReview | undefined {
 	const repoDir = join(historyDir, safeKey(repoId));
 	const meta = parseMeta(readJson(join(repoDir, `${id}.meta.json`)));
