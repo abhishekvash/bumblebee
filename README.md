@@ -168,7 +168,7 @@ pnpm install && pnpm build:vendor && pnpm run install:bin
 
 ## Harnesses, Models & Size Limits
 
-All LLM review stages run strictly on subscription harnesses configured declaratively in [`harnesses.yml`](harnesses.yml) (overridable via `BB_HARNESS_CONFIG`). Zero paid LLM API keys are used — the only API key is `GEMINI_API_KEY` for Design Review's embeddings (`gemini-embedding-2`) and triage/screen decisions (`gemini-decision-1`):
+All LLM review stages run strictly on subscription harnesses configured declaratively in [`harnesses.yml`](harnesses.yml) (overridable via `BB_HARNESS_CONFIG`). Zero paid LLM API keys are used — the only API key is `GEMINI_API_KEY` for Design Review's embeddings (`gemini-embedding-2`) and triage/screen decisions (`gemini-decision-2`):
 
 | Role | Default Harness | Default Model & Effort | Notes |
 |---|---|---|---|

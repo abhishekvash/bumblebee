@@ -129,7 +129,7 @@ const EnvSchema = z.object({
 	GITHUB_PRIVATE_KEY: optionalString(),
 	GITHUB_WEBHOOK_SECRET: optionalString(),
 
-	// Gemini API — strictly for Design Review embeddings (gemini-embedding-2) and decisions (gemini-decision-1)
+	// Gemini API — strictly for Design Review embeddings (gemini-embedding-2) and decisions (gemini-decision-2)
 	GEMINI_API_KEY: optionalString(),
 	GEMINI_BASE_URL: nonEmpty(z.string().default(EMBED_DEFAULTS.geminiBaseUrl)),
 	BB_EMBED_MODEL: nonEmpty(z.string().default(EMBED_DEFAULTS.model)),

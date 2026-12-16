@@ -1,5 +1,5 @@
 {
-	"_doc": "Question sets sent to the Gemini Decisions API (gemini-decision-1) by src/review/design/decisions.ts. Synced with ~/.agents/skills/design-review/references/decision-questions.json.",
+	"_doc": "Question sets sent to the Gemini Decisions API (gemini-decision-2) by src/review/design/decisions.ts. Synced with ~/.agents/skills/design-review/references/decision-questions.json.",
 	"diff-triage": {
 		"_state": "{stat: git diff --stat text, hunks: list of hunk header lines, added_exports: list of 'file: export line'}",
 		"structure": {

@@ -71,7 +71,7 @@ export const PIPELINE_DEFAULTS = {
 export const EMBED_DEFAULTS = {
 	model: "gemini-embedding-2",
 	dims: 768,
-	decisionModel: "gemini-decision-1",
+	decisionModel: "gemini-decision-2",
 	geminiBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
 	/** Soft daily ceiling on Gemini API requests (embeddings + decisions) to prevent runaway spend. */
 	geminiDailyCalls: 5000,

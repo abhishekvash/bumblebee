@@ -10,7 +10,7 @@ const dims = 8;
 const config = {
 	model: "test-embed",
 	dims,
-	decisionModel: "gemini-decision-1",
+	decisionModel: "gemini-decision-2",
 	baseUrl: "https://generativelanguage.googleapis.com",
 	dailyCalls: 5000,
 	maxChunks: 10_000,

@@ -1,5 +1,5 @@
 /**
- * Gemini Decisions API (`gemini-decision-1`) client for design review triage and candidate screening.
+ * Gemini Decisions API (`gemini-decision-2`) client for design review triage and candidate screening.
  * Mirrors `~/.agents/skills/design-review/scripts/code_search.py` (`decide`, `cmd_triage_diff`, `screen`).
  * Fails open cleanly when `GEMINI_API_KEY` is unset or the Decisions endpoint is unavailable.
  */
