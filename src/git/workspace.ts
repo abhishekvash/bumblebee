@@ -678,6 +678,18 @@ export async function isAncestor(mirror: string, ancestor: string, descendant: s
 	}
 }
 
+/** True when `fromSha` is an ancestor of `toSha` with no merge commits in `fromSha..toSha`. Returns false on git failure. */
+export async function isLinearHistory(repo: string, fromSha: string, toSha: string): Promise<boolean> {
+	if (fromSha === toSha) return true;
+	if (!(await isAncestor(repo, fromSha, toSha))) return false;
+	try {
+		const merges = (await git(repo, ["rev-list", "--merges", "--max-count=1", `${fromSha}..${toSha}`])).trim();
+		return merges === "";
+	} catch {
+		return false;
+	}
+}
+
 /**
  * The author's commit messages in `from..to` (merge commits left out), newest first, for reviewer prompts. Bounded to
  * `maxChars`, cut between messages; empty when git fails (the messages are context, not required).

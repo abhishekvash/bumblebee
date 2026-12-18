@@ -290,6 +290,19 @@ export type PriorMatch = {
 	priorNote?: string;
 };
 
+export type PriorReviewRef = {
+	readonly report: LocalReport;
+	readonly triage: TriageState;
+};
+
+export type CarryTriageResult = {
+	triage: TriageState;
+	/** Per-finding `new` / `persisting` status against the immediately previous review on the branch. */
+	statuses: Map<string, PriorMatch["status"]>;
+	carriedDrops: number;
+	carriedNotes: number;
+};
+
 function titleTokens(s: string): Set<string> {
 	return new Set(
 		s
@@ -355,9 +368,11 @@ export function matchPriorDecisions(
 		}
 		consumed.add(matched.fp);
 		const rawDecision = priorTriage.decisions[matched.fp];
-		// Never allow a lower-severity prior drop to suppress a higher-severity finding
+		// Never allow a prior drop to suppress a blocking finding or a finding whose severity increased
 		const priorDecision =
-			rawDecision === "drop" && SEVERITY_RANK[matched.severity] < SEVERITY_RANK[f.severity] ? undefined : rawDecision;
+			rawDecision === "drop" && (f.tier === "blocking" || SEVERITY_RANK[matched.severity] < SEVERITY_RANK[f.severity])
+				? undefined
+				: rawDecision;
 		const priorNote = priorTriage.notes[matched.fp];
 		out.set(f.fp, {
 			status: "persisting",
@@ -366,4 +381,86 @@ export function matchPriorDecisions(
 		});
 	}
 	return out;
+}
+
+/**
+ * Resolve each finding's status against the immediately previous review (`prior`) and its effective decision/note
+ * against the most recently triaged review (`priorTriage`, falling back to `prior`). Shared by `--agent` selection
+ * and TUI triage carryover.
+ */
+export function resolvePriorMatches(
+	current: readonly TriagedFinding[],
+	opts: { prior?: PriorReviewRef; priorTriage?: PriorReviewRef },
+): Map<string, PriorMatch> {
+	const statusMap = opts.prior ? matchPriorDecisions(current, opts.prior.report, opts.prior.triage) : undefined;
+	const triageMap = opts.priorTriage
+		? matchPriorDecisions(current, opts.priorTriage.report, opts.priorTriage.triage)
+		: statusMap;
+	if (!statusMap && !triageMap) return new Map();
+	const priorIsNewer =
+		opts.prior && opts.priorTriage ? opts.prior.triage.updatedAt >= opts.priorTriage.triage.updatedAt : false;
+	const out = new Map<string, PriorMatch>();
+	for (const f of current) {
+		const statusMatch = statusMap?.get(f.fp);
+		const triageMatch = triageMap?.get(f.fp);
+		const primary = priorIsNewer ? statusMatch : triageMatch;
+		const secondary = priorIsNewer ? triageMatch : statusMatch;
+		const priorDecision = primary?.priorDecision ?? secondary?.priorDecision;
+		const priorNote = primary?.priorNote ?? secondary?.priorNote;
+		out.set(f.fp, {
+			status: statusMatch?.status ?? triageMatch?.status ?? "new",
+			...(priorDecision ? { priorDecision } : {}),
+			...(priorNote ? { priorNote } : {}),
+		});
+	}
+	return out;
+}
+
+/**
+ * Seed a fresh TUI `TriageState` with prior `drop` decisions (never on blocking findings) and guidance notes from
+ * earlier reviews on the same branch, without overwriting any explicit decision or note already present.
+ * Prior `keep` decisions are intentionally left undecided so persisting findings stay visible for re-verification.
+ */
+export function carryPriorTriage(
+	report: LocalReport,
+	baseTriage: TriageState,
+	opts: { prior?: PriorReviewRef; priorTriage?: PriorReviewRef; applyOverrides?: boolean },
+): CarryTriageResult {
+	const all = collectReportFindings(report);
+	const matches = resolvePriorMatches(all, opts);
+	const statuses = new Map<string, PriorMatch["status"]>();
+	if (opts.prior) {
+		for (const f of all) {
+			const m = matches.get(f.fp);
+			if (m) statuses.set(f.fp, m.status);
+		}
+	}
+	if (opts.applyOverrides === false || matches.size === 0) {
+		return { triage: baseTriage, statuses, carriedDrops: 0, carriedNotes: 0 };
+	}
+	const decisions = { ...baseTriage.decisions };
+	const notes = { ...baseTriage.notes };
+	let carriedDrops = 0;
+	let carriedNotes = 0;
+	for (const f of all) {
+		const m = matches.get(f.fp);
+		if (!m) continue;
+		if (m.priorDecision === "drop" && decisions[f.fp] === undefined) {
+			decisions[f.fp] = "drop";
+			carriedDrops++;
+		}
+		if (m.priorNote && notes[f.fp] === undefined) {
+			notes[f.fp] = m.priorNote;
+			carriedNotes++;
+		}
+	}
+	if (carriedDrops === 0 && carriedNotes === 0) {
+		return { triage: baseTriage, statuses, carriedDrops, carriedNotes };
+	}
+	return {
+		triage: { ...baseTriage, decisions, notes },
+		statuses,
+		carriedDrops,
+		carriedNotes,
+	};
 }

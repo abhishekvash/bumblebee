@@ -24,6 +24,8 @@ export type Aggregated = {
 	inline: CommentGroup[];
 	/** New this run, visible, but not anchorable: summary only. */
 	summaryOnly: Placed[];
+	/** Visible non-design findings re-reported this run that were already shown in `ledger`. */
+	alreadyShown?: Placed[];
 	/** Previously open, now gone, from a scanner that completed OK: deterministic → fixed. */
 	fixed: string[];
 	/** High/critical AI findings marked fixed by recheck without stage-1 re-read agreement (mark fixed, keep thread open). */
@@ -138,6 +140,7 @@ export function aggregate(input: AggregateInput): Aggregated {
 
 	const hiddenSet = new Set<string>();
 	const fresh: Placed[] = [];
+	const alreadyShown: Placed[] = [];
 	for (const p of all) {
 		const prev = input.ledger[p.fp];
 		const deterministic = isDeterministic(p.finding);
@@ -171,7 +174,10 @@ export function aggregate(input: AggregateInput): Aggregated {
 			continue;
 		}
 		if (prev?.status === "suppressed" || prev?.status === "waived") continue;
-		if (prev && prev.status === "open" && (prev.commentId !== null || prev.inSummary)) continue; // already shown
+		if (prev && prev.status === "open" && (prev.commentId !== null || prev.inSummary)) {
+			if (p.finding.origin.kind !== "design") alreadyShown.push(p);
+			continue; // already shown
+		}
 		fresh.push(p);
 	}
 
@@ -186,18 +192,21 @@ export function aggregate(input: AggregateInput): Aggregated {
 		if ((e.status !== "open" && e.status !== "unknown") || currentFps.has(e.fp)) continue;
 		const recheck = input.recheckVerdicts?.[e.fp];
 		const tool = e.origin.startsWith("scanner:") ? e.origin.slice(8) : null;
+		// For cross-file consolidated findings, `gone` and `wasReread` must consider every still-live site, not just `e.path`.
+		const allPaths = e.relatedPaths?.length ? [e.path, ...e.relatedPaths] : [e.path];
+		const livePaths = input.prPaths ? allPaths.filter((p) => input.prPaths?.has(p)) : allPaths;
 		// a file-scoped scanner covers only what it analysed, except a path that left the PR (deleted or reverted):
 		// its finding can't still be there
-		const gone = !!input.prPaths && !input.prPaths.has(e.path);
-		const covered = tool ? gone || (input.scannerCoverage?.get(tool)?.has(e.path) ?? true) : false;
-		const wasReread =
-			!e.deterministic &&
-			(rereadBy
-				? (rereadBy.get(e.origin)?.has(e.path) ??
-					(e.origin === "ai:ocr" ? rereadBy.get("ai:precision")?.has(e.path) : false) ??
+		const gone = !!input.prPaths && livePaths.length === 0;
+		const covered = tool ? gone || livePaths.every((p) => input.scannerCoverage?.get(tool)?.has(p) ?? true) : false;
+		const pathReread = (p: string) =>
+			rereadBy
+				? (rereadBy.get(e.origin)?.has(p) ??
+					(e.origin === "ai:ocr" ? rereadBy.get("ai:precision")?.has(p) : false) ??
 					false)
-				: input.deltaPaths.has(e.path) &&
-					(input.reranOrigins.has(e.origin) || (e.origin === "ai:ocr" && input.reranOrigins.has("ai:precision"))));
+				: input.deltaPaths.has(p) &&
+					(input.reranOrigins.has(e.origin) || (e.origin === "ai:ocr" && input.reranOrigins.has("ai:precision")));
+		const wasReread = !e.deterministic && !gone && livePaths.every(pathReread);
 
 		if (recheck?.status === "fixed") {
 			if (!e.deterministic && SEVERITY_RANK[e.severity] >= SEVERITY_RANK.high && !wasReread && !gone) {
@@ -214,7 +223,7 @@ export function aggregate(input: AggregateInput): Aggregated {
 			// a deterministic focused check that re-ran on this file with no hit there: fixed
 			else if (e.deterministic && e.origin.startsWith("check:") && input.reranOrigins.has(e.origin)) {
 				const scanned = input.checkCoverage?.get(e.origin);
-				if (gone || (scanned ? scanned.has(e.path) : input.deltaPaths.has(e.path))) fixed.push(e.fp);
+				if (gone || livePaths.every((p) => (scanned ? scanned.has(p) : input.deltaPaths.has(p)))) fixed.push(e.fp);
 			} else if (!e.deterministic && gone && e.side !== "LEFT") {
 				// an AI finding on a file the PR no longer changes (fully reverted): the code it was about is gone
 				fixed.push(e.fp);
@@ -253,6 +262,7 @@ export function aggregate(input: AggregateInput): Aggregated {
 		all,
 		inline,
 		summaryOnly,
+		...(alreadyShown.length ? { alreadyShown } : {}),
 		fixed,
 		...(singleSignalFixed.length ? { singleSignalFixed } : {}),
 		possiblyFixed,

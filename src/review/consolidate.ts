@@ -54,9 +54,12 @@ two independent AI code reviewers (precision and hunt) whose claims were checked
 focused checks, and linters. You get their surviving findings in compact form. Decide how the
 author sees them. You can't delete anything.
 
-1. Merge duplicates: findings about the same underlying defect (same root cause, even if reported at different lines
-   or by different reviewers) become one group. Keep the clearest one (keep = its id) and, when the others add useful
-   detail (another affected place, a better fix), give a merged title and body.
+1. Merge duplicates and repeated patterns: findings about the same underlying defect (same root cause, even if reported
+   at different lines or by different reviewers) OR repeated instances of the same mistake pattern across handlers,
+   callers, or files (e.g. the same missing guard, unchecked await, or broken error handling) become ONE group. Keep
+   the clearest, most representative site (keep = its id). In the merged title and body, explain the defect/pattern
+   once and list every other affected \`path:line\` site in a concise \`**Also affected:**\` bullet list so the author
+   can fix all sites in a single pass.
 2. Choose inline or summary for each group. Inline means it is worth interrupting the author on that line before merge:
    a real bug a careful senior engineer would want fixed in this PR. Summary means it is real but minor, cosmetic,
    speculative, or only worth knowing. When several findings are variations of one small concern, merge them and
@@ -501,15 +504,37 @@ async function consolidatePass(
 	return out;
 }
 
+function formatSite(f: Pick<Finding, "path" | "startLine" | "endLine">): string {
+	return `${f.path}:${f.startLine}${f.endLine > f.startLine ? `-${f.endLine}` : ""}`;
+}
+
 /** Apply placements: merged findings are marked, keepers get merged wording, and each gets inline or summary. */
 export function applyConsolidation(findings: readonly Finding[], c: ConsolidateOutcome | null | undefined): Finding[] {
 	if (c?.status !== "done") return [...findings];
 	const sevByKeeper = new Map<string, Severity>();
+	const keeperByFp = new Map<string, Finding>();
+	for (const f of findings) {
+		const fp = fingerprint(f);
+		if (!c.placements[fp]?.mergedInto) keeperByFp.set(fp, f);
+	}
+	const sitesByKeeper = new Map<string, string[]>();
 	for (const f of findings) {
 		const p = c.placements[fingerprint(f)];
 		if (!p?.mergedInto) continue;
 		const prev = sevByKeeper.get(p.mergedInto);
 		if (!prev || SEVERITY_RANK[f.severity] > SEVERITY_RANK[prev]) sevByKeeper.set(p.mergedInto, f.severity);
+		const keeper = keeperByFp.get(p.mergedInto);
+		const sameSpot =
+			keeper && keeper.path === f.path && keeper.startLine <= f.endLine + 3 && f.startLine <= keeper.endLine + 3;
+		if (!sameSpot) {
+			const list = sitesByKeeper.get(p.mergedInto) ?? [];
+			const site = formatSite(f);
+			if (!list.includes(site)) list.push(site);
+			for (const extra of f.meta?.alsoAffected ?? []) {
+				if (!list.includes(extra)) list.push(extra);
+			}
+			sitesByKeeper.set(p.mergedInto, list);
+		}
 	}
 	return findings.map((f): Finding => {
 		const fp = fingerprint(f);
@@ -518,16 +543,32 @@ export function applyConsolidation(findings: readonly Finding[], c: ConsolidateO
 		let placement: FindingPlacement = "summary";
 		if (p.mergedInto) placement = "merged";
 		else if (p.inline) placement = "inline";
+		const alsoAffected = !p.mergedInto ? sitesByKeeper.get(fp) : undefined;
+		let body = p.body ?? f.body;
+		if (alsoAffected && alsoAffected.length > 0) {
+			// Ensure every merged distinct site stays visible even if the model omitted or shortened the list.
+			const missing = alsoAffected.filter((site) => {
+				const startOnly = site.replace(/-\d+$/, "");
+				return !body.includes(site) && !body.includes(startOnly);
+			});
+			if (missing.length > 0) {
+				const bullets = missing.map((s) => `- \`${s}\``).join("\n");
+				body = /\*\*Also affected:\*\*/i.test(body)
+					? `${body.trimEnd()}\n${bullets}`
+					: `${body.trimEnd()}\n\n**Also affected:**\n${bullets}`;
+			}
+		}
 		const meta = {
 			...f.meta,
 			fpTitle: typeof f.meta?.fpTitle === "string" ? f.meta.fpTitle : f.title,
 			placement,
 			...(p.mergedInto ? { mergedInto: p.mergedInto } : {}),
+			...(alsoAffected && alsoAffected.length > 0 ? { alsoAffected } : {}),
 			...(p.rank !== undefined ? { rank: p.rank } : {}),
 			...(p.capped ? { capped: true } : {}),
 		};
 		const merged = sevByKeeper.get(fp);
 		const severity = merged && SEVERITY_RANK[merged] > SEVERITY_RANK[f.severity] ? merged : f.severity;
-		return { ...f, severity, title: p.title ?? f.title, body: p.body ?? f.body, meta };
+		return { ...f, severity, title: p.title ?? f.title, body, meta };
 	});
 }

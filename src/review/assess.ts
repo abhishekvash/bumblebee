@@ -127,6 +127,8 @@ export function assess(i: AssessInput): Assessment {
 			rejectedFps: pub?.rejectedFps ?? new Set(),
 			threadByComment,
 			botLogin: pub?.botLogin ?? "",
+			reviewedPaths: new Set(p.deltaPaths),
+			prPaths: new Set(p.changedPaths),
 			...(recheckVerdicts ? { recheckVerdicts } : {}),
 		});
 		const writerLogins = pub ? await pub.writers(r.nextLedger) : new Set<string>();

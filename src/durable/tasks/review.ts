@@ -12,10 +12,9 @@ import type { Finding } from "../../core/finding.ts";
 import { must } from "../../core/must.ts";
 import { type PrKey, parsePrKey } from "../../core/pr-key.ts";
 import { redactSecrets } from "../../core/redact.ts";
-import { isAncestor, prDiff, showFile } from "../../git/workspace.ts";
+import { isAncestor, showFile } from "../../git/workspace.ts";
 import { toReviewComment } from "../../github/diff.ts";
 import { checkExternalId, outboxKey, Publisher, withdrawApprovals } from "../../github/outbox.ts";
-import { graphFor } from "../../index/imports.ts";
 import type { CommentGroup } from "../../review/aggregate.ts";
 import { type ApprovalDecision, decideApproval } from "../../review/approval.ts";
 import { fileWeights, generatedByHeader, isSkippable } from "../../review/areas.ts";
@@ -46,9 +45,8 @@ import {
 	touchedPathsOf,
 } from "../../review/pipeline.ts";
 import { estimate, planSettings, readableFiles } from "../../review/plan.ts";
-import { type RecheckOutcome, recheckOpenFindings, selectRecheckCandidates } from "../../review/recheck.ts";
+import { type RecheckOutcome, recheckPreparedLedger } from "../../review/recheck.ts";
 import { renderCheck, renderComment, renderDescription, renderSummary, type SizeNote } from "../../review/render.ts";
-import { buildCallerIndex, formatRepoTree, listRepoPaths } from "../../review/repo-context.ts";
 import { makeSemanticGrouper } from "../../review/semantic-group.ts";
 import { runStages, storableStage } from "../../review/stages.ts";
 import type { PathTopic } from "../../review/topics.ts";
@@ -1056,56 +1054,15 @@ async function recheckLedger(
 		s.botLogin,
 		threads.map((t) => t.resolvedBy ?? ""),
 	);
-	const graph = await graphFor(p.mirror, p.headSha, p.repo, s.config.paths.atlas).catch(() => undefined);
-	const relatedPaths = new Set<string>();
-	if (graph) {
-		for (const dp of p.deltaPaths) {
-			for (const dep of graph.imports[dp] ?? []) relatedPaths.add(dep);
-			for (const caller of graph.importedBy[dp] ?? []) relatedPaths.add(caller);
-		}
-	}
-	const candidates = selectRecheckCandidates({
-		ledger: entries,
-		headSha: p.headSha,
-		deltaPaths: new Set(p.deltaPaths),
-		prPaths: new Set(p.changedPaths),
-		revertedPaths: new Set(p.revertedPaths ?? []),
-		stage1Findings,
-		threadByComment,
-		writerLogins,
-		relatedPaths,
-	});
-	const candidatePaths = [...new Set(candidates.map((c) => c.path))];
-	const [repoPaths, callers] =
-		candidatePaths.length > 0
-			? await Promise.all([
-					listRepoPaths(p.mirror, p.headSha, p.base.config.exclude),
-					buildCallerIndex({
-						focusPaths: candidatePaths,
-						mirror: p.mirror,
-						headSha: p.headSha,
-						worktree: p.worktree,
-						...(graph ? { graph } : {}),
-						exclude: p.base.config.exclude,
-						skipped: new Set(p.plan.skipped),
-						maxChars: 6_000,
-					}).catch(() => ""),
-				])
-			: ([[], ""] as const);
-	const repoTree = candidatePaths.length > 0 ? formatRepoTree(repoPaths, candidatePaths, 6_000) : "";
-	return recheckOpenFindings(
+	return recheckPreparedLedger(
 		runtime,
 		{
 			key: `recheck-${p.headSha.slice(0, 8)}`,
-			headSha: p.headSha,
-			candidates,
-			threadFirstBody,
-			diffFor: (fromSha, paths) => prDiff(p.mirror, fromSha, p.headSha, paths),
-			title: pr.title,
-			body: pr.body,
-			worktree: p.worktree,
-			...(repoTree ? { repoTree } : {}),
-			...(callers ? { callers } : {}),
+			prepared: p,
+			ledger: entries,
+			stage1Findings,
+			pr,
+			threads: { byComment: threadByComment, firstBody: threadFirstBody, writers: writerLogins },
 		},
 		context,
 	);

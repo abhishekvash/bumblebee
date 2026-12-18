@@ -9,14 +9,20 @@ import { exportFixSpec, renderFixSpec, selectAgentFindings } from "../src/local/
 import {
 	deleteReview,
 	findLatestReviewForBranch,
+	findPriorReviewsForBranch,
+	isRealBranch,
+	isUserTriaged,
+	latestTriagedEntry,
 	listRecentRepos,
 	listRepoReviews,
 	loadReview,
+	loadReviewCheckpoint,
 	saveReviewReport,
 	saveTriageState,
 } from "../src/local/history.ts";
 import { discardPendingRun, listPendingRuns, openRun } from "../src/local/run.ts";
 import {
+	carryPriorTriage,
 	collectReportFindings,
 	initialTriageState,
 	setDecision,
@@ -262,7 +268,14 @@ describe("local history, triage, and fix-spec", () => {
 			repoPath: "/tmp/demo",
 			scope: "working-tree",
 			source: "tui",
+			checkpoint: { ledger: {}, settingsDigest: "s1", policySha: "p1" },
 		});
+		assert.deepEqual(loadReviewCheckpoint(histDir, report.repo, saved.id), {
+			ledger: {},
+			settingsDigest: "s1",
+			policySha: "p1",
+		});
+		assert.equal("ledger" in saved.report, false);
 		assert.equal(listRepoReviews(histDir, report.repo).length, 1);
 		assert.equal(listRecentRepos(histDir).length, 1);
 
@@ -297,7 +310,44 @@ describe("local history, triage, and fix-spec", () => {
 		const prior = findLatestReviewForBranch(histDir, report.repo, "feat/tui", agentRun.id, { preferTriaged: true });
 		assert.ok(prior);
 		assert.equal(prior.id, saved.id);
+		// `beforeCreatedAt` excludes reviews at or after the timestamp (used when viewing older history entries)
+		assert.equal(
+			findLatestReviewForBranch(histDir, report.repo, "feat/tui", undefined, {
+				beforeCreatedAt: saved.meta.createdAt,
+			}),
+			undefined,
+		);
+		assert.equal(isUserTriaged(agentRun.meta, agentRun.triage), false);
+		assert.equal(isUserTriaged(saved.meta, triage), true);
+		const priorPair = findPriorReviewsForBranch(histDir, report.repo, "feat/tui", {
+			excludeId: "nonexistent",
+		});
+		assert.ok(priorPair.prior);
+		assert.ok(priorPair.priorTriage);
+		const olderCheck = findPriorReviewsForBranch(histDir, report.repo, "feat/tui", {
+			excludeId: saved.id,
+			beforeCreatedAt: saved.meta.createdAt,
+		});
+		assert.equal(olderCheck.hasNewer, true);
+		assert.equal(olderCheck.prior, undefined);
+		// `carryPriorTriage` carries drops (never blocking) and notes, leaves prior `keep` undecided, and emits statuses
+		const carried = carryPriorTriage(report, initialTriageState(report), {
+			prior: { report: agentRun.report, triage: agentRun.triage },
+			priorTriage: { report: prior.report, triage: prior.triage },
+		});
+		assert.equal(carried.carriedDrops, 1);
+		assert.equal(carried.carriedNotes, 1);
+		assert.equal(carried.triage.decisions["fp-worth"], "drop");
+		assert.equal(carried.triage.decisions["fp-high"], undefined);
+		assert.equal(carried.triage.decisions["fp-block"], "keep");
+		assert.equal(carried.triage.notes["fp-high"], "Handle in caller instead");
+		assert.equal(carried.statuses.get("fp-high"), "persisting");
 		// Detached / generic branch labels never cross-match unrelated reviews
+		assert.equal(isRealBranch("feat/tui"), true);
+		assert.equal(isRealBranch("HEAD"), false);
+		assert.equal(isRealBranch("WIP"), false);
+		assert.equal(isRealBranch(undefined), false);
+		assert.equal(latestTriagedEntry(listRepoReviews(histDir, report.repo))?.meta.id, saved.id);
 		assert.equal(findLatestReviewForBranch(histDir, report.repo, "HEAD"), undefined);
 		assert.equal(findLatestReviewForBranch(histDir, report.repo, "WIP"), undefined);
 
@@ -342,6 +392,7 @@ describe("local history, triage, and fix-spec", () => {
 		assert.equal(readFileSync(outPath, "utf8"), md);
 
 		deleteReview(histDir, report.repo, saved.id);
+		assert.equal(loadReviewCheckpoint(histDir, report.repo, saved.id), undefined);
 		// Saving triage after a review was deleted/pruned refuses to leave an orphan `.triage.json`
 		assert.throws(() => saveTriageState(histDir, report.repo, saved.id, triage), /no longer exists/);
 		deleteReview(histDir, report.repo, agentRun.id);

@@ -9,11 +9,11 @@ import {
 	type TaskId,
 } from "@earendil-works/pi-durable";
 import { SERVER_DEFAULTS } from "../config/constants.ts";
-import type { FindingImpact, Severity } from "../core/finding.ts";
+import type { FindingDisposition, FindingStatus, LedgerEntry } from "../core/ledger.ts";
 import type { PrKey } from "../core/pr-key.ts";
 import type { Command } from "../github/events.ts";
 
-export type { PrKey };
+export type { FindingDisposition, FindingStatus, LedgerEntry, PrKey };
 
 export type ReviewReason =
 	| "opened"
@@ -125,36 +125,6 @@ export const PrStateDoc = defineDocFamily<PrState, { installationId: number }>({
 	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 20,
 });
 
-export type FindingStatus = "open" | "fixed" | "unknown" | "waived" | "suppressed";
-export type FindingDisposition = "fix" | "worth" | "minor" | "refuted" | "merged" | "preexisting" | "design";
-export type LedgerEntry = {
-	fp: string;
-	origin: string;
-	rule: string;
-	path: string;
-	startLine: number;
-	endLine: number;
-	side: "LEFT" | "RIGHT";
-	severity: Severity;
-	title: string;
-	deterministic: boolean;
-	blocking: boolean;
-	status: FindingStatus;
-	firstSeenSha: string;
-	lastSeenSha: string;
-	commentId: number | null;
-	threadId: string | null;
-	inSummary: boolean;
-	waiver: { by: string; reason: string; at: number } | null;
-	suppressedBy: string | null;
-	verify?: "confirmed" | "unverified";
-	impact?: FindingImpact;
-	disposition?: FindingDisposition;
-	/** Short claim excerpt (<=600 chars) for open-finding recheck on later pushes. */
-	claim?: string;
-	resolvedBy?: string | null;
-	recheck?: { sha: string; status: "confirmed" | "fixed" | "unverified"; note?: string };
-};
 export type Ledger = { entries: Record<string, LedgerEntry> };
 
 export const LedgerDoc = defineDocFamily<Ledger, null>({

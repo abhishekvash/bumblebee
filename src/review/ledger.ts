@@ -40,10 +40,34 @@ function dispositionOf(f: Finding, commentId: number | null, inSummary: boolean)
 }
 
 function claimExcerpt(f: Finding): string {
-	return [f.title, f.meta?.trigger ? `Trigger: ${f.meta.trigger}` : "", f.body.trim()]
+	const full = [f.title, f.meta?.trigger ? `Trigger: ${f.meta.trigger}` : "", f.body.trim()]
 		.filter(Boolean)
-		.join(" — ")
-		.slice(0, 600);
+		.join(" — ");
+	if (full.length <= 600) return full;
+	const sites = f.meta?.alsoAffected;
+	if (!sites || sites.length === 0) return full.slice(0, 600);
+	const suffix = `\nAlso affected: ${sites.join(", ")}`.slice(0, 400);
+	const head = full.slice(0, Math.max(200, 600 - suffix.length));
+	return head.includes(sites[0] ?? "") ? full.slice(0, 600) : `${head}${suffix}`;
+}
+
+function mergeRelatedPaths(
+	f: Finding,
+	prevPaths: readonly string[] | undefined,
+	reviewedPaths: ReadonlySet<string> | undefined,
+	prPaths: ReadonlySet<string> | undefined,
+): string[] | undefined {
+	const current = (f.meta?.alsoAffected ?? [])
+		.map((s) => s.replace(/:\d+(?:-\d+)?$/, ""))
+		.filter((p) => p && p !== f.path);
+	// Current consolidation is authoritative for paths reviewed in this run; preserve only unreviewed, still-in-PR
+	// siblings from `prev` so incremental re-reports don't drop untouched siblings and fixed siblings never stick.
+	const kept =
+		reviewedPaths && prevPaths?.length
+			? prevPaths.filter((p) => p !== f.path && !reviewedPaths.has(p) && (!prPaths || prPaths.has(p)))
+			: [];
+	const merged = [...new Set([...current, ...kept])];
+	return merged.length > 0 ? merged : undefined;
 }
 
 export function reconcileLedger(a: {
@@ -55,6 +79,10 @@ export function reconcileLedger(a: {
 	threadByComment: ReadonlyMap<number, ThreadState>;
 	botLogin: string;
 	recheckVerdicts?: Readonly<Record<string, { status: "fixed" | "still_open" | "unverified"; note?: string }>>;
+	/** Paths reviewed in this run (`deltaPaths`), used to make `relatedPaths` authoritative for reviewed files only. */
+	reviewedPaths?: ReadonlySet<string>;
+	/** All paths currently in the PR (`changedPaths`), used to prune reverted/deleted `relatedPaths`. */
+	prPaths?: ReadonlySet<string>;
 }): {
 	nextLedger: Record<string, LedgerEntry>;
 	fixedNow: LedgerEntry[];
@@ -80,6 +108,7 @@ export function reconcileLedger(a: {
 		const verify = f.meta?.verify === "confirmed" || f.meta?.verify === "unverified" ? f.meta.verify : prev?.verify;
 		const impact = f.meta?.impact ?? prev?.impact;
 		const claim = claimExcerpt(f) || prev?.claim;
+		const relatedPaths = mergeRelatedPaths(f, prev?.relatedPaths, a.reviewedPaths, a.prPaths);
 		const disposition = dispositionOf(f, commentId, inSummary);
 
 		nextLedger[pl.fp] = {
@@ -106,6 +135,7 @@ export function reconcileLedger(a: {
 			...(impact !== undefined ? { impact } : {}),
 			disposition,
 			...(claim ? { claim } : {}),
+			...(relatedPaths ? { relatedPaths } : {}),
 			...(resolvedBy !== undefined ? { resolvedBy } : {}),
 			...(prev?.recheck ? { recheck: prev.recheck } : {}),
 		};

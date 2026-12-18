@@ -22,11 +22,15 @@ function render(r: LocalReport, format: LocalFormat): string {
 	const code = (t: string) => (md ? `\`${t}\`` : t);
 	const out: string[] = [];
 	const short = (s: string) => s.slice(0, 7);
+	const inc = r.incremental;
+	const incNote = inc
+		? ` · incremental (${inc.deltaFiles}/${inc.totalFiles} since ${short(inc.fromSha)}${inc.rechecked ? `, rechecked ${inc.rechecked}` : ""}${inc.fixed ? `, ${inc.fixed} fixed` : ""})`
+		: "";
 	out.push(
 		md
 			? `# Bumblebee review: ${code(r.head.ref)} (${short(r.head.sha)}) against ${code(r.base.ref)} (${short(r.base.sha)})`
 			: `Bumblebee review: ${r.head.ref} (${short(r.head.sha)}) against ${r.base.ref} (${short(r.base.sha)})`,
-		`${r.files} file(s) · ${r.plan.units} unit(s) · ${r.plan.lines} line(s)${r.plan.size !== "normal" ? ` · size: ${r.plan.size}` : ""}`,
+		`${r.files} file(s) · ${r.plan.units} unit(s) · ${r.plan.lines} line(s)${r.plan.size !== "normal" ? ` · size: ${r.plan.size}` : ""}${incNote}`,
 		"",
 	);
 

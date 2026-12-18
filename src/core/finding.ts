@@ -27,6 +27,8 @@ export type FindingMeta = {
 	readonly areaId?: number;
 	readonly placement?: FindingPlacement;
 	readonly mergedInto?: string;
+	/** Distinct `path:line` sites collapsed into this keeper by consolidation (repeated defect pattern). */
+	readonly alsoAffected?: readonly string[];
 	readonly rank?: number;
 	/** Wanted inline by the consolidator, kept off the PR only by the repo's `maxInline` cap (still a fix). */
 	readonly capped?: boolean;

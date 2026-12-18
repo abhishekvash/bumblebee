@@ -8,7 +8,14 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { isRecord } from "../core/errors.ts";
-import { initialTriageState, type TriageCounts, type TriageState, triageCounts } from "./triage.ts";
+import type { LedgerEntry } from "../core/ledger.ts";
+import {
+	initialTriageState,
+	type PriorReviewRef,
+	type TriageCounts,
+	type TriageState,
+	triageCounts,
+} from "./triage.ts";
 import type { LocalHistorySource, LocalReport, LocalReviewScope } from "./types.ts";
 
 const MAX_REVIEWS_PER_REPO = 30;
@@ -45,6 +52,18 @@ export type SavedReview = {
 	meta: ReviewHistoryMeta;
 	report: LocalReport;
 	triage: TriageState;
+};
+
+/**
+ * Internal incremental-resume baseline stored alongside `<id>.report.json` as `<id>.checkpoint.json`, keeping
+ * server persistence types (`LedgerEntry`) out of the public `LocalReport` DTO and `--format json` output.
+ */
+export type LocalReviewCheckpoint = {
+	ledger: Record<string, LedgerEntry>;
+	unreadPaths?: string[];
+	parentHeadSha?: string;
+	settingsDigest: string;
+	policySha: string;
 };
 
 export type RecentRepo = {
@@ -169,11 +188,19 @@ export function listRecentRepos(historyDir: string): RecentRepo[] {
 	return out.sort((a, b) => b.lastOpenedAt - a.lastOpenedAt);
 }
 
-/** Persist a completed `LocalReport` + initial `TriageState`, pruning beyond 30 reviews per repo. */
+const REVIEW_FILE_EXTS = [".meta.json", ".report.json", ".triage.json", ".checkpoint.json"] as const;
+
+/** Persist a completed `LocalReport` + initial `TriageState` (and optional incremental checkpoint), pruning beyond 30 reviews per repo. */
 export function saveReviewReport(
 	historyDir: string,
 	report: LocalReport,
-	opts: { repoPath: string; scope: LocalReviewScope; source: LocalHistorySource; now?: number },
+	opts: {
+		repoPath: string;
+		scope: LocalReviewScope;
+		source: LocalHistorySource;
+		now?: number;
+		checkpoint?: LocalReviewCheckpoint;
+	},
 ): SavedReview {
 	const now = opts.now ?? Date.now();
 	const repoDir = join(historyDir, safeKey(report.repo));
@@ -204,6 +231,7 @@ export function saveReviewReport(
 
 	writeAtomic(join(repoDir, `${id}.report.json`), stamped);
 	writeAtomic(join(repoDir, `${id}.triage.json`), triage);
+	if (opts.checkpoint) writeAtomic(join(repoDir, `${id}.checkpoint.json`), opts.checkpoint);
 	writeAtomic(join(repoDir, `${id}.meta.json`), meta);
 	touchRecentRepo(historyDir, report.repo, opts.repoPath, now);
 	pruneRepoHistory(repoDir, MAX_REVIEWS_PER_REPO);
@@ -217,7 +245,7 @@ export function hasTriageOverrides(triage: TriageState): boolean {
 }
 
 /** True when the user has interacted with a saved review's triage state (used to protect active TUI sessions). */
-function isUserTriaged(meta: ReviewHistoryMeta, triage: TriageState): boolean {
+export function isUserTriaged(meta: ReviewHistoryMeta, triage: TriageState): boolean {
 	return (
 		triage.updatedAt > meta.createdAt ||
 		Boolean(triage.exportedPath) ||
@@ -273,7 +301,7 @@ function pruneRepoHistory(repoDir: string, keep: number): void {
 	}
 	for (const stale of entries.slice(keep)) {
 		if (protectedIds.has(stale.id)) continue;
-		for (const ext of [".meta.json", ".report.json", ".triage.json"]) {
+		for (const ext of REVIEW_FILE_EXTS) {
 			rmSync(join(repoDir, `${stale.id}${ext}`), { force: true });
 		}
 	}
@@ -330,35 +358,107 @@ export function saveTriageState(historyDir: string, repoId: string, id: string, 
 	writeAtomic(join(repoDir, `${id}.triage.json`), triage);
 }
 
+export function loadReviewCheckpoint(
+	historyDir: string,
+	repoId: string,
+	id: string,
+): LocalReviewCheckpoint | undefined {
+	const raw = readJson(join(historyDir, safeKey(repoId), `${id}.checkpoint.json`));
+	if (!isRecord(raw) || !isRecord(raw.ledger)) return undefined;
+	if (typeof raw.settingsDigest !== "string" || typeof raw.policySha !== "string") return undefined;
+	const unreadPaths = Array.isArray(raw.unreadPaths)
+		? raw.unreadPaths.filter((p): p is string => typeof p === "string")
+		: undefined;
+	return {
+		ledger: raw.ledger as Record<string, LedgerEntry>,
+		...(unreadPaths && unreadPaths.length > 0 ? { unreadPaths } : {}),
+		...(typeof raw.parentHeadSha === "string" && raw.parentHeadSha ? { parentHeadSha: raw.parentHeadSha } : {}),
+		settingsDigest: raw.settingsDigest,
+		policySha: raw.policySha,
+	};
+}
+
 export function deleteReview(historyDir: string, repoId: string, id: string): void {
 	const repoDir = join(historyDir, safeKey(repoId));
-	for (const ext of [".meta.json", ".report.json", ".triage.json"]) {
+	for (const ext of REVIEW_FILE_EXTS) {
 		rmSync(join(repoDir, `${id}${ext}`), { force: true });
 	}
+}
+
+/** True when `branch` names an actual branch (excludes detached/generic `HEAD`, `WIP`, and empty labels). */
+export function isRealBranch(branch: string | undefined): branch is string {
+	return Boolean(branch) && branch !== "HEAD" && branch !== "WIP";
+}
+
+/** Pick the most recently user-triaged entry (ranked by `triage.updatedAt`, then `meta.createdAt`). */
+export function latestTriagedEntry(entries: readonly ReviewHistoryEntry[]): ReviewHistoryEntry | undefined {
+	return [...entries]
+		.filter((e) => isUserTriaged(e.meta, e.triage))
+		.sort((a, b) => b.triage.updatedAt - a.triage.updatedAt || b.meta.createdAt - a.meta.createdAt)[0];
 }
 
 /**
  * Find the most recent saved review for the same repo & real branch (for cross-iteration `--agent` memory).
  * Detached-HEAD / generic labels (`HEAD`, `WIP`, empty) never cross-match unrelated reviews.
- * When `preferTriaged` is true, returns the most recently updated review on that branch carrying explicit
- * user drop decisions or guidance notes (so TUI drops & notes survive across consecutive `--agent` iterations).
+ * When `preferTriaged` is true, returns the most recently updated review with user triage interaction (`isUserTriaged`).
  */
 export function findLatestReviewForBranch(
 	historyDir: string,
 	repoId: string,
 	branch: string,
 	excludeId?: string,
-	opts: { preferTriaged?: boolean } = {},
+	opts: { preferTriaged?: boolean; beforeCreatedAt?: number } = {},
 ): SavedReview | undefined {
-	if (!branch || branch === "HEAD" || branch === "WIP") return undefined;
-	const list = listRepoReviews(historyDir, repoId).filter((e) => e.meta.id !== excludeId && e.meta.branch === branch);
+	if (!isRealBranch(branch)) return undefined;
+	const list = listRepoReviews(historyDir, repoId).filter(
+		(e) =>
+			e.meta.id !== excludeId &&
+			e.meta.branch === branch &&
+			(opts.beforeCreatedAt === undefined || e.meta.createdAt < opts.beforeCreatedAt),
+	);
 	if (list.length === 0) return undefined;
 	if (opts.preferTriaged) {
-		const triaged = [...list]
-			.filter((e) => isUserTriaged(e.meta, e.triage))
-			.sort((a, b) => b.triage.updatedAt - a.triage.updatedAt || b.meta.createdAt - a.meta.createdAt)[0];
+		const triaged = latestTriagedEntry(list);
 		if (triaged) return loadReview(historyDir, repoId, triaged.meta.id);
 	}
 	const first = list[0];
 	return first ? loadReview(historyDir, repoId, first.meta.id) : undefined;
+}
+
+/**
+ * Resolve both the immediately previous review (`prior`) and the most recently triaged review (`priorTriage`) for a
+ * real branch in a single history scan, loading the matching report at most once when both point to the same review.
+ * Detached / generic branch labels (`HEAD`, `WIP`, empty) return `{}`.
+ */
+export function findPriorReviewsForBranch(
+	historyDir: string,
+	repoId: string,
+	branch: string | undefined,
+	opts: { excludeId?: string; beforeCreatedAt?: number; includeTriaged?: boolean } = {},
+): { prior?: PriorReviewRef; priorTriage?: PriorReviewRef; hasNewer?: boolean } {
+	if (!isRealBranch(branch)) return {};
+	const branchEntries = listRepoReviews(historyDir, repoId).filter((e) => e.meta.branch === branch);
+	const before = opts.beforeCreatedAt;
+	const hasNewer =
+		before !== undefined ? branchEntries.some((e) => e.meta.id !== opts.excludeId && e.meta.createdAt > before) : false;
+	const list = branchEntries.filter(
+		(e) => e.meta.id !== opts.excludeId && (before === undefined || e.meta.createdAt < before),
+	);
+	if (list.length === 0) return hasNewer ? { hasNewer } : {};
+	const latestEntry = list[0];
+	const triagedEntry = opts.includeTriaged !== false ? latestTriagedEntry(list) : undefined;
+	const prior = latestEntry
+		? { report: loadReview(historyDir, repoId, latestEntry.meta.id)?.report, triage: latestEntry.triage }
+		: undefined;
+	const resolvedPrior = prior?.report ? { report: prior.report, triage: prior.triage } : undefined;
+	let resolvedTriaged: PriorReviewRef | undefined;
+	if (triagedEntry && triagedEntry.meta.id !== latestEntry?.meta.id) {
+		const loaded = loadReview(historyDir, repoId, triagedEntry.meta.id);
+		if (loaded) resolvedTriaged = { report: loaded.report, triage: loaded.triage };
+	}
+	return {
+		...(resolvedPrior ? { prior: resolvedPrior } : {}),
+		...(resolvedTriaged ? { priorTriage: resolvedTriaged } : {}),
+		...(hasNewer ? { hasNewer } : {}),
+	};
 }

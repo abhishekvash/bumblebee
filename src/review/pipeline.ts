@@ -9,7 +9,7 @@ import { type BaseConfig, loadBaseConfig, matchesAny } from "../config/repo-conf
 import { errorMessage } from "../core/errors.ts";
 import type { Finding } from "../core/finding.ts";
 import { redactSecrets } from "../core/redact.ts";
-import { git, isAncestor, prDiff, type Workspace } from "../git/workspace.ts";
+import { git, isLinearHistory, prDiff, type Workspace } from "../git/workspace.ts";
 import { graphFor } from "../index/imports.ts";
 import { binResolver, runScanners, type ScannerSettings, scannersFor } from "../scanners/registry.ts";
 import type { ScanResult } from "../scanners/types.ts";
@@ -110,6 +110,12 @@ export type ReviewSource =
 			 * (created once before `openRun()` so rate-limit retries never re-snapshot or drift).
 			 */
 			headInMirror?: boolean;
+			/**
+			 * When `lastReviewedSha` is a synthetic WIP snapshot (not a direct ancestor of `head`), verify linear
+			 * history (no merge commits) between the real `HEAD` commits `from..to` on the mirror before allowing a tree
+			 * delta against `lastReviewedSha`. Still falls back to full if `lastReviewedSha` is missing or not linear.
+			 */
+			deltaLineage?: { readonly from: string; readonly to: string };
 			/**
 			 * Optional separate trusted policy base commit/ref (used in `uncommitted-only` mode so policy comes from
 			 * the default branch rather than the branch under review's `HEAD`).
@@ -304,13 +310,16 @@ export async function prepare(i: PrepareInput): Promise<Prepared> {
 	if (!i.full && i.lastReviewedSha && i.lastReviewedSha !== at.headSha) {
 		// a merge in the range (the author merged the base branch in, "Update branch") brings upstream commits into
 		// lastReviewed..head: an incremental review would review code the author didn't write. Review in full instead.
-		const ancestor = await isAncestor(co.mirror, i.lastReviewedSha, at.headSha);
-		const merged =
-			ancestor &&
-			(
-				await git(co.mirror, ["rev-list", "--merges", "--max-count=1", `${i.lastReviewedSha}..${at.headSha}`])
-			).trim() !== "";
-		if (ancestor && !merged) {
+		const linear = await isLinearHistory(co.mirror, i.lastReviewedSha, at.headSha);
+		const lineage = i.source.kind === "local" ? i.source.deltaLineage : undefined;
+		const canDiffSnapshot =
+			!linear &&
+			lineage !== undefined &&
+			(await isLinearHistory(co.mirror, lineage.from, lineage.to)) &&
+			(await git(co.mirror, ["cat-file", "-e", `${i.lastReviewedSha}^{commit}`])
+				.then(() => true)
+				.catch(() => false));
+		if (linear || canDiffSnapshot) {
 			const delta = await changedPathsOf(co.mirror, i.lastReviewedSha, at.headSha);
 			// fall back to full when the delta is most of the PR
 			if (delta.length > 0 && delta.length <= Math.max(1, changedPaths.length * 0.5)) {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { type Finding, fingerprint } from "../src/core/finding.ts";
 import type { LedgerEntry } from "../src/durable/docs.ts";
+import { applyConsolidation } from "../src/review/consolidate.ts";
 import { type FunnelWork, finalizeFunnel, funnelSummary } from "../src/review/funnel.ts";
 import { computeGate } from "../src/review/gate.ts";
 import { clean, parseFps } from "../src/review/markers.ts";
@@ -273,5 +274,52 @@ describe("funnel & render determinism", () => {
 		}).summary;
 		assert.ok(!writerSummary.includes("### Fix before merge"));
 		assert.match(writerSummary, /1 finding\(s\) whose thread you resolved are not listed/);
+	});
+
+	it("applyConsolidation preserves distinct merged pattern sites in alsoAffected and body", () => {
+		const sibling: Finding = {
+			...ocrFinding,
+			path: "src/routes/orders.ts",
+			startLine: 42,
+			endLine: 45,
+			anchorText: "return order.user.id",
+		};
+		const siblingSameFile: Finding = {
+			...ocrFinding,
+			path: "src/routes/orders.ts",
+			startLine: 88,
+			endLine: 88,
+			anchorText: "return order.items.length",
+		};
+		const s1Fp = fingerprint(sibling);
+		const s2Fp = fingerprint(siblingSameFile);
+		const merged = applyConsolidation([ocrFinding, sibling, siblingSameFile], {
+			status: "done",
+			findings: 3,
+			groups: 1,
+			inline: 1,
+			merged: 2,
+			forced: 0,
+			missing: 0,
+			reads: 0,
+			tokens: 100,
+			usd: 0,
+			placements: {
+				[ocrFp]: {
+					inline: true,
+					rank: 1,
+					body: "Null dereference pattern. Also see src/routes/orders.ts:42.",
+				},
+				[s1Fp]: { inline: false, mergedInto: ocrFp },
+				[s2Fp]: { inline: false, mergedInto: ocrFp },
+			},
+		});
+		const keeper = merged.find((f) => fingerprint(f) === ocrFp);
+		assert.ok(keeper);
+		assert.deepEqual(keeper.meta?.alsoAffected, ["src/routes/orders.ts:42-45", "src/routes/orders.ts:88"]);
+		// :42 was already mentioned; :88 must be appended under Also affected
+		assert.match(keeper.body, /\*\*Also affected:\*\*/);
+		assert.ok(keeper.body.includes("`src/routes/orders.ts:88`"), keeper.body);
+		assert.ok(!keeper.body.includes("`src/routes/orders.ts:42-45`"), keeper.body);
 	});
 });

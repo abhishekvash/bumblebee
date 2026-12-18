@@ -100,6 +100,16 @@ export type LocalReport = {
 	includedUntracked?: string[];
 	/** Policy or config-touch warning (e.g. diff touches `.bumblebee/` or `.gitignore`). */
 	policyWarning?: string;
+	/** Incremental delta metadata when this run built on a prior saved review of the same branch. */
+	incremental?: {
+		fromReviewId: string;
+		fromSha: string;
+		deltaFiles: number;
+		totalFiles: number;
+		rechecked?: number;
+		fixed?: number;
+		stillOpen?: number;
+	};
 	/** What the run measured about itself: where the time went, and the verifier's counts. */
 	measured?: {
 		timings?: ProgressTimings;

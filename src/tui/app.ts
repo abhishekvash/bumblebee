@@ -12,6 +12,8 @@ import { errorMessage } from "../core/errors.ts";
 import { defaultExportPath, exportFixSpec, type FixSpecItem, renderFixSpec } from "../local/fix-spec.ts";
 import {
 	deleteReview,
+	findPriorReviewsForBranch,
+	isUserTriaged,
 	lastBaseFor,
 	listRecentRepos,
 	listRepoReviews,
@@ -34,7 +36,7 @@ import {
 } from "../local/repo.ts";
 import { reviewLocal } from "../local/review.ts";
 import { discardPendingRun, listPendingRuns, type PendingRunInfo } from "../local/run.ts";
-import type { TriagedFinding, TriageState } from "../local/triage.ts";
+import { carryPriorTriage, initialTriageState, type TriagedFinding, type TriageState } from "../local/triage.ts";
 import type { LocalReport } from "../local/types.ts";
 import { setLogWriter } from "../log.ts";
 import { copyToClipboard, openInEditor } from "./clipboard.ts";
@@ -386,15 +388,47 @@ export class BumblebeeTuiApp {
 		this.tui.requestRender(true);
 	}
 
+	#loadIntoTriage(
+		report: LocalReport,
+		opts: { savedId?: string; triage?: TriageState; createdAt?: number; seedOverrides: boolean },
+	): { carriedDrops: number; carriedNotes: number } {
+		const baseTriage = opts.triage ?? initialTriageState(report);
+		const { prior, priorTriage, hasNewer } = findPriorReviewsForBranch(
+			this.#config.paths.localHistory,
+			report.repo,
+			report.branch,
+			{
+				...(opts.savedId ? { excludeId: opts.savedId } : {}),
+				...(opts.createdAt !== undefined ? { beforeCreatedAt: opts.createdAt } : {}),
+				includeTriaged: opts.seedOverrides,
+			},
+		);
+		// Never auto-seed when viewing an older history entry, and never stamp/persist auto-seeded overrides until the
+		// user explicitly edits or exports (so opening a review cannot outrank a newer triaged review's `updatedAt`).
+		const applyOverrides = opts.seedOverrides && !hasNewer;
+		const carried = carryPriorTriage(report, baseTriage, {
+			applyOverrides,
+			...(prior ? { prior } : {}),
+			...(priorTriage ? { priorTriage } : {}),
+		});
+		this.#activeReviewId = opts.savedId;
+		this.#activeReport = report;
+		this.triage.load(report, carried.triage, carried.statuses);
+		return { carriedDrops: carried.carriedDrops, carriedNotes: carried.carriedNotes };
+	}
+
 	#openHistoryEntry(entry: ReviewHistoryEntry): void {
 		const loaded = loadReview(this.#config.paths.localHistory, entry.meta.repoId, entry.meta.id);
 		if (!loaded) {
 			this.tui.flash("Could not read saved review entry.");
 			return;
 		}
-		this.#activeReviewId = loaded.id;
-		this.#activeReport = loaded.report;
-		this.triage.load(loaded.report, loaded.triage);
+		this.#loadIntoTriage(loaded.report, {
+			savedId: loaded.id,
+			triage: loaded.triage,
+			createdAt: loaded.meta.createdAt,
+			seedOverrides: !isUserTriaged(loaded.meta, loaded.triage),
+		});
 		this.#screen = "triage";
 		this.tui.requestRender(true);
 	}
@@ -453,6 +487,7 @@ export class BumblebeeTuiApp {
 					ai: cfg.ai,
 					design: cfg.design,
 					force: cfg.force,
+					...(cfg.full ? { full: true } : {}),
 					wait: cfg.wait,
 					historySource: "tui",
 					signal: abort.signal,
@@ -465,21 +500,28 @@ export class BumblebeeTuiApp {
 
 				switch (out.kind) {
 					case "done": {
-						this.#activeReviewId = out.savedId;
-						this.#activeReport = out.report;
 						const loaded =
 							out.savedId && this.#repo.kind === "repo"
 								? loadReview(this.#config.paths.localHistory, out.report.repo, out.savedId)
 								: undefined;
-						this.triage.load(out.report, loaded?.triage);
+						const carried = this.#loadIntoTriage(out.report, {
+							...(out.savedId ? { savedId: out.savedId } : {}),
+							...(loaded?.triage ? { triage: loaded.triage } : {}),
+							seedOverrides: true,
+						});
 						this.#screen = "triage";
 						this.tui.requestRender(true);
+						const carryBits = [
+							carried.carriedDrops ? `${carried.carriedDrops} drop${carried.carriedDrops === 1 ? "" : "s"}` : "",
+							carried.carriedNotes ? `${carried.carriedNotes} note${carried.carriedNotes === 1 ? "" : "s"}` : "",
+						].filter(Boolean);
+						const carrySuffix = carryBits.length ? ` · carried ${carryBits.join(", ")}` : "";
 						this.tui.flash(
 							out.report.files === 0
 								? "No changed files to review."
 								: !out.savedId
-									? `Review complete (${out.report.confidence.band}/5) — not saved to history; triage edits won't persist.`
-									: `Review complete (${out.report.confidence.band}/5).`,
+									? `Review complete (${out.report.confidence.band}/5)${carrySuffix} — not saved to history; triage edits won't persist.`
+									: `Review complete (${out.report.confidence.band}/5)${carrySuffix}.`,
 							!out.savedId && out.report.files > 0 ? 5000 : 2500,
 						);
 						return;

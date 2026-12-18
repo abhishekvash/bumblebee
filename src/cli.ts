@@ -5,7 +5,7 @@
  *   bumblebee                                  (opens TUI in interactive TTY; prints usage otherwise)
  *   bumblebee tui [--repo <path>]
  *   bumblebee review [--base <ref>] [--head <ref>] [--repo <path>] [--working-tree|--only-uncommitted|--committed]
- *                    [--no-ai] [--no-design] [--no-untracked] [--no-history] [--force] [--wait]
+ *                    [--no-ai] [--no-design] [--no-untracked] [--no-history] [--full] [--force] [--wait]
  *                    [--agent [--min-severity critical|high|medium|low] [--include-design]]
  *                    [--format text|md|json] [--out <file>]
  *   bumblebee index [path] [--ref <ref>]
@@ -44,7 +44,7 @@ const ROOT_USAGE = [
 ].join("\n");
 
 const REVIEW_USAGE =
-	"usage: bumblebee review [--base <ref>] [--head <ref>] [--repo <path>] [--working-tree|--only-uncommitted|--committed] [--no-ai] [--no-design] [--no-untracked] [--no-history] [--force] [--wait] [--agent [--min-severity critical|high|medium|low] [--include-design]] [--format text|md|json] [--out <file>]";
+	"usage: bumblebee review [--base <ref>] [--head <ref>] [--repo <path>] [--working-tree|--only-uncommitted|--committed] [--no-ai] [--no-design] [--no-untracked] [--no-history] [--full] [--force] [--wait] [--agent [--min-severity critical|high|medium|low] [--include-design]] [--format text|md|json] [--out <file>]";
 
 const VALID_MIN_SEVERITY = new Set<Severity>(["critical", "high", "medium", "low"]);
 const AGENT_STDOUT_CAP = 24_000;
@@ -315,6 +315,7 @@ async function runReviewCommand(list: readonly string[]): Promise<void> {
 	const includeDesign = bool("--include-design");
 	const noUntracked = bool("--no-untracked");
 	const noHistory = bool("--no-history");
+	const full = bool("--full");
 	const force = bool("--force");
 	const wait = bool("--wait");
 	const agent = bool("--agent");
@@ -378,6 +379,7 @@ async function runReviewCommand(list: readonly string[]): Promise<void> {
 			includeUntracked: !noUntracked,
 			ai: !noAi,
 			design: !noDesign,
+			full,
 			force,
 			wait,
 			...(!noHistory ? { historySource: agent ? "agent" : "cli" } : {}),
@@ -474,7 +476,7 @@ async function handleAgentOutcome(
 	},
 ): Promise<void> {
 	const { defaultExportPath, exportFixSpec, renderFixSpec, selectAgentFindings } = await import("./local/fix-spec.ts");
-	const { findLatestReviewForBranch } = await import("./local/history.ts");
+	const { findPriorReviewsForBranch } = await import("./local/history.ts");
 	const { renderLocal } = await import("./local/render.ts");
 
 	switch (out.kind) {
@@ -542,19 +544,16 @@ async function handleAgentOutcome(
 			}
 
 			const config = loadLocalConfig();
-			const branchKey = r.branch && r.branch !== "HEAD" && r.branch !== "WIP" ? r.branch : undefined;
-			const priorLatest = branchKey
-				? findLatestReviewForBranch(config.paths.localHistory, r.repo, branchKey, out.savedId)
-				: undefined;
-			const priorTriaged = branchKey
-				? findLatestReviewForBranch(config.paths.localHistory, r.repo, branchKey, out.savedId, { preferTriaged: true })
-				: undefined;
+			const { prior, priorTriage } = findPriorReviewsForBranch(
+				config.paths.localHistory,
+				r.repo,
+				r.branch,
+				out.savedId ? { excludeId: out.savedId } : {},
+			);
 			const { items, suppressedByPriorDrop } = selectAgentFindings(r, {
 				minSeverity: opts.minSeverity,
-				...(priorLatest ? { prior: { report: priorLatest.report, triage: priorLatest.triage } } : {}),
-				...(priorTriaged && priorTriaged.id !== priorLatest?.id
-					? { priorTriage: { report: priorTriaged.report, triage: priorTriaged.triage } }
-					: {}),
+				...(prior ? { prior } : {}),
+				...(priorTriage ? { priorTriage } : {}),
 			});
 
 			// Any incomplete security scanner or blocking check with 0 code findings is unfixable in working tree -> exit 2

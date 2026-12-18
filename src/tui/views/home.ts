@@ -19,6 +19,7 @@ export type LaunchConfig = {
 	ai: boolean;
 	design: boolean;
 	force: boolean;
+	full?: boolean;
 	wait: boolean;
 	includeUntracked: boolean;
 };
@@ -78,6 +79,7 @@ export class HomeView {
 	#ai = true;
 	#design = true;
 	#force = false;
+	#full = false;
 	#wait = false;
 	#includeUntracked = true;
 	#optionsOpen = false;
@@ -217,6 +219,7 @@ export class HomeView {
 			ai: this.#ai,
 			design: this.#design,
 			force: this.#force,
+			full: this.#full,
 			wait: this.#wait,
 			includeUntracked: this.#includeUntracked,
 		};
@@ -277,6 +280,11 @@ export class HomeView {
 		}
 		if (matchesKey(data, "f")) {
 			this.#force = !this.#force;
+			this.#cb.requestRender();
+			return true;
+		}
+		if (matchesKey(data, "shift+f")) {
+			this.#full = !this.#full;
 			this.#cb.requestRender();
 			return true;
 		}
@@ -449,6 +457,7 @@ export class HomeView {
 				`Design: ${this.#design ? theme.success("on") : theme.muted("off")} [g]`,
 				`Wait on limit: ${this.#wait ? theme.honey("on") : theme.muted("off")} [w]`,
 				`Force large: ${this.#force ? theme.warning("on") : theme.muted("off")} [f]`,
+				`Full (no delta): ${this.#full ? theme.honey("on") : theme.muted("off")} [F]`,
 				`Untracked: ${this.#includeUntracked ? theme.success("on") : theme.muted("off")} [u]`,
 				...(this.#scope === "committed" ? [`Head: ${this.#headOverride ?? "HEAD"} [H]`] : []),
 			].join("   ");

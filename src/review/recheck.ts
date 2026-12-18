@@ -15,10 +15,14 @@ import { errorMessage } from "../core/errors.ts";
 import { type Finding, fingerprint, SEVERITY_RANK } from "../core/finding.ts";
 import type { LedgerEntry } from "../durable/docs.ts";
 import type { AnyRuntime } from "../durable/util.ts";
+import { prDiff } from "../git/workspace.ts";
+import { graphFor } from "../index/imports.ts";
 import { services } from "../runtime.ts";
 import { countsTowardMerge } from "./confidence.ts";
 import { fitDiff } from "./diff-budget.ts";
 import { checkQuotes, type Evidence, EvidenceZod, related } from "./evidence.ts";
+import type { Prepared } from "./pipeline.ts";
+import { buildCallerIndex, formatRepoTree, listRepoPaths } from "./repo-context.ts";
 import { chunkByFile, digest } from "./verify.ts";
 
 export type RecheckStatus = "fixed" | "still_open" | "unverified";
@@ -49,8 +53,8 @@ const INSTRUCTIONS = `You are checking whether previously reported code-review f
 For each finding id, read the current HEAD code around the cited location (and trace callers/helpers if needed; line numbers refer to the older commit where it was last seen and may have shifted).
 
 Answer for EVERY id:
-- fixed: you verified from the CURRENT HEAD code that the defect is genuinely resolved (or the vulnerable path was removed/guarded). You MUST provide exact code quote(s) read with read_file in this conversation proving it is handled. Ignore comments claiming "fixed" unless the actual logic fixes it.
-- still_open: the defect still exists at HEAD. You MUST provide exact code quote(s) read with read_file showing the defect still present.
+- fixed: you verified from the CURRENT HEAD code that the defect is genuinely resolved (or the vulnerable path was removed/guarded). You MUST provide exact code quote(s) read with read_file in this conversation proving it is handled. Ignore comments claiming "fixed" unless the actual logic fixes it. If the finding describes a repeated pattern with an \`Also affected:\` list of sibling sites, verify ALL listed sites are fixed and include at least one exact code quote for the primary file AND every still-present sibling file before answering \`fixed\`.
+- still_open: the defect still exists at HEAD (including any unfixed sibling site in an \`Also affected:\` list). You MUST provide exact code quote(s) read with read_file showing the defect still present.
 - unverified: you cannot conclusively quote code proving either way.
 
 Work in 1-2 batches of read_file calls (using exact paths from the cited findings, caller/import index, and repository file tree) for all ids in the chunk, then submit your structured JSON result once.
@@ -96,7 +100,9 @@ export function selectRecheckCandidates(a: {
 		// what Merge Confidence counts (a medium the consolidator demoted doesn't): only those are worth an Opus recheck
 		const activeDisp = countsTowardMerge(e);
 		if (!activeDisp) continue;
-		if (!a.prPaths.has(e.path) || a.revertedPaths?.has(e.path)) continue;
+		const allPaths = e.relatedPaths?.length ? [e.path, ...e.relatedPaths] : [e.path];
+		const anyLive = allPaths.some((p) => a.prPaths.has(p) && !a.revertedPaths?.has(p));
+		if (!anyLive) continue;
 		if (stage1Fps.has(e.fp) || overlapsStage1(e)) continue;
 
 		const thread = e.commentId !== null ? a.threadByComment.get(e.commentId) : undefined;
@@ -104,7 +110,10 @@ export function selectRecheckCandidates(a: {
 		if (thread?.isResolved && resolver && a.writerLogins.has(resolver)) continue;
 
 		const isUnknownStale = e.status === "unknown" && e.recheck?.sha !== a.headSha;
-		const touched = a.deltaPaths.has(e.path) || (a.relatedPaths?.has(e.path) ?? false);
+		const touched =
+			a.deltaPaths.has(e.path) ||
+			(a.relatedPaths?.has(e.path) ?? false) ||
+			(e.relatedPaths?.some((p) => a.deltaPaths.has(p) || (a.relatedPaths?.has(p) ?? false)) ?? false);
 		const authorResolved = thread?.isResolved === true && e.recheck?.sha !== a.headSha;
 		if (!isUnknownStale && !touched && !authorResolved) continue;
 
@@ -145,6 +154,9 @@ export async function recheckOpenFindings(
 		title: string;
 		body: string;
 		worktree: string;
+		/** Optional PR-wide changed paths & reverted paths (used to enforce per-site evidence on consolidated `fixed` verdicts). */
+		prPaths?: ReadonlySet<string>;
+		revertedPaths?: ReadonlySet<string>;
 		repoTree?: string;
 		callers?: string;
 	},
@@ -172,6 +184,7 @@ export async function recheckOpenFindings(
 		for (const e of items) {
 			const set = byFrom.get(e.lastSeenSha) ?? new Set<string>();
 			set.add(e.path);
+			for (const rp of e.relatedPaths ?? []) set.add(rp);
 			byFrom.set(e.lastSeenSha, set);
 		}
 		const diffs = await Promise.all(
@@ -248,11 +261,42 @@ export async function recheckOpenFindings(
 			seen.add(raw.id);
 
 			const { valid } = await checkQuotes(a.worktree, r.reads, raw.evidence ?? []);
+			const siblingPaths = new Set(item.relatedPaths ?? []);
 			const relevant: Evidence[] = [];
-			for (const ev of valid) if (await related(a.worktree, item.path, ev.path)) relevant.push(ev);
+			for (const ev of valid) {
+				if (siblingPaths.has(ev.path) || (await related(a.worktree, item.path, ev.path))) relevant.push(ev);
+			}
 
 			let status: RecheckStatus = raw.status;
-			if ((status === "fixed" || status === "still_open") && relevant.length === 0) status = "unverified";
+			if (status === "still_open" && relevant.length === 0) {
+				status = "unverified";
+			} else if (status === "fixed") {
+				const allPaths = item.relatedPaths?.length ? [item.path, ...item.relatedPaths] : [item.path];
+				const required = allPaths.filter((p) => (!a.prPaths || a.prPaths.has(p)) && !a.revertedPaths?.has(p));
+				const requiredSet = new Set(required);
+				if (relevant.length === 0) {
+					status = "unverified";
+				} else if (required.length > 0 && siblingPaths.size > 0) {
+					// Every still-present site (primary + siblings) needs its own checked quote; one site can't vouch for another.
+					for (const reqPath of required) {
+						let covered = false;
+						for (const ev of valid) {
+							if (ev.path === reqPath) {
+								covered = true;
+								break;
+							}
+							if (!requiredSet.has(ev.path) && (await related(a.worktree, reqPath, ev.path))) {
+								covered = true;
+								break;
+							}
+						}
+						if (!covered) {
+							status = "unverified";
+							break;
+						}
+					}
+				}
+			}
 
 			if (status === "fixed") out.fixed++;
 			else if (status === "still_open") out.stillOpen++;
@@ -273,4 +317,91 @@ export async function recheckOpenFindings(
 			detail: `${failedChunks}/${chunks.length} recheck chunk(s) failed: ${failures.join("; ").slice(0, 300)}`,
 		};
 	return out;
+}
+
+/**
+ * Shared ledger-recheck orchestration for both GitHub PR reviews and local incremental reviews: loads the import
+ * graph, expands 1-hop neighbors, selects candidates (filtering `excludeFps`), builds caller/tree context across
+ * primary and consolidated `relatedPaths`, and runs `recheckOpenFindings`.
+ */
+export async function recheckPreparedLedger(
+	runtime: AnyRuntime,
+	input: {
+		key: string;
+		prepared: Prepared;
+		ledger: Readonly<Record<string, LedgerEntry>>;
+		stage1Findings: readonly Finding[];
+		pr: { title: string; body: string };
+		excludeFps?: ReadonlySet<string>;
+		threads?: {
+			byComment: ReadonlyMap<number, { isResolved: boolean; resolvedBy?: string | null }>;
+			firstBody: ReadonlyMap<number, string>;
+			writers: ReadonlySet<string>;
+		};
+	},
+	context: Context,
+): Promise<RecheckOutcome> {
+	const s = services();
+	const p = input.prepared;
+	const graph = await graphFor(p.mirror, p.headSha, p.repo, s.config.paths.atlas).catch(() => undefined);
+	const relatedPaths = new Set<string>();
+	if (graph) {
+		for (const dp of p.deltaPaths) {
+			for (const dep of graph.imports[dp] ?? []) relatedPaths.add(dep);
+			for (const caller of graph.importedBy[dp] ?? []) relatedPaths.add(caller);
+		}
+	}
+	const prPaths = new Set(p.changedPaths);
+	const revertedPaths = new Set(p.revertedPaths ?? []);
+	let candidates = selectRecheckCandidates({
+		ledger: input.ledger,
+		headSha: p.headSha,
+		deltaPaths: new Set(p.deltaPaths),
+		prPaths,
+		revertedPaths,
+		stage1Findings: input.stage1Findings,
+		threadByComment: input.threads?.byComment ?? new Map(),
+		writerLogins: input.threads?.writers ?? new Set(),
+		relatedPaths,
+	});
+	if (input.excludeFps && input.excludeFps.size > 0) {
+		const skip = input.excludeFps;
+		candidates = candidates.filter((e) => !skip.has(e.fp));
+	}
+	const candidatePaths = [...new Set(candidates.flatMap((c) => [c.path, ...(c.relatedPaths ?? [])]))];
+	const [repoPaths, callers] =
+		candidatePaths.length > 0
+			? await Promise.all([
+					listRepoPaths(p.mirror, p.headSha, p.base.config.exclude),
+					buildCallerIndex({
+						focusPaths: candidatePaths,
+						mirror: p.mirror,
+						headSha: p.headSha,
+						worktree: p.worktree,
+						...(graph ? { graph } : {}),
+						exclude: p.base.config.exclude,
+						skipped: new Set(p.plan.skipped),
+						maxChars: 6_000,
+					}).catch(() => ""),
+				])
+			: ([[], ""] as const);
+	const repoTree = candidatePaths.length > 0 ? formatRepoTree(repoPaths, candidatePaths, 6_000) : "";
+	return recheckOpenFindings(
+		runtime,
+		{
+			key: input.key,
+			headSha: p.headSha,
+			candidates,
+			threadFirstBody: input.threads?.firstBody ?? new Map(),
+			diffFor: (fromSha, paths) => prDiff(p.mirror, fromSha, p.headSha, paths),
+			title: input.pr.title,
+			body: input.pr.body,
+			worktree: p.worktree,
+			prPaths,
+			revertedPaths,
+			...(repoTree ? { repoTree } : {}),
+			...(callers ? { callers } : {}),
+		},
+		context,
+	);
 }

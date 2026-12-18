@@ -23,6 +23,7 @@ import {
 	initialTriageState,
 	isActionableTier,
 	keepAllUndecided,
+	type PriorMatch,
 	setDecision,
 	setNote,
 	toggleDesign,
@@ -80,6 +81,7 @@ export class TriageView {
 	#report: LocalReport | undefined;
 	#triage: TriageState = { version: 1, updatedAt: 0, decisions: {}, notes: {}, includeDesign: false };
 	#allFindings: TriagedFinding[] = [];
+	#priorStatuses: ReadonlyMap<string, PriorMatch["status"]> = new Map();
 	#tab: TriageTab = "findings";
 	#filterMode: FilterTierMode = "actionable";
 	#searchQuery = "";
@@ -133,14 +135,22 @@ export class TriageView {
 		]);
 	}
 
-	load(report: LocalReport, triage?: TriageState): void {
+	load(report: LocalReport, triage?: TriageState, priorStatuses?: ReadonlyMap<string, PriorMatch["status"]>): void {
 		this.#report = report;
 		this.#allFindings = collectReportFindings(report);
 		this.#triage = triage ?? initialTriageState(report);
+		this.#priorStatuses = priorStatuses ?? new Map();
 		this.#tab = "findings";
 		this.#filterMode = "actionable";
 		this.#searchQuery = "";
 		this.#selectedIdx = 0;
+		if (this.#priorStatuses.size > 0) {
+			const visible = this.#visibleFindings();
+			if (visible[0] && this.#triage.decisions[visible[0].fp] === "drop") {
+				const firstUndecided = visible.findIndex((f) => this.#triage.decisions[f.fp] === undefined);
+				if (firstUndecided > 0) this.#selectedIdx = firstUndecided;
+			}
+		}
 		this.#narrowDetailOpen = false;
 		this.#cachedDesignMd = undefined;
 		this.#cachedBodyMd = undefined;
@@ -221,7 +231,8 @@ export class TriageView {
 			.filter((f) => this.#triage.decisions[f.fp] === "keep")
 			.map((finding) => {
 				const note = this.#triage.notes[finding.fp];
-				return { finding, ...(note ? { note } : {}) };
+				const iterationStatus = this.#priorStatuses.get(finding.fp);
+				return { finding, ...(note ? { note } : {}), ...(iterationStatus ? { iterationStatus } : {}) };
 			});
 		this.#cb.onExport({
 			report: this.#report,
@@ -435,8 +446,9 @@ export class TriageView {
 					: theme.muted("· Gate");
 		const scopeTag =
 			r.scope && r.scope !== "committed" ? theme.honey(` [${r.scope === "working-tree" ? "WIP" : "uncomm"}]`) : "";
+		const deltaTag = r.incremental ? theme.info(` [Δ ${r.incremental.deltaFiles}/${r.incremental.totalFiles}]`) : "";
 		const line1 = splitRow(
-			`${theme.honeyBold("⬢")} ${theme.bold(`${r.base.ref}..${r.head.ref}`)}${scopeTag}  ${gate}  ${confidenceMeter(r.confidence.band, theme)}`,
+			`${theme.honeyBold("⬢")} ${theme.bold(`${r.base.ref}..${r.head.ref}`)}${scopeTag}${deltaTag}  ${gate}  ${confidenceMeter(r.confidence.band, theme)}`,
 			`${theme.success(`${counts.kept} keep`)} · ${theme.muted(`${counts.dropped} drop`)} · ${theme.dim(`${counts.undecided} todo`)}`,
 			width,
 		);
@@ -506,8 +518,15 @@ export class TriageView {
 			const noteIcon = this.#triage.notes[f.fp] ? theme.honey(" ✎") : "";
 			const row1 = splitRow(`${cursor}${sev} ${theme.text(safeInline(f.title))}${noteIcon}`, dec, innerW);
 			const loc = `    ${theme.dim(`${safeInline(f.path)}:${f.line}${f.endLine > f.line ? `-${f.endLine}` : ""}`)}`;
+			const iterStatus = this.#priorStatuses.get(f.fp);
+			const row2 =
+				iterStatus === "new"
+					? splitRow(loc, theme.info("new"), innerW)
+					: iterStatus === "persisting"
+						? splitRow(loc, theme.dim("persisting"), innerW)
+						: loc;
 			lines.push(sel ? theme.selectedRow(fitLine(row1, innerW)) : fitLine(row1, innerW));
-			lines.push(fitLine(loc, innerW));
+			lines.push(fitLine(row2, innerW));
 		}
 
 		return renderCard({
@@ -559,6 +578,7 @@ export class TriageView {
 		const sev = severityBadge(f.severity, f.blocking, theme);
 		lines.push(splitRow(`${sev} ${theme.bold(safeInline(f.title))}`, dec, innerW));
 		const range = f.endLine > f.line ? `${f.line}-${f.endLine}` : `${f.line}`;
+		const iterStatus = this.#priorStatuses.get(f.fp);
 		const metaBits = [
 			theme.info(`${safeInline(f.path)}:${range}`),
 			theme.muted(safeInline(f.source)),
@@ -567,6 +587,7 @@ export class TriageView {
 				: f.deterministic
 					? theme.muted("deterministic")
 					: theme.warning("unverified"),
+			...(iterStatus === "new" ? [theme.info("new")] : iterStatus === "persisting" ? [theme.dim("persisting")] : []),
 			...(f.untracked ? [theme.honey("untracked")] : []),
 		].join("  ·  ");
 		lines.push(fitLine(metaBits, innerW));
@@ -714,6 +735,14 @@ export class TriageView {
 		if (r.measured?.timings) {
 			const mins = Math.round(r.measured.timings.totalMs / 60_000);
 			lines.push(fitLine(`  Elapsed AI time: ~${mins}m`, innerW));
+		}
+		if (r.incremental) {
+			const inc = r.incremental;
+			const parts = [`${inc.deltaFiles}/${inc.totalFiles} file(s) since ${inc.fromSha.slice(0, 7)}`];
+			if (inc.rechecked) parts.push(`rechecked ${inc.rechecked}`);
+			if (inc.fixed) parts.push(`${inc.fixed} fixed`);
+			if (inc.stillOpen) parts.push(`${inc.stillOpen} still open`);
+			lines.push(fitLine(`  ${theme.info(`Incremental: ${parts.join(" · ")}`)}`, innerW));
 		}
 
 		if (r.gaps.length > 0) {

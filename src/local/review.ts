@@ -18,13 +18,14 @@ import { type Config, loadLocalConfig } from "../config/env.ts";
 import { loadBaseConfig } from "../config/repo-config.ts";
 import { errorMessage } from "../core/errors.ts";
 import { fingerprint, type Finding, isDeterministic, SEVERITY_RANK } from "../core/finding.ts";
+import type { LedgerEntry } from "../core/ledger.ts";
 import { must } from "../core/must.ts";
 import { deepRedact, redactSecrets } from "../core/redact.ts";
 import { collect, merge, use } from "../durable/carry.ts";
 import { openHarness } from "../durable/harness.ts";
 import { clockTime, decideUnavailable, RetryLater, waitOut } from "../durable/unavailable.ts";
 import type { AnyRuntime } from "../durable/util.ts";
-import { git, Workspace } from "../git/workspace.ts";
+import { git, isLinearHistory, Workspace } from "../git/workspace.ts";
 import { poolCapsFromConfig } from "../harnesses/config.ts";
 import { createHarnessRuntime } from "../harnesses/registry.ts";
 import type { HarnessRunner } from "../harnesses/runner.ts";
@@ -34,7 +35,7 @@ import { log } from "../log.ts";
 import type { Admission } from "../models/admission.ts";
 import { createBumblebeeModels } from "../models/index.ts";
 import type { Placed } from "../review/aggregate.ts";
-import { type Assessment, assess } from "../review/assess.ts";
+import { type Assessment, assess, type Verdict } from "../review/assess.ts";
 import type { ConfidenceResult } from "../review/confidence.ts";
 import { classifyFunnelFindings } from "../review/funnel.ts";
 import {
@@ -56,16 +57,26 @@ import {
 	progressWait,
 	withProgress,
 } from "../review/progress.ts";
+import { recheckPreparedLedger } from "../review/recheck.ts";
 import { sourceLabel } from "../review/render.ts";
 import { makeSemanticGrouper } from "../review/semantic-group.ts";
 import { runStages, type StageMemo, storableStage } from "../review/stages.ts";
 import { services, setServices } from "../runtime.ts";
 import { scannerSettingsFor } from "../scanners/registry.ts";
 import type { ScanResult } from "../scanners/types.ts";
-import { saveReviewReport } from "./history.ts";
+import {
+	isRealBranch,
+	latestTriagedEntry,
+	listRepoReviews,
+	loadReview,
+	loadReviewCheckpoint,
+	type LocalReviewCheckpoint,
+	saveReviewReport,
+} from "./history.ts";
 import { type Problem, preflight } from "./preflight.ts";
 import { captureFindingContexts, defaultBase, findDefaultBase } from "./repo.ts";
 import { type LocalRun, openRun } from "./run.ts";
+import { collectReportFindings, resolvePriorMatches } from "./triage.ts";
 import type {
 	LocalFinding,
 	LocalFindingContext,
@@ -103,6 +114,8 @@ export type LocalReviewOptions = {
 	design?: boolean;
 	/** Review in full even above the size ceiling. */
 	force?: boolean;
+	/** Skip incremental delta mode and re-review the entire `base..head` diff from scratch. */
+	full?: boolean;
 	/** Wait for a rate-limited model instead of stopping. */
 	wait?: boolean;
 	/** Persist completed non-empty reports into `config.paths.localHistory` under this source tag. */
@@ -145,7 +158,9 @@ type LocalInput = {
 	ai: boolean;
 	design: boolean;
 	force: boolean;
+	full: boolean;
 	wait: boolean;
+	settingsDigest: string;
 	problems: Problem[];
 	skippedUntracked: string[];
 	includedUntracked: string[];
@@ -153,15 +168,28 @@ type LocalInput = {
 };
 
 type LocalResult =
-	| { kind: "done"; report: LocalReport }
+	| { kind: "done"; report: LocalReport; checkpoint: LocalReviewCheckpoint }
 	| { kind: "disabled" }
 	| { kind: "unavailable"; note: string; retryAt?: number; gaveUp: boolean };
+
+type LocalPriorState = {
+	readonly reviewId: string;
+	readonly sha: string;
+	readonly deltaLineage?: { readonly from: string; readonly to: string };
+	readonly ledger: Readonly<Record<string, LedgerEntry>>;
+	readonly unreadPaths: readonly string[];
+	readonly findingsByFp: ReadonlyMap<string, LocalFinding>;
+	readonly worthFindings: readonly LocalFinding[];
+	readonly alsoOpen: readonly LocalFinding[];
+	readonly droppedFps: ReadonlySet<string>;
+};
 
 type ActiveRunCtx = {
 	run: LocalRun;
 	progress: (line: string) => void;
 	scanProgress?: (ev: ScanProgressEvent) => void;
 	snapshots?: { sink: (s: ProgressSnapshot) => void; startedAt: number };
+	prior?: LocalPriorState;
 };
 
 /** Per-run handles & callbacks keyed by run id, always cleared in `finally` (never leaked between TUI reviews). */
@@ -350,6 +378,26 @@ export async function reviewLocal(o: LocalReviewOptions): Promise<LocalOutcome> 
 			};
 		}
 
+		const settingsDigest = reviewSettings(config, harnessesConfig, designOn);
+		const fullRequested = Boolean(o.full);
+		const policySha = policyBase ?? base;
+		const prior =
+			o.historySource && !fullRequested && o.ai
+				? await resolveLocalPrior({
+						historyDir: config.paths.localHistory,
+						repoId,
+						realTop,
+						mirror: workspace.mirrorPath(repoId),
+						branch: realBranch,
+						scope,
+						head,
+						parentHead,
+						base,
+						policySha,
+						settingsDigest,
+					})
+				: undefined;
+
 		const opened = openRun(
 			config.paths.localRuns,
 			{
@@ -359,8 +407,12 @@ export async function reviewLocal(o: LocalReviewOptions): Promise<LocalOutcome> 
 				ai: o.ai,
 				force: !!o.force,
 				scope,
-				policySha: policyBase ?? base,
-				settings: reviewSettings(config, harnessesConfig, designOn),
+				policySha,
+				settings: JSON.stringify({
+					digest: settingsDigest,
+					full: fullRequested,
+					priorSha: prior?.sha ?? "",
+				}),
 			},
 			Date.now(),
 			{
@@ -389,6 +441,7 @@ export async function reviewLocal(o: LocalReviewOptions): Promise<LocalOutcome> 
 			progress: emit,
 			...(o.onScanProgress ? { scanProgress: o.onScanProgress } : {}),
 			...(o.onSnapshot ? { snapshots: { sink: o.onSnapshot, startedAt: Date.now() } } : {}),
+			...(prior ? { prior } : {}),
 		});
 		try {
 			const outcome = await reviewRun(o, config, workspace, models, admission, harnesses, problems, {
@@ -404,6 +457,8 @@ export async function reviewLocal(o: LocalReviewOptions): Promise<LocalOutcome> 
 				baseLabel,
 				scope,
 				design: designOn,
+				full: fullRequested,
+				settingsDigest,
 				skippedUntracked,
 				includedUntracked,
 				...(policyWarning ? { policyWarning } : {}),
@@ -415,13 +470,14 @@ export async function reviewLocal(o: LocalReviewOptions): Promise<LocalOutcome> 
 						repoPath: realTop,
 						scope,
 						source: o.historySource,
+						checkpoint: outcome.checkpoint,
 					});
 					return { kind: "done", report: saved.report, savedId: saved.id };
 				} catch (e: unknown) {
 					log.warn({ err: errorMessage(e) }, "local review: failed to persist report to local history");
 				}
 			}
-			return outcome;
+			return outcome.kind === "done" ? { kind: "done", report: outcome.report } : outcome;
 		} finally {
 			run.close();
 			activeRuns.delete(run.id);
@@ -454,12 +510,14 @@ async function reviewRun(
 		baseLabel: string;
 		scope: LocalReviewScope;
 		design: boolean;
+		full: boolean;
+		settingsDigest: string;
 		skippedUntracked: string[];
 		includedUntracked: string[];
 		policyWarning?: string;
 		run: LocalRun;
 	},
-): Promise<LocalOutcome> {
+): Promise<LocalResult | { kind: "cancelled" } | { kind: "failed"; message: string }> {
 	const { top, head, base, headLabel, baseLabel, run } = r;
 	boot(config, workspace, models, admission, harnesses);
 	const harness = await openHarness(new MemoryStorage(), models, { tasks: [LocalReviewTask] });
@@ -480,7 +538,9 @@ async function reviewRun(
 		ai: o.ai,
 		design: r.design,
 		force: !!o.force,
+		full: r.full,
 		wait: !!o.wait,
+		settingsDigest: r.settingsDigest,
 		problems,
 		skippedUntracked: r.skippedUntracked,
 		includedUntracked: r.includedUntracked,
@@ -516,7 +576,7 @@ async function reviewRun(
 	}
 }
 
-const sourceOf = (i: LocalInput) => ({
+const sourceOf = (i: LocalInput, deltaLineage?: { readonly from: string; readonly to: string }) => ({
 	kind: "local" as const,
 	path: i.path,
 	head: i.head,
@@ -524,6 +584,7 @@ const sourceOf = (i: LocalInput) => ({
 	headRef: i.headLabel,
 	baseRef: i.baseLabel,
 	...(i.headInMirror ? { headInMirror: true } : {}),
+	...(deltaLineage ? { deltaLineage } : {}),
 	...(i.policyBase ? { policyBase: i.policyBase } : {}),
 	...(i.policyBaseRef ? { policyBaseRef: i.policyBaseRef } : {}),
 	run: i.run,
@@ -605,16 +666,17 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 			const i = task.input;
 			const waits = await waitsSoFar(runtime, context);
 			const active = must(activeRuns.get(i.run), "local review run not open");
-			const { run, progress, scanProgress, snapshots } = active;
+			const { run, progress, scanProgress, snapshots, prior } = active;
 			const carried = run.carried;
 			let started: Prepared | undefined;
 			try {
 				progress(`fetching ${i.headLabel} and ${i.baseLabel}…`);
 				const prepared = await use(runtime.taskId, carried, () =>
 					prepare({
-						source: sourceOf(i),
-						lastReviewedSha: null,
-						full: true,
+						source: sourceOf(i, prior?.deltaLineage),
+						lastReviewedSha: !i.full && prior ? prior.sha : null,
+						full: i.full || !prior,
+						...(prior?.unreadPaths.length ? { unreadPaths: prior.unreadPaths } : {}),
 						workspace: s.workspace,
 						atlasDir: s.config.paths.atlas,
 						planSettings: planSettings(s.config.pipeline),
@@ -636,9 +698,15 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 					);
 					return;
 				}
-				progress(
-					`reviewing ${prepared.changedPaths.length} file(s), ${prepared.plan.units.length} unit(s) (${i.baseLabel}…${i.headLabel} @ ${prepared.headSha.slice(0, 7)})`,
-				);
+				if (prepared.incremental && prior) {
+					progress(
+						`incremental review: ${prepared.deltaPaths.length}/${prepared.changedPaths.length} file(s) changed since ${prepared.deltaFrom.slice(0, 7)}, ${prepared.plan.units.length} unit(s)`,
+					);
+				} else {
+					progress(
+						`reviewing ${prepared.changedPaths.length} file(s), ${prepared.plan.units.length} unit(s) (${i.baseLabel}…${i.headLabel} @ ${prepared.headSha.slice(0, 7)})`,
+					);
+				}
 				const aiOn = i.ai && prepared.base.config.ai;
 				const huntResolved = services().harnesses.resolve("hunt");
 				const huntCap =
@@ -677,6 +745,7 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 				const title = await commitTitle(prepared, i.parentHead);
 				const carriedStages =
 					carried && (!carried.planDigest || carried.planDigest === prepared.plan.digest) ? carried.stages : undefined;
+				const activePrior = prepared.incremental && prior ? prior : undefined;
 				const stages = () =>
 					runStages(
 						runtime,
@@ -688,6 +757,23 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 							design: i.design,
 							aiOffReason: i.ai ? "AI review disabled in repo config" : "AI review not requested (--no-ai)",
 							forced: i.force,
+							...(activePrior && Object.keys(activePrior.ledger).length > 0
+								? {
+										recheck: (stage1Findings) =>
+											recheckPreparedLedger(
+												runtime,
+												{
+													key: `recheck-local-${prepared.headSha.slice(0, 8)}`,
+													prepared,
+													ledger: activePrior.ledger,
+													stage1Findings,
+													pr: { title, body: "" },
+													excludeFps: activePrior.droppedFps,
+												},
+												context,
+											),
+									}
+								: {}),
 							memo: memoFor(runtime, context, carriedStages),
 						},
 						context,
@@ -720,15 +806,31 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 					design: r.design,
 					funnel: r.funnel,
 					coverage: r.coverage,
+					recheck: r.recheck,
 					aiCoverage: r.aiCoverage,
-					ledger: {},
+					ledger: activePrior?.ledger ?? {},
 				});
 				const v = await a.settle();
 
 				const untrackedSet = new Set(i.includedUntracked);
 				const blockingFindings = hydrateBlockingFindings(a, scans, r.checks.findings ?? [], untrackedSet);
-				const fix = fixList(a, v.confidence, untrackedSet);
-				const also = alsoOpen(a, v.confidence, untrackedSet);
+				const fix = carryForwardFix(
+					fixList(a, v.confidence, untrackedSet),
+					a,
+					v,
+					prepared.headSha,
+					activePrior,
+					untrackedSet,
+				);
+				const also = carryForwardUnscored(
+					alsoOpen(a, v.confidence, untrackedSet),
+					a,
+					v,
+					prepared,
+					new Set([...blockingFindings, ...fix].map((x) => x.fp)),
+					activePrior?.alsoOpen,
+					untrackedSet,
+				);
 				const inline = a.agg.inline.flatMap((g) => g.members.map((m) => localFinding(m, untrackedSet)));
 				const summaryOnly = a.agg.summaryOnly.map((m) => localFinding(m, untrackedSet));
 				const classified = classifyFunnelFindings(
@@ -740,7 +842,15 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 					...findingToLocal(e.finding, e.fp, untrackedSet),
 					...(e.note ? { note: e.note } : {}),
 				});
-				const worthFindings = classified.review.map(projectEntry);
+				const worthFindings = carryForwardUnscored(
+					classified.review.map(projectEntry),
+					a,
+					v,
+					prepared,
+					new Set([...blockingFindings, ...fix, ...also].map((x) => x.fp)),
+					activePrior?.worthFindings,
+					untrackedSet,
+				);
 				const unchecked = classified.unchecked.map(projectEntry);
 				const refuted = classified.refuted.map(projectEntry);
 
@@ -833,6 +943,21 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 					...(i.skippedUntracked.length ? { skippedUntracked: i.skippedUntracked } : {}),
 					...(i.includedUntracked.length ? { includedUntracked: i.includedUntracked } : {}),
 					...(policyWarning ? { policyWarning } : {}),
+					...(activePrior
+						? {
+								incremental: {
+									fromReviewId: activePrior.reviewId,
+									fromSha: prepared.deltaFrom,
+									deltaFiles: prepared.deltaPaths.length,
+									totalFiles: prepared.changedPaths.length,
+									...(r.recheck && r.recheck.status !== "skipped"
+										? { rechecked: r.recheck.checked, fixed: v.fixedNow.length, stillOpen: r.recheck.stillOpen }
+										: v.fixedNow.length > 0
+											? { fixed: v.fixedNow.length }
+											: {}),
+								},
+							}
+						: {}),
 					...(timings || verified
 						? {
 								measured: {
@@ -853,7 +978,14 @@ export const LocalReviewTask = defineTask<LocalInput, { phase: "review" }, Local
 							}
 						: {}),
 				};
-				const result = deepRedact(JSON.parse(JSON.stringify({ kind: "done", report }))) as LocalResult;
+				const checkpoint: LocalReviewCheckpoint = {
+					ledger: v.nextLedger,
+					...(r.coverage.unread.length ? { unreadPaths: [...r.coverage.unread] } : {}),
+					...(i.parentHead ? { parentHeadSha: i.parentHead } : {}),
+					settingsDigest: i.settingsDigest,
+					policySha: prepared.defaultSha,
+				};
+				const result = deepRedact(JSON.parse(JSON.stringify({ kind: "done", report, checkpoint }))) as LocalResult;
 				await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result } }), context);
 				run.finish();
 			} catch (e: unknown) {
@@ -1003,7 +1135,7 @@ function fixList(a: Assessment, c: ConfidenceResult, untracked: ReadonlySet<stri
 function alsoOpen(a: Assessment, c: ConfidenceResult, untracked: ReadonlySet<string>): LocalFinding[] {
 	const counted = new Set(c.counted.map((x) => x.fp));
 	const blocking = new Set(a.gate.blocking.map((b) => b.fp));
-	return [...a.agg.inline.flatMap((g) => g.members), ...a.agg.summaryOnly]
+	return [...a.agg.inline.flatMap((g) => g.members), ...a.agg.summaryOnly, ...(a.agg.alreadyShown ?? [])]
 		.filter((p) => !counted.has(p.fp) && !blocking.has(p.fp))
 		.map((p) => localFinding(p, untracked));
 }
@@ -1029,4 +1161,155 @@ function findingToLocal(f: Finding, fp: string, untracked: ReadonlySet<string>):
 
 function localFinding(x: Placed, untracked: ReadonlySet<string>): LocalFinding {
 	return findingToLocal(x.finding, x.fp || fingerprint(x.finding), untracked);
+}
+
+/**
+ * Find the newest complete local review on the same branch/base/settings that can serve as an incremental delta
+ * baseline (linear history, no merge commits, matching merge-base and policy). Returns undefined to trigger a full run.
+ */
+async function resolveLocalPrior(o: {
+	historyDir: string;
+	repoId: string;
+	realTop: string;
+	mirror: string;
+	branch: string;
+	scope: LocalReviewScope;
+	head: string;
+	parentHead: string;
+	base: string;
+	policySha: string;
+	settingsDigest: string;
+}): Promise<LocalPriorState | undefined> {
+	if (!isRealBranch(o.branch)) return undefined;
+	const curMergeBase = (await git(o.realTop, ["merge-base", o.base, o.parentHead]).catch(() => "")).trim();
+	if (!curMergeBase) return undefined;
+	const branchReviews = listRepoReviews(o.historyDir, o.repoId).filter((e) => e.meta.branch === o.branch);
+	const triagedEntry = latestTriagedEntry(branchReviews);
+	for (const entry of branchReviews) {
+		const m = entry.meta;
+		if (m.baseSha !== o.base) continue;
+		if (m.headSha === o.head) continue;
+		const scopeCompatible =
+			o.scope === "uncommitted-only" ? m.scope === "uncommitted-only" : m.scope !== "uncommitted-only";
+		if (!scopeCompatible) continue;
+		const cp = loadReviewCheckpoint(o.historyDir, o.repoId, m.id);
+		if (!cp || cp.settingsDigest !== o.settingsDigest || cp.policySha !== o.policySha) continue;
+		const loaded = loadReview(o.historyDir, o.repoId, m.id);
+		if (!loaded) continue;
+		const r = loaded.report;
+		if (r.ai.status !== "done" || !r.aiCoverage.full) continue;
+		if (r.mergeBase !== curMergeBase) continue;
+		const priorParent = cp.parentHeadSha ?? r.head.sha;
+		if (!(await isLinearHistory(o.realTop, priorParent, o.parentHead))) continue;
+		if (cp.parentHeadSha) {
+			const hasSnapshot = await git(o.mirror, ["cat-file", "-e", `${r.head.sha}^{commit}`])
+				.then(() => true)
+				.catch(() => false);
+			if (!hasSnapshot) continue;
+		}
+		const priorFindings = collectReportFindings(r);
+		const findingsByFp = new Map<string, LocalFinding>();
+		for (const f of priorFindings) findingsByFp.set(f.fp, f);
+		const priorTriaged =
+			triagedEntry && triagedEntry.meta.id !== loaded.id
+				? loadReview(o.historyDir, o.repoId, triagedEntry.meta.id)
+				: undefined;
+		const matches = resolvePriorMatches(priorFindings, {
+			prior: { report: loaded.report, triage: loaded.triage },
+			...(priorTriaged ? { priorTriage: { report: priorTriaged.report, triage: priorTriaged.triage } } : {}),
+		});
+		const droppedFps = new Set<string>();
+		for (const f of priorFindings) {
+			if (matches.get(f.fp)?.priorDecision === "drop") droppedFps.add(f.fp);
+		}
+		return {
+			reviewId: loaded.id,
+			sha: r.head.sha,
+			...(cp.parentHeadSha ? { deltaLineage: { from: priorParent, to: o.parentHead } } : {}),
+			ledger: cp.ledger,
+			unreadPaths: cp.unreadPaths ?? [],
+			findingsByFp,
+			worthFindings: r.worthFindings ?? [],
+			alsoOpen: r.alsoOpen ?? [],
+			droppedFps,
+		};
+	}
+	return undefined;
+}
+
+function carryForwardFix(
+	fresh: LocalFinding[],
+	a: Assessment,
+	v: Verdict,
+	headSha: string,
+	prior: LocalPriorState | undefined,
+	untracked: ReadonlySet<string>,
+): LocalFinding[] {
+	if (!prior) return fresh;
+	const seen = new Set([...a.agg.all.map((p) => p.fp), ...fresh.map((f) => f.fp)]);
+	const blocking = new Set(a.gate.blocking.map((b) => b.fp));
+	const out = [...fresh];
+	for (const c of v.confidence.counted) {
+		if (c.weight <= 0 || seen.has(c.fp) || blocking.has(c.fp)) continue;
+		const entry = v.nextLedger[c.fp];
+		if (!entry) continue;
+		const prev = prior.findingsByFp.get(c.fp);
+		let note = prev?.note;
+		if (entry.recheck?.sha === headSha) {
+			if (entry.recheck.status === "fixed") {
+				note = entry.recheck.note
+					? `Recheck: likely fixed (${entry.recheck.note}) — file not re-read in full`
+					: "Recheck: likely fixed (file not re-read in full)";
+			} else if (entry.recheck.status === "confirmed" && entry.recheck.note) {
+				note = `Recheck: still open — ${entry.recheck.note}`;
+			}
+		} else if (entry.status === "unknown" && !note) {
+			note = "Possibly fixed (recheck unverified)";
+		}
+		out.push({
+			fp: entry.fp,
+			path: entry.path,
+			line: entry.startLine,
+			endLine: entry.endLine,
+			severity: entry.severity,
+			title: entry.title,
+			body: prev?.body ?? entry.claim ?? entry.title,
+			source: prev?.source ?? entry.origin,
+			blocking: false,
+			verified: entry.verify === "confirmed",
+			...(entry.deterministic ? { deterministic: true } : {}),
+			...(prev?.suggestion ? { suggestion: prev.suggestion } : {}),
+			...(prev?.side ? { side: prev.side } : {}),
+			...(note ? { note } : {}),
+			...(untracked.has(entry.path) ? { untracked: true } : {}),
+		});
+		seen.add(c.fp);
+	}
+	return out.sort(
+		(x, y) => SEVERITY_RANK[y.severity] - SEVERITY_RANK[x.severity] || x.path.localeCompare(y.path) || x.line - y.line,
+	);
+}
+
+function carryForwardUnscored(
+	fresh: LocalFinding[],
+	a: Assessment,
+	v: Verdict,
+	prepared: Prepared,
+	excludeFps: ReadonlySet<string>,
+	priorList: readonly LocalFinding[] | undefined,
+	untracked: ReadonlySet<string>,
+): LocalFinding[] {
+	if (!priorList || priorList.length === 0) return fresh;
+	const seen = new Set([...a.agg.all.map((p) => p.fp), ...fresh.map((f) => f.fp), ...excludeFps]);
+	const prPaths = new Set(prepared.changedPaths);
+	const touched = new Set([...prepared.deltaPaths, ...(prepared.revertedPaths ?? [])]);
+	const out = [...fresh];
+	for (const prev of priorList) {
+		if (seen.has(prev.fp) || !prPaths.has(prev.path) || touched.has(prev.path)) continue;
+		const entry = v.nextLedger[prev.fp];
+		if (entry && (entry.status === "fixed" || entry.status === "waived")) continue;
+		out.push({ ...prev, ...(untracked.has(prev.path) ? { untracked: true } : {}) });
+		seen.add(prev.fp);
+	}
+	return out;
 }

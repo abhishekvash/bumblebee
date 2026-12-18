@@ -633,4 +633,245 @@ describe("local review", () => {
 			assert.ok(uncomm.report.files >= 3, `expected modified+deleted+untracked files, got ${uncomm.report.files}`);
 		}
 	});
+
+	it(
+		"runs incremental delta review + recheck on subsequent commits, carries untouched findings, and honors --full",
+		{ timeout: 60_000 },
+		async () => {
+			const incRoot = mkdtempSync(join(tmpdir(), "bb-inc-"));
+			const incRepo = join(incRoot, "repo");
+			const igit = (...args: string[]) =>
+				execFileSync("git", ["-C", incRepo, ...args], {
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "ignore"],
+					env: {
+						...process.env,
+						GIT_AUTHOR_NAME: "Test",
+						GIT_AUTHOR_EMAIL: "test@example.com",
+						GIT_COMMITTER_NAME: "Test",
+						GIT_COMMITTER_EMAIL: "test@example.com",
+					},
+				}).trim();
+			try {
+				execFileSync("git", ["init", "-b", "main", incRepo], { stdio: "ignore" });
+				mkdirSync(join(incRepo, ".bumblebee"), { recursive: true });
+				writeFileSync(join(incRepo, ".bumblebee", "config.yml"), "checks: { design: false }\n");
+				mkdirSync(join(incRepo, "src"), { recursive: true });
+				writeFileSync(join(incRepo, "README.md"), "# inc\n");
+				igit("add", ".");
+				igit("commit", "-m", "init");
+				igit("checkout", "-b", "feat/inc");
+				for (const name of ["a.ts", "b.ts", "c.ts", "d.ts"]) {
+					writeFileSync(join(incRepo, "src", name), `export const ${name[0]} = 1;\n`);
+				}
+				igit("add", ".");
+				igit("commit", "-m", "add four files");
+
+				const rolesSeen: string[] = [];
+				let round = 1;
+				const makeAdapter = (kind: "agy" | "pi-claude-code"): HarnessAdapter => ({
+					kind,
+					tracksReads: false,
+					checkReady: async () => ({ ok: true }),
+					run: async (_rt, req) => {
+						rolesSeen.push(req.role);
+						const done = (data: unknown, reads: { path: string; start: number; end: number }[] = []) => ({
+							status: "done" as const,
+							data: data as never,
+							harness: kind,
+							model: kind === "agy" ? "gemini-4-neon" : "claude-opus-5-5",
+							tokens: 10,
+							reads,
+							tracksReads: false,
+							calls: 1,
+						});
+						if (req.role === "precision") {
+							if (round === 1) {
+								return done({
+									findings: [
+										{
+											path: "src/a.ts",
+											startLine: 1,
+											endLine: 1,
+											severity: "medium",
+											category: "bug",
+											title: "Bad value in a",
+											body: "a should not be 1",
+											existingCode: "export const a = 1;",
+										},
+										{
+											path: "src/b.ts",
+											startLine: 1,
+											endLine: 1,
+											severity: "medium",
+											category: "bug",
+											title: "Bad value in b",
+											body: "b should not be 1",
+											existingCode: "export const b = 1;",
+										},
+										{
+											path: "src/d.ts",
+											startLine: 1,
+											endLine: 1,
+											severity: "medium",
+											category: "nit",
+											title: "Minor note in d",
+											body: "d could be renamed",
+											existingCode: "export const d = 1;",
+										},
+									],
+								});
+							}
+							return done({ findings: [] });
+						}
+						if (req.role === "hunt") return done({ summary: "ok", ledger: [], findings: [] });
+						if (req.role === "verify") {
+							return done(
+								{
+									checks: [
+										{
+											id: 1,
+											status: "confirmed",
+											reach: "normal",
+											impact: "degraded",
+											evidence: [{ path: "src/a.ts", startLine: 1, endLine: 1, quote: "export const a = 1;" }],
+										},
+										{
+											id: 2,
+											status: "confirmed",
+											reach: "normal",
+											impact: "degraded",
+											evidence: [{ path: "src/b.ts", startLine: 1, endLine: 1, quote: "export const b = 1;" }],
+										},
+										{
+											id: 3,
+											status: "confirmed",
+											reach: "normal",
+											impact: "degraded",
+											evidence: [{ path: "src/d.ts", startLine: 1, endLine: 1, quote: "export const d = 1;" }],
+										},
+									],
+								},
+								[
+									{ path: "src/a.ts", start: 1, end: 1 },
+									{ path: "src/b.ts", start: 1, end: 1 },
+									{ path: "src/d.ts", start: 1, end: 1 },
+								],
+							);
+						}
+						if (req.role === "consolidate") {
+							return done({
+								groups: [
+									{ ids: [1], keep: 1, inline: true, rank: 1 },
+									{ ids: [2], keep: 2, inline: true, rank: 2 },
+									{ ids: [3], keep: 3, inline: false, rank: 3 },
+								],
+							});
+						}
+						if (req.role === "recheck") {
+							return done(
+								{
+									verdicts: [
+										{
+											id: 1,
+											status: "fixed",
+											evidence: [{ path: "src/a.ts", startLine: 1, endLine: 1, quote: "export const a = 2;" }],
+										},
+									],
+								},
+								[{ path: "src/a.ts", start: 1, end: 1 }],
+							);
+						}
+						if (req.role === "plan_group") return done({ groups: [] });
+						return done({});
+					},
+				});
+				const adapters = { agy: makeAdapter("agy"), "pi-claude-code": makeAdapter("pi-claude-code") };
+				const models = createModels();
+
+				// Round 1: full review of 4 files
+				const r1 = await reviewLocal({
+					repo: incRepo,
+					base: "main",
+					ai: true,
+					design: false,
+					historySource: "cli",
+					models,
+					adapters,
+				});
+				assert.equal(r1.kind, "done", JSON.stringify(r1));
+				if (r1.kind !== "done") return;
+				assert.equal(r1.report.incremental, undefined);
+				assert.equal(r1.report.aiCoverage.full, true, JSON.stringify(r1.report.aiCoverage));
+				assert.equal(r1.report.fix.length, 2, JSON.stringify(r1.report.fix));
+				// Internal checkpoint fields stay in `<id>.checkpoint.json`, never in the public JSON report
+				const r1Json = JSON.parse(renderLocal(r1.report, "json")) as Record<string, unknown>;
+				assert.equal("ledger" in r1Json, false);
+				assert.equal("settingsDigest" in r1Json, false);
+				assert.deepEqual(
+					r1.report.worthFindings?.map((f) => f.path),
+					["src/d.ts"],
+					JSON.stringify(r1.report.worthFindings),
+				);
+
+				// Round 2: fix only src/a.ts (1/4 <= 50%) -> incremental + recheck marks a.ts fixed, carries b.ts forward
+				round = 2;
+				rolesSeen.length = 0;
+				writeFileSync(join(incRepo, "src", "a.ts"), "export const a = 2;\n");
+				igit("add", ".");
+				igit("commit", "-m", "fix a");
+
+				const r2 = await reviewLocal({
+					repo: incRepo,
+					base: "main",
+					ai: true,
+					design: false,
+					historySource: "cli",
+					models,
+					adapters,
+				});
+				assert.equal(r2.kind, "done", JSON.stringify(r2));
+				if (r2.kind !== "done") return;
+				assert.ok(r2.report.incremental, "expected incremental metadata on round 2");
+				assert.equal(r2.report.incremental.deltaFiles, 1);
+				assert.equal(r2.report.incremental.totalFiles, 4);
+				assert.equal(r2.report.incremental.rechecked, 1);
+				assert.ok(rolesSeen.includes("recheck"), `expected recheck to run: ${rolesSeen.join(",")}`);
+				assert.deepEqual(
+					r2.report.fix.map((f) => f.path),
+					["src/b.ts"],
+				);
+				assert.deepEqual(
+					r2.report.worthFindings?.map((f) => f.path),
+					["src/d.ts"],
+				);
+				assert.match(renderLocal(r2.report, "text"), /incremental \(1\/4 since/);
+
+				// Round 3: explicit `full: true` skips incremental and recheck
+				round = 3;
+				rolesSeen.length = 0;
+				writeFileSync(join(incRepo, "src", "c.ts"), "export const c = 2;\n");
+				igit("add", ".");
+				igit("commit", "-m", "touch c");
+
+				const r3 = await reviewLocal({
+					repo: incRepo,
+					base: "main",
+					ai: true,
+					design: false,
+					full: true,
+					historySource: "cli",
+					models,
+					adapters,
+				});
+				assert.equal(r3.kind, "done", JSON.stringify(r3));
+				if (r3.kind !== "done") return;
+				assert.equal(r3.report.incremental, undefined);
+				assert.ok(!rolesSeen.includes("recheck"), `full run must not call recheck: ${rolesSeen.join(",")}`);
+				assert.equal(r3.report.fix.length, 0);
+			} finally {
+				rmSync(incRoot, { recursive: true, force: true });
+			}
+		},
+	);
 });

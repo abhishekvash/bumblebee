@@ -320,4 +320,84 @@ describe("ledger reconciliation & concurrent merge", () => {
 		assert.equal(push4.fixedNow.length, 1);
 		assert.deepEqual(push4.resolveTargets, [{ fp: "fpSingle", commentId: 33, threadId: "T_single" }]);
 	});
+
+	it("merges relatedPaths authoritatively for reviewed paths while preserving unreviewed still-in-PR siblings", () => {
+		const baseFinding = {
+			origin: { kind: "ai" as const, reviewer: "precision" },
+			rule: "bug",
+			path: "src/a.ts",
+			startLine: 1,
+			endLine: 1,
+			severity: "medium" as const,
+			title: "Missing guard",
+			body: "Add guard.",
+			meta: {
+				verify: "confirmed" as const,
+				placement: "inline" as const,
+				alsoAffected: ["src/b.ts:10", "src/c.ts:20"],
+			},
+		};
+		const r1 = reconcileLedger({
+			ledger: {},
+			agg: {
+				all: [{ fp: "fpP", finding: baseFinding, anchor: undefined }],
+				inline: [],
+				summaryOnly: [],
+				fixed: [],
+				possiblyFixed: [],
+				hidden: 0,
+			},
+			headSha: "s1",
+			posted: new Map([["fpP", 1]]),
+			rejectedFps: new Set(),
+			threadByComment: new Map(),
+			botLogin: "bumblebee[bot]",
+			reviewedPaths: new Set(["src/a.ts", "src/b.ts", "src/c.ts"]),
+			prPaths: new Set(["src/a.ts", "src/b.ts", "src/c.ts"]),
+		});
+		assert.deepEqual(r1.nextLedger.fpP?.relatedPaths, ["src/b.ts", "src/c.ts"]);
+
+		// Incremental run reviews src/a.ts and src/b.ts (b fixed, c unreviewed); b drops, c stays, reverted d wouldn't stay
+		const r2Finding = { ...baseFinding, meta: { verify: "confirmed" as const, placement: "inline" as const } };
+		const r2 = reconcileLedger({
+			ledger: r1.nextLedger,
+			agg: {
+				all: [{ fp: "fpP", finding: r2Finding, anchor: undefined }],
+				inline: [],
+				summaryOnly: [],
+				fixed: [],
+				possiblyFixed: [],
+				hidden: 0,
+			},
+			headSha: "s2",
+			posted: new Map(),
+			rejectedFps: new Set(),
+			threadByComment: new Map(),
+			botLogin: "bumblebee[bot]",
+			reviewedPaths: new Set(["src/a.ts", "src/b.ts"]),
+			prPaths: new Set(["src/a.ts", "src/b.ts", "src/c.ts"]),
+		});
+		assert.deepEqual(r2.nextLedger.fpP?.relatedPaths, ["src/c.ts"]);
+
+		// Full run reviewing all paths clears stale relatedPaths completely
+		const r3 = reconcileLedger({
+			ledger: r2.nextLedger,
+			agg: {
+				all: [{ fp: "fpP", finding: r2Finding, anchor: undefined }],
+				inline: [],
+				summaryOnly: [],
+				fixed: [],
+				possiblyFixed: [],
+				hidden: 0,
+			},
+			headSha: "s3",
+			posted: new Map(),
+			rejectedFps: new Set(),
+			threadByComment: new Map(),
+			botLogin: "bumblebee[bot]",
+			reviewedPaths: new Set(["src/a.ts", "src/b.ts", "src/c.ts"]),
+			prPaths: new Set(["src/a.ts", "src/b.ts", "src/c.ts"]),
+		});
+		assert.equal(r3.nextLedger.fpP?.relatedPaths, undefined);
+	});
 });

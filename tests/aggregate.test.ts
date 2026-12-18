@@ -4,6 +4,7 @@ import { type Finding, fingerprint } from "../src/core/finding.ts";
 import type { LedgerEntry } from "../src/durable/docs.ts";
 import { AnchorMap } from "../src/github/diff.ts";
 import { aggregate } from "../src/review/aggregate.ts";
+import { selectRecheckCandidates } from "../src/review/recheck.ts";
 
 const SAMPLE_DIFF = [
 	"diff --git a/src/a.ts b/src/a.ts",
@@ -300,6 +301,102 @@ describe("aggregate", () => {
 				!agg.possiblyFixed.includes("fpUnverified") &&
 				!agg.singleSignalFixed?.includes("fpUnverified"),
 			"unverified recheck leaves open finding unchanged",
+		);
+	});
+
+	it("keeps consolidated cross-file findings alive when primary path is reverted while a sibling remains", () => {
+		const pattern = entry({
+			fp: "fpPattern",
+			origin: "ai:ocr",
+			path: "src/reverted.ts",
+			relatedPaths: ["src/sibling.ts"],
+			deterministic: false,
+			blocking: false,
+			severity: "high",
+			status: "open",
+		});
+		const agg = aggregate({
+			findings: [],
+			anchors,
+			ledger: { fpPattern: pattern },
+			minSeverity: "medium",
+			completedScanners: new Set(),
+			deltaPaths: new Set(["src/sibling.ts"]),
+			prPaths: new Set(["src/sibling.ts"]),
+			reranOrigins: new Set(),
+			reread: {},
+			recheckVerdicts: { fpPattern: { status: "fixed" } },
+		});
+		// Not marked gone because sibling is still in PR; without origin re-read of sibling, stays singleSignalFixed
+		assert.ok(!agg.fixed.includes("fpPattern"));
+		assert.ok(agg.singleSignalFixed?.includes("fpPattern"));
+
+		// selectRecheckCandidates still includes it when sibling is touched even though primary is reverted
+		const cands = selectRecheckCandidates({
+			ledger: { fpPattern: pattern },
+			headSha: "head2",
+			deltaPaths: new Set(["src/sibling.ts"]),
+			prPaths: new Set(["src/sibling.ts"]),
+			revertedPaths: new Set(["src/reverted.ts"]),
+			stage1Findings: [],
+			threadByComment: new Map(),
+			writerLogins: new Set(),
+		});
+		assert.deepEqual(
+			cands.map((c) => c.fp),
+			["fpPattern"],
+		);
+
+		// Deterministic check:* findings must also require every live path to be re-scanned before marking fixed
+		const detCheck = entry({
+			fp: "fpCheck",
+			origin: "check:no-eval",
+			path: "src/a.ts",
+			relatedPaths: ["src/sibling.ts"],
+			deterministic: true,
+			blocking: false,
+			severity: "low",
+			status: "open",
+		});
+		const lowFinding: Finding = {
+			origin: { kind: "check", check: "no-eval", deterministic: true },
+			rule: "no-eval",
+			path: "src/a.ts",
+			startLine: 1,
+			endLine: 1,
+			severity: "low",
+			title: "Avoid eval",
+			body: "Don't call eval.",
+			blocking: false,
+		};
+		const lowFp = fingerprint(lowFinding);
+		const aggCheck = aggregate({
+			findings: [lowFinding],
+			anchors,
+			ledger: {
+				fpCheck: detCheck,
+				[lowFp]: entry({
+					fp: lowFp,
+					origin: "check:no-eval",
+					path: "src/a.ts",
+					deterministic: true,
+					blocking: false,
+					severity: "low",
+					status: "open",
+					commentId: -1,
+				}),
+			},
+			minSeverity: "medium",
+			completedScanners: new Set(),
+			deltaPaths: new Set(["src/a.ts"]),
+			prPaths: new Set(["src/a.ts", "src/sibling.ts"]),
+			reranOrigins: new Set(["check:no-eval"]),
+			checkCoverage: new Map([["check:no-eval", new Set(["src/a.ts"])]]),
+		});
+		assert.ok(!aggCheck.fixed.includes("fpCheck"), "sibling not yet scanned: must stay open");
+		assert.deepEqual(
+			aggCheck.alreadyShown?.map((p) => p.fp),
+			[lowFp],
 		);
 	});
 });
