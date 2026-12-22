@@ -22,6 +22,11 @@ export interface DiscoveredClaudeModel {
 const BUILTIN_ANTHROPIC_MODELS: Record<string, Model<"anthropic-messages">> = Object.fromEntries(
   getBuiltinModels("anthropic").map((model) => [model.id, model]),
 );
+// Bumblebee: pi-ai gains Opus 5.6 in 1.11.0, with the same limits, pricing and compat as 5.5. Remove after that upgrade.
+const opus55 = BUILTIN_ANTHROPIC_MODELS["claude-opus-5-5"];
+if (opus55) {
+  BUILTIN_ANTHROPIC_MODELS["claude-opus-5-6"] ??= { ...opus55, id: "claude-opus-5-6", name: "Claude Opus 5.6" };
+}
 const NATIVE_ROUTE_BY_ID = new Map<string, string>();
 const NATIVE_TOOL_CHANGES_BY_ID = new Map<string, boolean>();
 const ADAPTIVE_THINKING_BY_ID = new Map<string, boolean>();
@@ -30,19 +35,29 @@ const DISABLED_THINKING_BY_ID = new Map<string, boolean>();
 const FALLBACK_DISCOVERY: DiscoveredClaudeModel[] = [
   {
     value: "default",
-    resolvedModel: "claude-opus-5-5[1m]",
+    resolvedModel: "claude-opus-5-6[1m]",
     displayName: "Default (recommended)",
-    description: "Opus 5.5 with 1M context · Best for everyday, complex tasks",
+    description: "Opus 5.6 with 1M context · Best for everyday, complex tasks",
     supportsEffort: true,
     supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
     supportsAdaptiveThinking: true,
-    supportsFastMode: true,
+    supportsAutoMode: true,
+  },
+  // Bumblebee: route Opus by exact ID. The CLI's `opus` alias moves to the newest Opus on a CLI update.
+  {
+    value: "claude-opus-5-6[1m]",
+    resolvedModel: "claude-opus-5-6[1m]",
+    displayName: "Opus 5.6 (1M context)",
+    description: "Opus 5.6 with 1M context · Best for everyday, complex tasks",
+    supportsEffort: true,
+    supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+    supportsAdaptiveThinking: true,
     supportsAutoMode: true,
   },
   {
-    value: "opus[1m]",
+    value: "claude-opus-5-5[1m]",
     resolvedModel: "claude-opus-5-5[1m]",
-    displayName: "Opus (1M context)",
+    displayName: "Opus 5.5 (1M context)",
     description: "Opus 5.5 with 1M context · Best for everyday, complex tasks",
     supportsEffort: true,
     supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
@@ -82,7 +97,7 @@ const ALIASES: Record<string, string> = {
   sonnet: "claude-sonnet-5",
   haiku: "claude-haiku-4-5-20251001",
   "claude-haiku-4-5": "claude-haiku-4-5-20251001",
-  opus: "claude-opus-5-5",
+  opus: "claude-opus-5-6",
   fable: "claude-fable-5-1",
 };
 

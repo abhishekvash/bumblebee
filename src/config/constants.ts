@@ -9,8 +9,11 @@ export type LogLevel = (typeof LOG_LEVELS)[number];
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
-/** In-process pi-durable model provider(s): subscription-only Claude Code CLI via vendored `pi-claude-code`. */
-export const PROVIDER_IDS = ["claude-code"] as const;
+/**
+ * In-process pi-durable model providers, subscription-only: Claude Code CLI via vendored `pi-claude-code`, and
+ * ChatGPT/Codex via pi-ai's `openai-codex` (OAuth login only, no API-key route).
+ */
+export const PROVIDER_IDS = ["claude-code", "openai-codex"] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 
 export const SERVER_DEFAULTS = {
@@ -44,12 +47,14 @@ export const ADMIN_DEFAULTS = {
 } as const;
 
 export const MODEL_DEFAULTS = {
-	opusModel: "claude-opus-5-5",
+	opusModel: "claude-opus-5-6",
+	codexModel: "gpt-6.3-astra",
 	agyModel: "gemini-4-neon",
 	defaultEffort: "high" as ThinkingLevel,
 	/** Default concurrency caps per subscription quota pool. */
 	poolCaps: {
 		claude: 6,
+		openai: 4,
 		antigravity: 8,
 	} as Record<string, number>,
 } as const;

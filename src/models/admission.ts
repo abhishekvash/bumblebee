@@ -1,6 +1,6 @@
 /**
  * Quota-pool admission controller: every LLM harness invocation acquires a slot for its underlying subscription pool
- * (`claude`, `antigravity`, ...) before running.
+ * (`claude`, `openai`, `antigravity`, ...) before running.
  *   - concurrency cap per subscription pool;
  *   - rate-limit → exponential backoff cooldown (circuit open for that pool);
  *   - billing/auth errors → long cooldown, surfaced in Sentry / summary.
@@ -40,7 +40,7 @@ export function retryAfterHint(message: string, now: number): number | undefined
 	if (header) ms = toMs(Number(header[1]), header[2]);
 	else {
 		const prose =
-			/try again in\s+(?:(\d+)\s*(?:m|min|minutes)\s*(?=\d))?(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds|m|min|minutes)?\b/i.exec(
+			/try again in\s+~?(?:(\d+)\s*(?:m|min|minutes)\s*(?=\d))?(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds|m|min|minutes)?\b/i.exec(
 				message,
 			);
 		if (prose) ms = (prose[1] ? Number(prose[1]) * 60_000 : 0) + toMs(Number(prose[2]), prose[3]);

@@ -58,7 +58,7 @@ Only `POST /webhooks` on port `3000` is exposed publicly. `/healthz` and the adm
 
 ## 5. Model logins, OSV warm-up & unpause (inside the container; credentials live in `/data`)
 ```sh
-docker compose exec bumblebee node src/cli.ts login openai-codex   # ChatGPT/Codex subscription (primary)
+docker compose exec bumblebee node src/cli.ts login openai-codex   # ChatGPT/Codex subscription (only for roles on `pi-codex`)
 docker compose exec bumblebee claude auth login                    # Claude subscription via Claude Code CLI
 # Scrubbed env so bbtool never inherits .env API keys during interactive login:
 docker compose exec -u bbtool bumblebee env -i HOME=/data/ocr-home PATH=/usr/local/bin:/usr/bin:/bin ocr auth login
@@ -165,8 +165,8 @@ Invalid values (not a whole number, or below the minimum) fail startup fast.
 | ast-grep | 0.51.3 | npm version pin (lockfile) |
 | open-code-review (ocr) | 1.13.13 | npm version pin |
 | Claude Code CLI | 2.1.328 | npm version pin; auto-update disabled |
-| pi-durable / pi-ai / chord / pi-schema | 1.5.2 | exact npm pins + lockfile |
-| pi-claude-code | git `d5b5e04` | vendored source, compiled in the image |
+| pi-durable / pi-ai / chord / pi-schema | 1.10.0 | exact npm pins + lockfile |
+| pi-claude-code | git `53f46bb` | vendored source, compiled in the image; local patches: `SENTRY_*` env filter (`claude-cli.ts`), Opus 5.6 and exact Opus IDs (`model-catalog.ts`) |
 
 ## Per-repo configuration (`.bumblebee/` on the default branch)
 ```yaml

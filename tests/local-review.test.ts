@@ -213,7 +213,7 @@ describe("local review", () => {
 		"runs the AI stages with a scripted Opus: the hunter reads the change and reports",
 		{ timeout: 60_000 },
 		async () => {
-			const faux = fauxProvider({ provider: "claude-code", models: [{ id: "claude-opus-5-5" }] });
+			const faux = fauxProvider({ provider: "claude-code", models: [{ id: "claude-opus-5-6" }] });
 			const seen: string[] = [];
 			const toolsOf = (messages: readonly unknown[]): string[] => {
 				const names = new Set<string>();
@@ -283,7 +283,7 @@ describe("local review", () => {
 				`the hunter ran: ${seen.join(" | ")}`,
 			);
 			assert.equal(r.ai.status, "done", JSON.stringify(r.ai));
-			assert.ok(r.ai.models.includes("pi-claude-code/claude-opus-5-5"), JSON.stringify(r.ai.models));
+			assert.ok(r.ai.models.includes("pi-claude-code/claude-opus-5-6"), JSON.stringify(r.ai.models));
 			assert.equal(r.inline.length, 0);
 			assert.equal(r.aiCoverage.full, false);
 			assert.ok(
@@ -297,7 +297,7 @@ describe("local review", () => {
 		{ timeout: 90_000 },
 		async () => {
 			let hunts = 0;
-			const faux = fauxProvider({ provider: "claude-code", models: [{ id: "claude-opus-5-5" }] });
+			const faux = fauxProvider({ provider: "claude-code", models: [{ id: "claude-opus-5-6" }] });
 			faux.setResponses(
 				Array.from({ length: 40 }, () => (ctx) => {
 					const offered = (ctx.messages as { role?: string; toolsAdded?: { name: string }[] }[]).some(
@@ -375,7 +375,7 @@ describe("local review", () => {
 		{ timeout: 90_000 },
 		async () => {
 			let hunts = 0;
-			const faux = fauxProvider({ provider: "claude-code", models: [{ id: "claude-opus-5-5" }] });
+			const faux = fauxProvider({ provider: "claude-code", models: [{ id: "claude-opus-5-6" }] });
 			faux.setResponses(
 				Array.from({ length: 40 }, () => (ctx) => {
 					const offered = (ctx.messages as { role?: string; toolsAdded?: { name: string }[] }[]).some(
@@ -504,7 +504,7 @@ describe("local review", () => {
 				};
 			},
 		};
-		const opus = fauxProvider({ provider: "claude-code", models: [{ id: "claude-opus-5-5" }] });
+		const opus = fauxProvider({ provider: "claude-code", models: [{ id: "claude-opus-5-6" }] });
 		opus.setResponses(
 			Array.from({ length: 20 }, () =>
 				fauxAssistantMessage(
@@ -679,7 +679,7 @@ describe("local review", () => {
 							status: "done" as const,
 							data: data as never,
 							harness: kind,
-							model: kind === "agy" ? "gemini-4-neon" : "claude-opus-5-5",
+							model: kind === "agy" ? "gemini-4-neon" : "claude-opus-5-6",
 							tokens: 10,
 							reads,
 							tracksReads: false,

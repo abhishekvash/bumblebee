@@ -161,7 +161,7 @@ describe("subagent memos & stage note parsers", () => {
 			fakeRuntime,
 			"k",
 			{
-				model: { provider: "anthropic", modelId: "claude-opus-5-5" },
+				model: { provider: "anthropic", modelId: "claude-opus-5-6" },
 				thinkingLevel: "medium",
 				extensions: [],
 				instructions: "hi",

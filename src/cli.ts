@@ -1,6 +1,6 @@
 /**
  * bumblebee CLI. Talks to the running server over unix socket (admin) or HTTP (Atlas MCP/sync), never opening
- * the server's SQLite storage. `tui`, `review`, `status`, `index`, and `refresh-osv` work locally without a server.
+ * the server's SQLite storage. `tui`, `review`, `status`, `index`, `login`, and `refresh-osv` work locally without a server.
  *
  *   bumblebee                                  (opens TUI in interactive TTY; prints usage otherwise)
  *   bumblebee tui [--repo <path>]
@@ -10,6 +10,7 @@
  *                    [--format text|md|json] [--out <file>]
  *   bumblebee index [path] [--ref <ref>]
  *   bumblebee status
+ *   bumblebee login openai-codex
  *   bumblebee refresh-osv
  *   bumblebee reconcile
  *   bumblebee atlas <validate|push|pull|list|show|refresh|log|revert>
@@ -31,12 +32,13 @@ import type { LocalOutcome, LocalReviewScope } from "./local/types.ts";
 const [command, ...args] = process.argv.slice(2);
 
 const ROOT_USAGE = [
-	"usage: bumblebee [tui|review|index|status|refresh-osv|reconcile|atlas ...]",
+	"usage: bumblebee [tui|review|index|status|login|refresh-osv|reconcile|atlas ...]",
 	"",
 	"  bumblebee                     Open the interactive TUI (in a TTY)",
 	"  bumblebee tui [--repo <dir>]  Open the TUI on a repository",
 	"  bumblebee review [flags]      Review a local branch or working tree (use --agent for closed-loop agents)",
 	"  bumblebee status              Show harness, scanner, and OSV readiness",
+	"  bumblebee login openai-codex  Sign in to the ChatGPT/Codex subscription (for `pi-codex` roles)",
 	"  bumblebee refresh-osv         Refresh the offline OSV vulnerability database",
 	"  bumblebee index [dir]         Pre-warm the Gemini Embedding 2 codebase snapshot",
 	"  bumblebee reconcile           Trigger catch-up sync on a running server",
@@ -730,6 +732,14 @@ async function main(): Promise<void> {
 				const { localStatus } = await import("./local/preflight.ts");
 				console.log(JSON.stringify(await localStatus(), null, 2));
 			}
+			return;
+		}
+		case "login": {
+			if (args[0] !== "openai-codex") {
+				throw new Error("usage: bumblebee login openai-codex   (for Claude, run `claude auth login`)");
+			}
+			const { loginCodex } = await import("./local/login.ts");
+			await loginCodex();
 			return;
 		}
 		case "index": {

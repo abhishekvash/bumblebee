@@ -31,10 +31,10 @@ describe("model unavailable: the decision and its words", () => {
 	it("words a reset time, a guessed one, and gives up after the retry budget", () => {
 		const at = Date.UTC(2026, 10, 24, 14, 30);
 		const now = Date.UTC(2026, 10, 24, 9, 0);
-		const e = new RetryLater(at, "cooling", { model: "claude-code/claude-opus-5-5" });
+		const e = new RetryLater(at, "cooling", { model: "claude-code/claude-opus-5-6" });
 		assert.equal(clockTime(at, { now }), "14:30 UTC");
 		assert.equal(clockTime(at, { now: Date.UTC(2026, 10, 23) }), "2026-11-24 14:30 UTC");
-		assert.equal(unavailableNote(e, { now }), "claude-code/claude-opus-5-5 is unavailable until 14:30 UTC");
+		assert.equal(unavailableNote(e, { now }), "claude-code/claude-opus-5-6 is unavailable until 14:30 UTC");
 		const guess = new RetryLater(at, "quota", { model: "ocr/gpt-6.2-sol", estimated: true });
 		assert.match(unavailableNote(guess, { now }), /hit its usage limit; retrying after ~14:30 UTC/);
 		assert.equal(decideUnavailable(e, { policy: "fail", retries: 0 }).kind, "fail");

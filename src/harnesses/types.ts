@@ -7,7 +7,7 @@ import type { ReadSpan } from "../agents/tools.ts";
 import type { ThinkingLevel } from "../config/constants.ts";
 import type { AnyRuntime } from "../durable/util.ts";
 
-export const HARNESS_KINDS = ["agy", "pi-claude-code"] as const;
+export const HARNESS_KINDS = ["agy", "pi-claude-code", "pi-codex"] as const;
 export type HarnessKind = (typeof HARNESS_KINDS)[number];
 
 export const ROLE_NAMES = [
@@ -82,7 +82,7 @@ export type HarnessRequest<T> = {
 	readonly schema: z.ZodType<T>;
 	readonly maxTurns?: number;
 	readonly timeoutMs?: number;
-	/** Optional set of repo-relative paths findings must stay within (enforced in-tool for pi-claude-code). */
+	/** Optional set of repo-relative paths findings must stay within (enforced in-tool for the `pi-*` harnesses). */
 	readonly allowedPaths?: ReadonlySet<string>;
 	/** Live progress count extractor for findings reported by this job. */
 	readonly found?: (data: T) => number;

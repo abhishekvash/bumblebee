@@ -1,7 +1,8 @@
 /**
- * In-process `pi-claude-code` harness adapter: runs subscription-only Claude Code CLI inside `pi-durable` with
- * Bumblebee's contained `read_file`/`grep`/`list_files` tools, `codemode` read batching, `ReadSpan[]` tracking,
- * `TurnRelay` prompt caching, and `isUsingOverage` billing guard.
+ * In-process `pi-*` harness adapters: run a subscription-only provider inside `pi-durable` with Bumblebee's contained
+ * `read_file`/`grep`/`list_files` tools, `codemode` read batching, and `ReadSpan[]` tracking.
+ *   - `pi-claude-code`: Claude Code CLI (`TurnRelay` prompt caching, `isUsingOverage` billing guard);
+ *   - `pi-codex`: ChatGPT/Codex subscription via pi-ai's `openai-codex`.
  *
  * Uses ONE shared `PiHarnessTools` extension (`bb.harness.pi`) with a generic `submit_result` tool validated
  * directly against each request's Zod schema (eliminating 8 duplicate per-stage `pi-schema` extensions).
@@ -23,12 +24,14 @@ import {
 	restoreBinding,
 	unbindReviewer,
 } from "../agents/tools.ts";
+import { MODEL_DEFAULTS, type ProviderId } from "../config/constants.ts";
 import { isRecord } from "../core/errors.ts";
 import { type AnyRuntime, commitValue } from "../durable/util.ts";
 import { classifyFailure, retryAfterHint } from "../models/admission.ts";
 import type {
 	HarnessAdapter,
 	HarnessFailureKind,
+	HarnessKind,
 	HarnessRequest,
 	HarnessResult,
 	ResolvedRoleHarness,
@@ -157,36 +160,68 @@ function schemaPromptBlock(schema: z.ZodType<unknown>): string {
 	return `\n\n## Final Output\nWhen done, call \`submit_result\` directly (never from a \`codemode\` script) with \`result\` matching this exact JSON Schema:\n\`\`\`json\n${json}\n\`\`\``;
 }
 
-export type PiClaudeCodeAdapterDeps = {
+export type PiAdapterDeps = {
 	readonly models: () => Promise<MutableModels> | MutableModels;
 };
 
-/** Short-lived positive auth cache per `MutableModels` instance to avoid spawning `claude auth status` on every job. */
-const AUTH_CACHE_TTL_MS = 60_000;
-const authCheckedUntil = new WeakMap<MutableModels, number>();
+type PiAdapterSpec = {
+	readonly kind: HarnessKind;
+	readonly provider: ProviderId;
+	readonly defaultModel: string;
+	readonly signedOut: string;
+	readonly loginFix: string;
+	/** A setup problem to report before the login check. */
+	readonly missing?: () => { what: string; fix: string } | undefined;
+};
 
-export function createPiClaudeCodeAdapter(deps: PiClaudeCodeAdapterDeps): HarnessAdapter {
+export function createPiClaudeCodeAdapter(deps: PiAdapterDeps): HarnessAdapter {
+	return createPiAdapter(
+		{
+			kind: "pi-claude-code",
+			provider: "claude-code",
+			defaultModel: MODEL_DEFAULTS.opusModel,
+			signedOut: "Claude Code CLI (`claude-code`) is not signed in",
+			loginFix: "run `claude auth login`",
+			missing: () =>
+				existsSync(new URL("../../vendor/pi-claude-code/dist/provider.js", import.meta.url))
+					? undefined
+					: { what: "vendored `pi-claude-code` provider is not built", fix: "run `pnpm build:vendor`" },
+		},
+		deps,
+	);
+}
+
+export function createPiCodexAdapter(deps: PiAdapterDeps): HarnessAdapter {
+	return createPiAdapter(
+		{
+			kind: "pi-codex",
+			provider: "openai-codex",
+			defaultModel: MODEL_DEFAULTS.codexModel,
+			signedOut: "ChatGPT/Codex subscription (`openai-codex`) is not signed in",
+			loginFix: "run `bumblebee login openai-codex`",
+		},
+		deps,
+	);
+}
+
+const AUTH_CACHE_TTL_MS = 60_000;
+
+function createPiAdapter(spec: PiAdapterSpec, deps: PiAdapterDeps): HarnessAdapter {
+	const { kind: harness, provider } = spec;
+	/** Short-lived positive auth cache per `MutableModels` instance (Claude's check spawns `claude auth status`). */
+	const authCheckedUntil = new WeakMap<MutableModels, number>();
 	return {
-		kind: "pi-claude-code",
+		kind: harness,
 		tracksReads: true,
 
 		async checkReady() {
-			if (!existsSync(new URL("../../vendor/pi-claude-code/dist/provider.js", import.meta.url))) {
-				return {
-					ok: false,
-					what: "vendored `pi-claude-code` provider is not built",
-					fix: "run `pnpm build:vendor`",
-				};
-			}
+			const missing = spec.missing?.();
+			if (missing) return { ok: false, ...missing };
 			const models = await deps.models();
-			const ok = (await models.checkAuth("claude-code").catch(() => undefined)) !== undefined;
+			const ok = (await models.checkAuth(provider).catch(() => undefined)) !== undefined;
 			if (!ok) {
 				authCheckedUntil.delete(models);
-				return {
-					ok: false,
-					what: "Claude Code CLI (`claude-code`) is not signed in",
-					fix: "run `claude auth login`",
-				};
+				return { ok: false, what: spec.signedOut, fix: spec.loginFix };
 			}
 			authCheckedUntil.set(models, Date.now() + AUTH_CACHE_TTL_MS);
 			return { ok: true };
@@ -199,29 +234,29 @@ export function createPiClaudeCodeAdapter(deps: PiClaudeCodeAdapterDeps): Harnes
 			context: Context,
 		): Promise<HarnessResult<T>> {
 			const models = await deps.models();
-			const modelId = resolved.model ?? "claude-opus-5-5";
+			const modelId = resolved.model ?? spec.defaultModel;
 			const cachedAuth = (authCheckedUntil.get(models) ?? 0) > Date.now();
-			const authed = cachedAuth || (await models.checkAuth("claude-code").catch(() => undefined)) !== undefined;
+			const authed = cachedAuth || (await models.checkAuth(provider).catch(() => undefined)) !== undefined;
 			if (!authed) {
 				authCheckedUntil.delete(models);
 				return {
 					status: "unavailable",
 					failureKind: "auth",
-					detail: "claude-code: not configured (run `claude auth login`)",
+					detail: `${provider}: not configured (${spec.loginFix})`,
 				};
 			}
 			if (!cachedAuth) authCheckedUntil.set(models, Date.now() + AUTH_CACHE_TTL_MS);
-			if (!models.getModel("claude-code", modelId)) {
+			if (!models.getModel(provider, modelId)) {
 				return {
 					status: "unavailable",
 					failureKind: "other",
-					detail: `claude-code: model ${modelId} not available`,
+					detail: `${provider}: model ${modelId} not available`,
 				};
 			}
 
 			const fullInstructions =
 				req.instructions + (codemodeEnabled() ? CODEMODE_HINT : "") + schemaPromptBlock(req.schema);
-			const modelRef = { provider: "claude-code" as const, modelId };
+			const modelRef = { provider, modelId };
 
 			const conversationId = await ensureTaskConversation(
 				runtime,
@@ -265,7 +300,7 @@ export function createPiClaudeCodeAdapter(deps: PiClaudeCodeAdapterDeps): Harnes
 						return {
 							status: "done",
 							data: parsed.data,
-							harness: "pi-claude-code",
+							harness,
 							model: modelId,
 							tokens,
 							reads: binding.reads,
@@ -280,7 +315,7 @@ export function createPiClaudeCodeAdapter(deps: PiClaudeCodeAdapterDeps): Harnes
 					return {
 						status: "failed",
 						failureKind: "schema",
-						detail: `pi-claude-code/${modelId}: ended without calling submit_result`,
+						detail: `${harness}/${modelId}: ended without calling submit_result`,
 					};
 				}
 
@@ -293,7 +328,7 @@ export function createPiClaudeCodeAdapter(deps: PiClaudeCodeAdapterDeps): Harnes
 				return {
 					status: kind === "auth" || kind === "billing" ? "unavailable" : "failed",
 					failureKind: kind,
-					detail: `pi-claude-code/${modelId}: ${reason} ${detail}`.trim(),
+					detail: `${harness}/${modelId}: ${reason} ${detail}`.trim(),
 					...(retryAt !== undefined ? { retryAt } : {}),
 				};
 			} finally {

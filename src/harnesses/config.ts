@@ -47,6 +47,13 @@ const HarnessesFileSchema = z.object({
 export const DEFAULT_HARNESS_ENTRIES: Record<HarnessKind, HarnessEntry> = {
 	agy: { bin: "agy", pool: "antigravity", concurrency: MODEL_DEFAULTS.poolCaps.antigravity ?? 8, timeoutMin: 15 },
 	"pi-claude-code": { pool: "claude", concurrency: MODEL_DEFAULTS.poolCaps.claude ?? 6, timeoutMin: 20 },
+	"pi-codex": { pool: "openai", concurrency: MODEL_DEFAULTS.poolCaps.openai ?? 4, timeoutMin: 20 },
+};
+
+const DEFAULT_MODELS: Record<HarnessKind, string> = {
+	agy: MODEL_DEFAULTS.agyModel,
+	"pi-claude-code": MODEL_DEFAULTS.opusModel,
+	"pi-codex": MODEL_DEFAULTS.codexModel,
 };
 
 export const DEFAULT_ROLE_CONFIGS: Record<RoleName, RoleHarnessConfig> = {
@@ -128,7 +135,7 @@ export function loadHarnessesConfig(explicitPath?: string): HarnessesConfig {
 export function resolveRole(cfg: HarnessesConfig, role: RoleName): ResolvedRoleHarness {
 	const r = cfg.roles[role];
 	const h = cfg.harnesses[r.harness];
-	const model = r.model ?? (r.harness === "pi-claude-code" ? MODEL_DEFAULTS.opusModel : MODEL_DEFAULTS.agyModel);
+	const model = r.model ?? DEFAULT_MODELS[r.harness];
 	return {
 		role,
 		harness: r.harness,
@@ -166,7 +173,7 @@ export function withRoleConcurrencyOverrides(
 	};
 }
 
-/** Concurrency caps by quota pool (`claude`, `antigravity`, ...), honoring `BB_OPUS_SLOTS` override for `claude`. */
+/** Concurrency caps by quota pool (`claude`, `openai`, `antigravity`, ...), honoring `BB_OPUS_SLOTS` override for `claude`. */
 export function poolCapsFromConfig(cfg: HarnessesConfig, opusSlots?: number): Record<string, number> {
 	const caps: Record<string, number> = { ...MODEL_DEFAULTS.poolCaps };
 	for (const entry of Object.values(cfg.harnesses)) {

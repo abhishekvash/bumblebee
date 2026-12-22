@@ -125,7 +125,7 @@ describe("a re-review reuses the finished subagent runs of the review it replace
 		};
 
 		// a scripted Opus: the hunter submits its unit via submit_result, anything else just answers
-		const faux = fauxProvider({ provider: "claude-code", models: [{ id: "claude-opus-5-5" }] });
+		const faux = fauxProvider({ provider: "claude-code", models: [{ id: "claude-opus-5-6" }] });
 		faux.setResponses(
 			Array.from(
 				{ length: 20 },

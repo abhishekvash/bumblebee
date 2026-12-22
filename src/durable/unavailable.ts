@@ -38,7 +38,7 @@ export function retryFloorMs(retries: number): number {
 	return 5 * 60_000 * 2 ** Math.max(0, retries);
 }
 
-/** "claude-code/claude-opus-5-5 is rate-limited until 14:30 UTC" (or "…; retrying after ~14:30 UTC" for a guess). */
+/** "claude-code/claude-opus-5-6 is rate-limited until 14:30 UTC" (or "…; retrying after ~14:30 UTC" for a guess). */
 export function unavailableNote(e: RetryLater, opts: { timeZone?: "UTC" | "local"; now?: number } = {}): string {
 	const who = e.model ?? "a model this review needs";
 	const when = clockTime(e.retryAt, opts);

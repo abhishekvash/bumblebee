@@ -59,7 +59,7 @@ describe("funnel & render determinism", () => {
 			reads: 2,
 			tokens: 1000,
 			usd: 0.05,
-			model: "claude-opus-5-5",
+			model: "claude-opus-5-6",
 			conversations: ["1"],
 			checks: {
 				[ocrFp]: {
@@ -91,7 +91,7 @@ describe("funnel & render determinism", () => {
 			unverified: 0,
 			reads: 2,
 			tokens: 800,
-			model: "claude-opus-5-5",
+			model: "claude-opus-5-6",
 			areas: 1,
 			units: 1,
 		},

@@ -8,7 +8,7 @@ Bumblebee combines deterministic security scanners with a multi-stage AI review 
 
 ## Features
 
-- **Multi-stage AI review funnel** — Parallel reviewers driven by declarative `harnesses.yml` (`precision` on Antigravity `agy` / Gemini 4 Neon, independent `hunt` on `pi-claude-code` / Opus 5.5, holistic whole-PR design & architecture review backed by a host import-graph dossier and Gemini embeddings + Decisions, per-repo focused checks) feed an evidence-backed verifier and consolidator. Incremental pushes review only changed deltas and automatically recheck open findings.
+- **Multi-stage AI review funnel** — Parallel reviewers driven by declarative `harnesses.yml` (`precision` on Antigravity `agy` / Gemini 4 Neon, independent `hunt` on `pi-claude-code` / Opus 5.6, holistic whole-PR design & architecture review backed by a host import-graph dossier and Gemini embeddings + Decisions, per-repo focused checks) feed an evidence-backed verifier and consolidator. Incremental pushes review only changed deltas and automatically recheck open findings.
 - **Fail-closed security gate** — Blocks merges on new secrets (`betterleaks`), new high/critical or malicious dependency vulnerabilities (`osv-scanner` offline DB), curated high-precision security rules (`opengrep`), and repo-defined blocking `ast-grep` rules. Advisory workflow security (`zizmor`) and opt-in `actionlint` run alongside.
 - **PR overview & Merge Confidence (1–5)** — Maintains a bounded overview block inside the PR description (optional Mermaid diagram, `CODEOWNERS` and high-risk path callouts) and a deterministic 1–5 Merge Confidence score, with opt-in auto-approval at 5/5.
 - **Interactive PR workflow** — Responds to `@bumblebee` commands and replies in review threads, supports false-positive suppression, non-author waivers, and proposes accepted lessons via a rolling `bumblebee/learnings` PR.
@@ -29,7 +29,7 @@ flowchart TD
         direction LR
         Scan["Security & Workflow Scanners<br/>betterleaks · osv-scanner · opengrep<br/>(+ advisory zizmor / opt-in actionlint)"]
         Precision["Precision Review<br/>agy · Gemini 4 Neon (high)<br/>1 conversation/unit"]
-        Hunt["Independent Hunter<br/>pi-claude-code · Opus 5.5 (high)<br/>1 conversation/unit"]
+        Hunt["Independent Hunter<br/>pi-claude-code · Opus 5.6 (high)<br/>1 conversation/unit"]
         Design["Codebase Design Review<br/>agy · Gemini 4 Neon (high)<br/>+ Gemini Embedding 2 & Decisions"]
         Checks["Per-Repo Focused Checks<br/>LLM · ast-grep + LLM ·<br/>deterministic ast-grep"]
     end
@@ -40,8 +40,8 @@ flowchart TD
     Checks -->|"advisory"| Verify
     Scan -->|"advisory"| Verify
 
-    Verify["Stage 2 — Verification (Opus 5.5)<br/>• Refutes findings only by quoting code actually read<br/>• Scores severity as reach × impact"]
-    Verify --> Consolidate["Stage 3 — Consolidation (Opus 5.5)<br/>• Deduplicates, ranks, and assigns inline vs summary<br/>• Cannot delete confirmed findings"]
+    Verify["Stage 2 — Verification (Opus 5.6)<br/>• Refutes findings only by quoting code actually read<br/>• Scores severity as reach × impact"]
+    Verify --> Consolidate["Stage 3 — Consolidation (Opus 5.6)<br/>• Deduplicates, ranks, and assigns inline vs summary<br/>• Cannot delete confirmed findings"]
 
     Scan -->|"blocking (bypasses Stages 2 & 3)"| Gate
     Checks -->|"blocking ast-grep"| Gate
@@ -160,6 +160,7 @@ pnpm install && pnpm build:vendor && pnpm run install:bin
 | `review [--base <ref>] [--head <ref>] [--working-tree\|--only-uncommitted\|--committed] [--no-ai] [--no-design] [--no-untracked] [--no-history] [--force] [--wait] [--agent] [--format text\|md\|json] [--out <file>]` | Reviews a local branch or working tree with the full pipeline (scanners, AI funnel, gate, Merge Confidence). Pass `--agent` for the headless closed-loop agent contract (see [`docs/agent-loop.md`](docs/agent-loop.md)). |
 | `index [path] [--ref <ref>]` | Pre-warms the incremental Gemini Embedding 2 codebase snapshot for Design Review. |
 | `status` | Prints harness readiness (`harnesses.yml`), role routing, `GEMINI_API_KEY` status, OSV DB readiness, Sentry state, and active tasks (works locally without a server too). |
+| `login openai-codex` | Signs in to the ChatGPT/Codex subscription used by `pi-codex` roles. |
 | `refresh-osv` | Refreshes the `/data/osv-db` offline vulnerability database (~260 MB). With no server running, refreshes the local one. |
 | `reconcile` | Runs an immediate catch-up sync across installed repositories. |
 | `atlas <subcommand>` | Manage Atlas bundles & journal (`validate`, `push`, `pull`, `list`, `show`, `refresh`, `log`, `revert`). See [`docs/atlas.md`](docs/atlas.md). |
@@ -173,7 +174,9 @@ All LLM review stages run strictly on subscription harnesses configured declarat
 | Role | Default Harness | Default Model & Effort | Notes |
 |---|---|---|---|
 | `precision`, `design`, `atlas` | `agy` (Antigravity CLI) | `gemini-4-neon` (`high`) | Strict worktree-scoped read-only settings; `stream-json` read-span tracking. |
-| `hunt`, `verify`, `recheck`, `consolidate`, `describe`, `check`, `check_deep`, `plan_group`, `reply` | `pi-claude-code` (Claude Code CLI) | `claude-opus-5-5` (`high`) | Subscription-only via vendored `vendor/pi-claude-code` with `isUsingOverage` guard. |
+| `hunt`, `verify`, `recheck`, `consolidate`, `describe`, `check`, `check_deep`, `plan_group`, `reply` | `pi-claude-code` (Claude Code CLI) | `claude-opus-5-6` (`high`; the container config stays on `claude-opus-5-5` until its pinned CLI supports 5.6) | Subscription-only via vendored `vendor/pi-claude-code` with `isUsingOverage` guard. |
+
+Any role can also run on OpenAI models through `pi-codex` (ChatGPT/Codex subscription, OAuth only, own `openai` quota pool). Run `bumblebee login openai-codex` once, then set e.g. `harness: pi-codex`, `model: gpt-6.3-astra` on the role.
 
 Editing `harnesses.yml` automatically invalidates cached memo/carry entries for affected roles because `{ harness, model, effort }` is folded into every job key.
 
