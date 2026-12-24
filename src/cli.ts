@@ -1,6 +1,6 @@
 /**
  * bumblebee CLI. Talks to the running server over unix socket (admin) or HTTP (Atlas MCP/sync), never opening
- * the server's SQLite storage. `tui`, `review`, `status`, `index`, `login`, and `refresh-osv` work locally without a server.
+ * the server's SQLite storage. `setup`, `update`, `tui`, `review`, `status`, `index`, `login`, and `refresh-osv` work locally without a server.
  *
  *   bumblebee                                  (opens TUI in interactive TTY; prints usage otherwise)
  *   bumblebee tui [--repo <path>]
@@ -9,6 +9,8 @@
  *                    [--agent [--min-severity critical|high|medium|low] [--include-design]]
  *                    [--format text|md|json] [--out <file>]
  *   bumblebee index [path] [--ref <ref>]
+ *   bumblebee setup [--yes | --list | --use <subscriptions> --stage <stage>=<model>]
+ *   bumblebee update
  *   bumblebee status
  *   bumblebee login openai-codex
  *   bumblebee refresh-osv
@@ -32,11 +34,13 @@ import type { LocalOutcome, LocalReviewScope } from "./local/types.ts";
 const [command, ...args] = process.argv.slice(2);
 
 const ROOT_USAGE = [
-	"usage: bumblebee [tui|review|index|status|login|refresh-osv|reconcile|atlas ...]",
+	"usage: bumblebee [setup|update|tui|review|index|status|login|refresh-osv|reconcile|atlas ...]",
 	"",
 	"  bumblebee                     Open the interactive TUI (in a TTY)",
 	"  bumblebee tui [--repo <dir>]  Open the TUI on a repository",
 	"  bumblebee review [flags]      Review a local branch or working tree (use --agent for closed-loop agents)",
+	"  bumblebee setup               Set up or repair local reviews (models, scanners, agent skill)",
+	"  bumblebee update              Get the latest version and everything it needs",
 	"  bumblebee status              Show harness, scanner, and OSV readiness",
 	"  bumblebee login openai-codex  Sign in to the ChatGPT/Codex subscription (for `pi-codex` roles)",
 	"  bumblebee refresh-osv         Refresh the offline OSV vulnerability database",
@@ -418,6 +422,7 @@ async function runReviewCommand(list: readonly string[]): Promise<void> {
 		switch (out.kind) {
 			case "blocked":
 				for (const p of out.problems) console.error(`${p.level}: ${p.what}\n  fix: ${p.fix}`);
+				console.error("`bumblebee setup` walks through these.");
 				process.exitCode = 2;
 				return;
 			case "cancelled":
@@ -484,6 +489,7 @@ async function handleAgentOutcome(
 	switch (out.kind) {
 		case "blocked":
 			for (const p of out.problems) console.error(`${p.level}: ${p.what}\n  fix: ${p.fix}`);
+			console.error("The user can fix these by running `bumblebee setup` in a terminal.");
 			process.stdout.write(agentTrailer({ exit: 2, kind: "blocked" }));
 			process.exitCode = 2;
 			return;
@@ -706,6 +712,40 @@ async function runIndexCommand(list: readonly string[]): Promise<void> {
 	);
 }
 
+const SETUP_USAGE = [
+	"usage: bumblebee setup                    ask about everything (in a terminal)",
+	"       bumblebee setup --yes              ask nothing, keep earlier choices",
+	"       bumblebee setup --list             print subscriptions, models and stages as JSON",
+	"       bumblebee setup [--use <claude,chatgpt,antigravity>] [--stage <stage>=<subscription>/<model>[@low|medium|high]]...",
+	"                                          choose without questions; <stage>=recommended undoes a pick",
+].join("\n");
+
+async function runSetupCommand(list: readonly string[]): Promise<void> {
+	const { runSetup, setupReport } = await import("./local/setup.ts");
+	if (list.length === 1 && list[0] === "--list") {
+		console.log(JSON.stringify(await setupReport(), null, 2));
+		return;
+	}
+	const { isSubscriptionId } = await import("./local/stage-models.ts");
+	const stages: string[] = [];
+	let use: string[] | undefined;
+	let yes = false;
+	for (let i = 0; i < list.length; i++) {
+		const next = list[i + 1];
+		if (list[i] === "--yes") yes = true;
+		else if (list[i] === "--stage" && next) stages.push(list[++i] ?? "");
+		else if (list[i] === "--use" && next) use = (list[++i] ?? "").split(",").map((s) => s.trim());
+		else throw new Error(SETUP_USAGE);
+	}
+	if (use && !use.every(isSubscriptionId)) throw new Error(SETUP_USAGE);
+	const ready = await runSetup({
+		yes: yes || use !== undefined || stages.length > 0,
+		...(use ? { use: [...new Set(use.filter(isSubscriptionId))] } : {}),
+		stages,
+	});
+	process.exitCode = ready ? 0 : 1;
+}
+
 async function runTuiCommand(list: readonly string[]): Promise<void> {
 	const repoPick = takeFlag(list, "--repo");
 	const repo = repoPick.value ?? repoPick.rest[0] ?? ".";
@@ -725,6 +765,15 @@ async function main(): Promise<void> {
 		case "tui":
 			await runTuiCommand(args);
 			return;
+		case "setup": {
+			await runSetupCommand(args);
+			return;
+		}
+		case "update": {
+			const { updateBumblebee } = await import("./local/update.ts");
+			process.exitCode = updateBumblebee() ? 0 : 1;
+			return;
+		}
 		case "status": {
 			if (existsSync(sockets.adminSocket)) {
 				console.log(JSON.stringify(await callAdmin(sockets.adminSocket, "status"), null, 2));

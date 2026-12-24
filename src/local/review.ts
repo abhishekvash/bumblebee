@@ -73,7 +73,7 @@ import {
 	type LocalReviewCheckpoint,
 	saveReviewReport,
 } from "./history.ts";
-import { type Problem, preflight } from "./preflight.ts";
+import { type Problem, preflight, refreshLocalOsvDb } from "./preflight.ts";
 import { captureFindingContexts, defaultBase, findDefaultBase } from "./repo.ts";
 import { type LocalRun, openRun } from "./run.ts";
 import { collectReportFindings, resolvePriorMatches } from "./triage.ts";
@@ -519,7 +519,7 @@ async function reviewRun(
 	},
 ): Promise<LocalResult | { kind: "cancelled" } | { kind: "failed"; message: string }> {
 	const { top, head, base, headLabel, baseLabel, run } = r;
-	boot(config, workspace, models, admission, harnesses);
+	boot(config, workspace, models, admission, harnesses, o.onProgress);
 	const harness = await openHarness(new MemoryStorage(), models, { tasks: [LocalReviewTask] });
 	harness.resume();
 	const input: LocalInput = {
@@ -600,6 +600,7 @@ function boot(
 	models: MutableModels,
 	admission: Admission,
 	harnesses: HarnessRunner,
+	progress?: (line: string) => void,
 ): void {
 	setServices({
 		config,
@@ -609,7 +610,13 @@ function boot(
 		admission,
 		geminiBudget: geminiBudgetFor(config.embed.dailyCalls),
 		workspace,
-		scanners: scannerSettingsFor(config),
+		scanners: {
+			...scannerSettingsFor(config),
+			refreshOsv: (signal) => {
+				progress?.("refreshing the offline vulnerability database (~260 MB, at most every 2 days)…");
+				return refreshLocalOsvDb(config, signal);
+			},
+		},
 		github: () => {
 			throw new Error("a local review has no GitHub access");
 		},

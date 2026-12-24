@@ -8,7 +8,7 @@ import { findBin } from "../core/bin.ts";
 import { stage1Roles } from "../harnesses/config.ts";
 import { createHarnessRuntime } from "../harnesses/registry.ts";
 import type { HarnessRunner } from "../harnesses/runner.ts";
-import type { HarnessKind, RoleName } from "../harnesses/types.ts";
+import type { HarnessesConfig, HarnessKind, RoleName } from "../harnesses/types.ts";
 import { createBumblebeeModels } from "../models/index.ts";
 import { ROOT } from "../runtime.ts";
 import { refreshOsvDb } from "../scanners/osv.ts";
@@ -31,11 +31,17 @@ const NON_STAGE1_LOCAL_ROLES: readonly RoleName[] = [
 	"consolidate",
 ];
 
+/** Every role a local review can run. */
+export const localRoles = (cfg: HarnessesConfig): RoleName[] => [
+	...new Set<RoleName>([...stage1Roles(cfg), ...NON_STAGE1_LOCAL_ROLES]),
+];
+
 export type LocalStatusReport = {
 	mode: "local";
 	installRoot: string;
 	toolsDir?: string;
 	harnessesConfig: string;
+	userHarnessesConfig?: string;
 	scanners: { name: (typeof SECURITY_SCANNERS)[number]; found: boolean }[];
 	harnesses: {
 		kind: HarnessKind;
@@ -70,27 +76,24 @@ async function evaluateLocalReadiness(config: Config, harnesses: HarnessRunner, 
 			problems.push({
 				level: "warn",
 				what: `security scanner \`${name}\` not found: the merge gate fails closed (scanner incomplete)`,
-				fix: `install \`${name}\` on PATH, or place it in Bumblebee's .tools/ (or set BB_TOOLS_DIR)`,
+				fix: `run \`bumblebee setup\`, or install \`${name}\` on PATH`,
 			});
 		}
 		return { name, found };
 	});
+	// a missing or stale DB is no problem here: a review that needs it refreshes it first (reviewLocal's `refreshOsv`)
 	const osvDb = osvDbStatus(config.paths.osvDb);
-	if (!osvDb.ready || osvDb.stale) {
-		problems.push({
-			level: "warn",
-			what: osvDb.ready
-				? `the offline OSV database is ${osvDb.ageHours}h old: a lockfile change fails the gate`
-				: "the offline OSV database is missing: a lockfile change fails the gate",
-			fix: "run `bumblebee refresh-osv` (~260 MB)",
-		});
-	}
 	if (!o.ai) return { scanners, osvDb, readiness: [], problems };
 
-	const activeStage1 = stage1Roles(harnesses.config);
-	const coreSet = new Set<RoleName>([...activeStage1, ...NON_STAGE1_CORE_ROLES]);
-	const localRoles: RoleName[] = [...new Set<RoleName>([...activeStage1, ...NON_STAGE1_LOCAL_ROLES])];
-	const readiness = await harnesses.checkReadiness(localRoles);
+	if (!findBin("rg", undefined, searchPath)) {
+		problems.push({
+			level: "warn",
+			what: "ripgrep (`rg`) not found: reviewers can't search the repository",
+			fix: "install ripgrep (macOS: `brew install ripgrep`)",
+		});
+	}
+	const coreSet = new Set<RoleName>([...stage1Roles(harnesses.config), ...NON_STAGE1_CORE_ROLES]);
+	const readiness = await harnesses.checkReadiness(localRoles(harnesses.config));
 	for (const c of readiness) {
 		if (c.status.ok) continue;
 		const isCore = c.roles.some((r) => coreSet.has(r));
@@ -105,7 +108,7 @@ async function evaluateLocalReadiness(config: Config, harnesses: HarnessRunner, 
 		problems.push({
 			level: "warn",
 			what: "GEMINI_API_KEY isn't set: design review runs without the codebase embedding index or triage/screen classifier",
-			fix: "set GEMINI_API_KEY (or GOOGLE_API_KEY)",
+			fix: "run `bumblebee setup`, or set GEMINI_API_KEY (or GOOGLE_API_KEY)",
 		});
 	}
 	return { scanners, osvDb, readiness, problems };
@@ -129,6 +132,7 @@ export async function localStatus(config: Config = loadLocalConfig()): Promise<L
 		installRoot: ROOT,
 		...(config.toolsDir ? { toolsDir: config.toolsDir } : {}),
 		harnessesConfig: harnessesConfig.sourcePath ?? "defaults",
+		...(harnessesConfig.userPath ? { userHarnessesConfig: harnessesConfig.userPath } : {}),
 		scanners,
 		harnesses: readiness.map((r) => ({
 			kind: r.harness,
@@ -157,10 +161,14 @@ export async function localStatus(config: Config = loadLocalConfig()): Promise<L
 }
 
 /** Refresh the local offline OSV database (`~/.local/share/bumblebee/osv-db`). */
-export async function refreshLocalOsvDb(config: Config = loadLocalConfig()): Promise<{ ok: boolean; detail: string }> {
+export async function refreshLocalOsvDb(
+	config: Config = loadLocalConfig(),
+	signal?: AbortSignal,
+): Promise<{ ok: boolean; detail: string }> {
 	return refreshOsvDb(
 		binResolver(config.toolsDir)("osv-scanner"),
 		config.paths.osvDb,
 		join(ROOT, "rules", "osv-probe"),
+		signal,
 	);
 }

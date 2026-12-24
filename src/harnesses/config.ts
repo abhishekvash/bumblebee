@@ -44,6 +44,14 @@ const HarnessesFileSchema = z.object({
 	roles: z.record(z.string(), RoleEntrySchema).optional(),
 });
 
+const UserHarnessesFileSchema = HarnessesFileSchema.extend({
+	/**
+	 * Harnesses this person can use, preferred first. Roles assigned to any other one move to the first, except that
+	 * reviewers (`stage1`) spread over different ones where they can.
+	 */
+	use: z.array(HarnessKindEnum).min(1).optional(),
+}).strict();
+
 export const DEFAULT_HARNESS_ENTRIES: Record<HarnessKind, HarnessEntry> = {
 	agy: { bin: "agy", pool: "antigravity", concurrency: MODEL_DEFAULTS.poolCaps.antigravity ?? 8, timeoutMin: 15 },
 	"pi-claude-code": { pool: "claude", concurrency: MODEL_DEFAULTS.poolCaps.claude ?? 6, timeoutMin: 20 },
@@ -84,12 +92,78 @@ function computeDigest(
 	return createHash("sha256").update(JSON.stringify({ harnesses, roles })).digest("hex").slice(0, 16);
 }
 
+type Layer = Pick<HarnessesConfig, "harnesses" | "roles">;
+
+/** Lay the user's file over the shared config, then move roles off harnesses they don't have. */
+function applyUserConfig(shared: Layer, path: string, pins: boolean): Layer {
+	const raw: unknown = parseYaml(readFileSync(path, "utf8")) ?? {};
+	const result = UserHarnessesFileSchema.safeParse(raw);
+	if (!result.success) throw new Error(`${path}: ${z.prettifyError(result.error)}`);
+	const user = result.data;
+
+	const harnesses: Record<HarnessKind, HarnessEntry> = { ...shared.harnesses };
+	for (const [k, v] of Object.entries(user.harnesses ?? {})) {
+		const parsedKind = HarnessKindEnum.safeParse(k);
+		if (!parsedKind.success) throw new Error(`${path}: unknown harness "${k}"`);
+		const kind = parsedKind.data;
+		harnesses[kind] = {
+			...harnesses[kind],
+			...(v.bin !== undefined ? { bin: v.bin } : {}),
+			...(v.pool !== undefined ? { pool: v.pool } : {}),
+			...(v.concurrency !== undefined ? { concurrency: v.concurrency } : {}),
+			...(v.timeoutMin !== undefined ? { timeoutMin: v.timeoutMin } : {}),
+		};
+	}
+
+	const roles: Record<RoleName, RoleHarnessConfig> = { ...shared.roles };
+	const [preferred] = user.use ?? [];
+	if (preferred) {
+		for (const role of ROLE_NAMES) {
+			if (user.use?.includes(roles[role].harness)) continue;
+			// independent reviewers are worth most on different models: prefer a harness no other reviewer has
+			const taken = ROLE_NAMES.filter((r) => r !== role && roles[r].stage1).map((r) => roles[r].harness);
+			const harness = (roles[role].stage1 && user.use?.find((k) => !taken.includes(k))) || preferred;
+			roles[role] = { ...roles[role], harness, model: DEFAULT_MODELS[harness] };
+		}
+	}
+	// explicit role choices come last, so they win over `use`
+	for (const [k, v] of Object.entries((pins && user.roles) || {})) {
+		const role = ROLE_NAMES.find((r) => r === k);
+		if (!role) throw new Error(`${path}: unknown role "${k}"`);
+		roles[role] = {
+			...roles[role],
+			harness: v.harness,
+			model: v.model ?? DEFAULT_MODELS[v.harness],
+			effort: v.effort,
+			...(v.stage1 !== undefined ? { stage1: v.stage1 } : {}),
+			...(v.concurrency !== undefined ? { concurrency: v.concurrency } : {}),
+		};
+	}
+	return { harnesses, roles };
+}
+
+/**
+ * The effective harness config: the shared file with the user's own file (`userPath`, local runs only) laid over it, so
+ * model upgrades in the shared file reach everyone who didn't override that role. `pins: false` leaves out the user's
+ * role choices: what they'd get by default with their subscriptions.
+ */
+export function loadHarnessesConfig(
+	explicitPath?: string,
+	userPath?: string,
+	o: { pins: boolean } = { pins: true },
+): HarnessesConfig {
+	const shared = loadSharedConfig(explicitPath);
+	if (!userPath) return shared;
+	const layer = applyUserConfig(shared, userPath, o.pins);
+	return { ...shared, ...layer, digest: computeDigest(layer.harnesses, layer.roles), userPath };
+}
+
 /**
  * Load `harnesses.yml` from `explicitPath` (if provided) or `<ROOT>/harnesses.yml`.
  * Throws on invalid YAML or schema errors when the file exists; falls back to defaults when no explicit path is set
  * and the default file is absent.
  */
-export function loadHarnessesConfig(explicitPath?: string): HarnessesConfig {
+function loadSharedConfig(explicitPath?: string): HarnessesConfig {
 	const path = explicitPath ?? join(REPO_ROOT, "harnesses.yml");
 	if (!existsSync(path)) {
 		if (explicitPath) throw new Error(`BB_HARNESS_CONFIG file not found: ${explicitPath}`);

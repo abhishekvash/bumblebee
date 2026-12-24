@@ -176,6 +176,8 @@ export type ToolUserConfig = {
 
 export type HarnessEnvConfig = {
 	readonly configPath?: string;
+	/** The user's own overlay on the shared `harnesses.yml` (local runs only; see `loadHarnessesConfig`). */
+	readonly userConfigPath?: string;
 	readonly agyHome?: string;
 	readonly opusSlots?: number;
 	/** Explicit legacy env overrides (`BB_HUNT_PARALLEL`, `BB_CHECK_PARALLEL`) folded into harness role concurrency. */
@@ -468,15 +470,43 @@ export function localDataDir(env: NodeJS.ProcessEnv = process.env): string {
 	return join(xdg || join(env.HOME?.trim() || homedir(), ".local", "share"), "bumblebee");
 }
 
-/** The config for a local run: the environment, with the local data dir and no review debounce. */
+export type UserConfigPaths = {
+	readonly dir: string;
+	/** Which subscriptions to review with, plus optional per-role overrides. */
+	readonly harnesses: string;
+	/** `KEY=value` settings and keys, mode 0600. */
+	readonly env: string;
+};
+
+/**
+ * Where a person's own settings live, outside the checkout so `git pull` never conflicts with them: BB_CONFIG_DIR, else
+ * `$XDG_CONFIG_HOME/bumblebee`, else `~/.config/bumblebee`. Written by `bumblebee setup`.
+ */
+export function userConfigPaths(env: NodeJS.ProcessEnv = process.env): UserConfigPaths {
+	const xdg = env.XDG_CONFIG_HOME?.trim();
+	const dir = env.BB_CONFIG_DIR?.trim() || join(xdg || join(env.HOME?.trim() || homedir(), ".config"), "bumblebee");
+	return { dir, harnesses: join(dir, "harnesses.yml"), env: join(dir, "env") };
+}
+
+/** Load the user's `env` file. Call before `loadDotEnvFiles()`: the first value set wins, after the shell's own. */
+export function loadUserEnvFile(): void {
+	const { env } = userConfigPaths();
+	if (existsSync(env)) process.loadEnvFile(env);
+}
+
+/** The config for a local run: the environment, the user's config dir, the local data dir and no review debounce. */
 export function loadLocalConfig(env: NodeJS.ProcessEnv = process.env): Config {
 	const tools = env.BB_TOOLS_DIR?.trim() || repoToolsDir();
-	return loadConfig({
+	const config = loadConfig({
 		...env,
 		BB_DATA_DIR: localDataDir(env),
 		BB_DEBOUNCE_MS: "0",
 		...(tools ? { BB_TOOLS_DIR: tools } : {}),
 	});
+	// an explicit BB_HARNESS_CONFIG is the whole configuration: nothing is layered on it
+	const userConfigPath = userConfigPaths(env).harnesses;
+	if (config.harnesses.configPath || !existsSync(userConfigPath)) return config;
+	return { ...config, harnesses: { ...config.harnesses, userConfigPath } };
 }
 
 /**

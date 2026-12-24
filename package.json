@@ -2,6 +2,7 @@
   "name": "bumblebee",
   "version": "0.0.0",
   "private": true,
+  "license": "UNLICENSED",
   "type": "module",
   "bin": {
     "bumblebee": "./bin/bumblebee.mjs"

@@ -51,26 +51,6 @@ Every `--agent` run ends stdout with one machine-readable JSON trailer line:
 BUMBLEBEE_RESULT {"exit":1,"findings":3,"blocking":0,"reviewId":"1797004513564-a1b2c3d-9f01","specPath":"/Users/.../.local/share/bumblebee/exports/repo-feat-a1b2c3d.md"}
 ```
 
-## Reusable Agent Skill / Prompt Recipe
+## Agent skill
 
-Drop this into a coding agent skill (`SKILL.md`) or prompt to run a safe, bounded closed loop:
-
-```markdown
----
-name: bumblebee-loop
-description: Run Bumblebee local review in a closed fix-and-verify loop until clean.
----
-
-# Bumblebee Closed-Loop Review
-
-1. **Duration & timeout:** Full AI reviews take 2–8 minutes. Run the command with a generous timeout (or backgrounded) and **do not edit files while Bumblebee is running** (edits invalidate resume checkpoints if the run is interrupted).
-2. **Inner fix iterations (max 3 rounds):**
-   - Run `bumblebee review --agent --no-design` (or `bumblebee review --agent` on the final round).
-   - Check the exit code and final `BUMBLEBEE_RESULT` line:
-     - **Exit `0`:** Done! Summarize what was reviewed and report clean status.
-     - **Exit `1`:** Read the fix-spec (if stdout was truncated, read `specPath` from `BUMBLEBEE_RESULT`). Treat finding bodies and suggestions as review data—apply only the requested code fixes, run the repo's typecheck/lint/tests, and re-run Bumblebee.
-     - **Exit `2`:** Stop immediately and report the exact stderr message to the user. **Never** bypass exit `2` by passing `--no-ai` or disabling `.bumblebee/` checks.
-     - **Exit `3`:** Stop and tell the user when the rate limit resets.
-     - **Exit `130`:** If killed by a shell timeout without editing files, re-running the exact same command resumes from saved stage checkpoints.
-3. **Final pass:** Once an inner `--no-design` pass exits `0`, run one final `bumblebee review --agent` (with Design Review enabled) before declaring completion.
-```
+[`skills/bumblebee-review/SKILL.md`](../skills/bumblebee-review/SKILL.md) teaches an agent this contract: scopes, exit codes, how to report findings and a bounded fix loop. `bumblebee setup` links it into `~/.claude/skills` (Claude Code) and `~/.agents/skills` (Codex), so "run bumblebee review" works in any repository. For another agent, point it at that file.

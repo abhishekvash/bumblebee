@@ -49,6 +49,9 @@ describe("local review", () => {
 		process.env.BB_DATA_DIR = join(root, "data");
 		process.env.BB_TOOLS_DIR = tools;
 		process.env.BB_CODEMODE = "0";
+		// the built-in role defaults (agy + Claude), whatever this checkout's or this user's harnesses.yml says
+		writeFileSync(join(root, "harnesses.yml"), "{}\n");
+		process.env.BB_HARNESS_CONFIG = join(root, "harnesses.yml");
 		process.env.BB_LOG_LEVEL = "silent";
 		execFileSync("git", ["init", "-b", "main", repo], { stdio: "ignore" });
 		mkdirSync(join(repo, ".bumblebee"), { recursive: true });

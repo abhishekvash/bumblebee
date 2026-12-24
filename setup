@@ -1,0 +1,22 @@
+#!/bin/sh
+# Sets up Bumblebee for local reviews: dependencies, the `bumblebee` command, then the interactive `bumblebee setup`.
+# Safe to re-run. Arguments go to `bumblebee setup` (--yes: no questions).
+set -eu
+cd "$(dirname "$0")"
+
+fail() {
+	printf '%s\n' "$@" >&2
+	exit 1
+}
+
+command -v git >/dev/null || fail "Bumblebee needs git."
+command -v node >/dev/null || fail "Bumblebee needs Node.js 24 or newer: https://nodejs.org (macOS: brew install node)"
+node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)' ||
+	fail "Bumblebee needs Node.js 24 or newer; this shell has $(node -v)."
+command -v pnpm >/dev/null || fail "Bumblebee needs pnpm: https://pnpm.io/installation (macOS: brew install pnpm)"
+
+echo "Installing dependencies..."
+pnpm install --frozen-lockfile
+pnpm build:vendor
+node scripts/install-bin.mjs
+exec node bin/bumblebee.mjs setup "$@"

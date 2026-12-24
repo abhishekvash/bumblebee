@@ -57,6 +57,8 @@ export type HarnessesConfig = {
 	readonly roles: Readonly<Record<RoleName, RoleHarnessConfig>>;
 	readonly digest: string;
 	readonly sourcePath?: string;
+	/** The user's own file laid over it, when there is one. */
+	readonly userPath?: string;
 };
 
 export type ResolvedRoleHarness = {
@@ -126,10 +128,19 @@ export type HarnessObserver = {
 	wait(why: string, until: number): () => void;
 };
 
+export type HarnessStatus = { ok: true } | { ok: false; what: string; fix: string };
+
+export type HarnessModel = { readonly id: string; readonly label: string };
+
 export interface HarnessAdapter {
 	readonly kind: HarnessKind;
 	readonly tracksReads: boolean;
-	checkReady(entry: HarnessEntry): Promise<{ ok: true } | { ok: false; what: string; fix: string }>;
+	/** Cheap local check (installed, signed in as far as can be told offline); runs before every review. */
+	checkReady(entry: HarnessEntry): Promise<HarnessStatus>;
+	/** Make one tiny real model call, proving that login, plan and model all work. Uses a little quota. */
+	probe?(entry: HarnessEntry, model: string): Promise<HarnessStatus>;
+	/** The models this account can pick from. Rejects when the vendor can't be asked. */
+	listModels?(entry: HarnessEntry): Promise<readonly HarnessModel[]>;
 	run<T>(
 		runtime: AnyRuntime,
 		req: HarnessRequest<T>,

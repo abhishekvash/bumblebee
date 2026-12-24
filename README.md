@@ -17,6 +17,33 @@ Bumblebee combines deterministic security scanners with a multi-stage AI review 
 
 ---
 
+## Review your own code locally
+
+Ask your coding agent:
+
+> Clone https://github.com/abhishekvash/bumblebee and set it up for me
+
+It follows [AGENTS.md](AGENTS.md): it installs everything, asks which models you want, and hands you the sign-ins. To do it yourself instead, you need macOS or Linux, Node.js 24+, [pnpm](https://pnpm.io/installation), [ripgrep](https://github.com/BurntSushi/ripgrep) and at least one of these subscriptions: Claude, ChatGPT or Antigravity. Two or more give a better review, because different models check each other.
+
+```sh
+git clone https://github.com/abhishekvash/bumblebee.git && cd bumblebee && ./setup
+```
+
+Setup asks which subscriptions you have, signs you in, lets you pick a model for each stage of the review (or accept the recommended ones), downloads the security scanners and teaches Claude Code and Codex how to use Bumblebee. Then, in any repository, tell your agent:
+
+> run bumblebee review
+
+Or run `bumblebee` yourself for the interactive view. `bumblebee update` gets the latest version, and `bumblebee setup` changes your choices or repairs something. No GitHub App or server is involved, but your diff and the code around it go to the model providers you choose.
+
+Your settings live in `~/.config/bumblebee`, outside the checkout:
+
+| File | What it holds |
+|---|---|
+| `harnesses.yml` | `use:` lists your subscriptions, preferred first. Roles that [`harnesses.yml`](harnesses.yml) gives to any other one move to the first, and the two reviewers get different ones when they can. `roles:` holds the stages you picked a model for; the others follow the recommended models as they improve. |
+| `env` | Optional `KEY=value` settings. Setup saves `GEMINI_API_KEY` here if you give it one ([create a key](https://aistudio.google.com/apikey)): it lets the design review search the codebase for similar code. A key in your shell environment wins over this file. |
+
+---
+
 ## How a Review Works
 
 ```mermaid
@@ -148,17 +175,15 @@ confidence:
 
 ### Operator CLI & Interactive TUI (`bumblebee` / `node src/cli.ts`)
 
-Install the global `bumblebee` command from your main Bumblebee checkout (symlinks `bin/bumblebee.mjs` into `~/.local/bin/bumblebee` and validates Node ≥ 24):
-
-```sh
-pnpm install && pnpm build:vendor && pnpm run install:bin
-```
+`./setup` installs the global `bumblebee` command (`~/.local/bin/bumblebee`). It runs this checkout with the Node that installed it, so it also works in repositories that pin an older one.
 
 | Command | Purpose |
 |---|---|
 | `bumblebee` (in TTY) / `bumblebee tui [--repo <dir>]` | Opens the interactive TUI cockpit (launch/resume reviews on committed or uncommitted work, pick the base to review against with `b`, watch the live 3-step funnel, keep/drop findings with code context & notes, and export an agent-ready Markdown fix-spec). |
 | `review [--base <ref>] [--head <ref>] [--working-tree\|--only-uncommitted\|--committed] [--no-ai] [--no-design] [--no-untracked] [--no-history] [--force] [--wait] [--agent] [--format text\|md\|json] [--out <file>]` | Reviews a local branch or working tree with the full pipeline (scanners, AI funnel, gate, Merge Confidence). Pass `--agent` for the headless closed-loop agent contract (see [`docs/agent-loop.md`](docs/agent-loop.md)). |
 | `index [path] [--ref <ref>]` | Pre-warms the incremental Gemini Embedding 2 codebase snapshot for Design Review. |
+| `setup` | Sets up or repairs local reviews: subscriptions, a model per stage, scanners, OSV database, Gemini key, agent skill. `--yes` asks nothing and keeps earlier choices; `--list`, `--use` and `--stage` are for agents ([AGENTS.md](AGENTS.md)). |
+| `update` | Pulls the latest version, then reinstalls dependencies, the vendored build and scanners as needed. |
 | `status` | Prints harness readiness (`harnesses.yml`), role routing, `GEMINI_API_KEY` status, OSV DB readiness, Sentry state, and active tasks (works locally without a server too). |
 | `login openai-codex` | Signs in to the ChatGPT/Codex subscription used by `pi-codex` roles. |
 | `refresh-osv` | Refreshes the `/data/osv-db` offline vulnerability database (~260 MB). With no server running, refreshes the local one. |
@@ -204,7 +229,7 @@ pnpm check && pnpm test
 | `pnpm format` | Format `src/`, `spikes/`, and `tests/` with `oxfmt`. |
 | `pnpm test` | Run unit & integration tests (`node --test "tests/**/*.test.ts"`). |
 | `pnpm tui` | Launch the interactive Bumblebee TUI on the current repo. |
-| `pnpm run install:bin` | Symlink `bin/bumblebee.mjs` into `~/.local/bin/bumblebee` so `bumblebee` works from any repo. |
+| `pnpm run install:bin` | Install the `~/.local/bin/bumblebee` launcher so `bumblebee` works from any repo. |
 | `pnpm build:vendor` | Compile vendored `vendor/pi-claude-code` provider. |
 | `pnpm start` | Start the Bumblebee server locally (with Sentry instrumentation preload). |
 | `pnpm spike:durable` | Run the `pi-durable` crash-semantics verification canary. |
@@ -223,7 +248,7 @@ node src/cli.ts review --base main --head feat --format md --out review.md
 - **Reviewing against another branch.** `--base` takes any commit: a parent branch for stacked work (`--base feat/parent`), your upstream to review only unpushed commits (`--base @{upstream}`), a tag or a sha. In the TUI, `b` opens a base picker that lists suggestions first (the base this branch's last review used, its upstream, its nearest parent branch, the default branch) with how many commits each would review; the launch card shows the commit and file count for the chosen base before you start. A branch's last-used base is restored when you reopen it.
 - **Policy comes from the base**, as on GitHub: `.bumblebee/`, `CODEOWNERS` and scanner configs are read from `--base` (or the default base branch in `--only-uncommitted`), so a branch can't loosen its own review. A base with `enabled: false` turns the local review off too.
 - **State & history** live in `~/.local/share/bumblebee` (or `$XDG_DATA_HOME/bumblebee`, or `BB_DATA_DIR`): logins, the OSV database, mirrors, resumable checkpoints (`local-runs/`), persisted review history & triage decisions (`local-history/`), and exported agent fix-specs (`exports/`). Pass `--no-history` to skip saving. The report is redacted like PR comments are.
-- **Setup.** The report's "Setup" section lists what's missing. Security scanners (`betterleaks`, `opengrep`, `osv-scanner`) go on PATH or in the checkout's `.tools/`; a missing one fails the gate closed. Run `node src/cli.ts refresh-osv` for the OSV database. Models: see [Vendor modes](#vendor-modes); keep keys and modes in a gitignored `.env.local` and run `node --env-file=.env.local src/cli.ts review`. AI mode refuses to start without an Opus provider.
+- **Setup.** The report's "Setup" section lists what's missing. `bumblebee setup` fixes most of it. Security scanners (`betterleaks`, `opengrep`, `osv-scanner`) go on PATH or in the checkout's `.tools/`; a missing one fails the gate closed. A review that touches lockfiles downloads the OSV database first if it's missing or more than 48 hours old. AI mode refuses to start when a core role's model isn't signed in.
 - **Cost and waits.** The AI review uses real model quota (the estimate is printed first). A rate-limited model stops the run with the time it's back; `--wait` waits for it instead. A per-minute rate limit (OpenAI's tokens-per-minute cap) is only a short pause: OCR resumes its session. Ctrl-C cancels cleanly. A run that stops (rate limit, failure, Ctrl-C) keeps what it finished, and running the same review again (same commits and flags) picks it up.
 - **Progress.** While the AI stages run, a live line on stderr shows the step (finding issues, checking them, merging), each stage's count (hunters 3/8, OCR 76/120 files, verifier batches), unverified candidate counts, spend so far, the file being read and a self-correcting ETA range, or the pause and when it ends. Piped to a file, it prints a line per step and once a minute instead.
 - **Exit code:** `0` gate passed, `1` gate failed, `2` the review couldn't finish.
@@ -259,3 +284,9 @@ vendor/       Vendored pi-claude-code provider
 - [`docs/checks.md`](docs/checks.md) — Writing custom `.bumblebee/checks/*.md` rules (LLM and `ast-grep`).
 - [`docs/atlas.md`](docs/atlas.md) — Atlas living product map, laptop bootstrap, network ingress, and MCP client setup.
 - [`docs/agent-loop.md`](docs/agent-loop.md) — Headless closed-loop agent review (`bumblebee review --agent`), exit codes, and reusable agent skill.
+
+---
+
+## License
+
+All rights reserved. The code is public to read, but using, copying, changing or sharing it needs written permission. See [LICENSE](LICENSE). Vendored code in `vendor/pi-claude-code` keeps its MIT license.

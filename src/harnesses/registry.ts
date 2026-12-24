@@ -56,12 +56,13 @@ export function createHarnessRuntime(opts: HarnessRuntimeOptions = {}): {
 } {
 	const cfg = opts.config;
 	const configPath = opts.configPath ?? cfg?.harnesses.configPath;
+	const userConfigPath = opts.configPath ? undefined : cfg?.harnesses.userConfigPath;
 	const opusSlots = opts.opusSlots ?? cfg?.harnesses.opusSlots;
 	const roleConcurrencyOverrides = opts.roleConcurrencyOverrides ?? cfg?.harnesses.roleConcurrencyOverrides;
 	const toolsDir = opts.toolsDir ?? cfg?.toolsDir;
 	const agyHome = opts.agyHome ?? cfg?.harnesses.agyHome;
 
-	const baseConfig = opts.harnessesConfig ?? loadHarnessesConfig(configPath);
+	const baseConfig = opts.harnessesConfig ?? loadHarnessesConfig(configPath, userConfigPath);
 	const harnessesConfig = withRoleConcurrencyOverrides(baseConfig, roleConcurrencyOverrides);
 	const admission = new Admission({
 		caps: poolCapsFromConfig(harnessesConfig, opusSlots),

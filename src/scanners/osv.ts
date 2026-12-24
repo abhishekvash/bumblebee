@@ -59,7 +59,10 @@ type OsvGroup = {
 type OsvPackage = z.infer<typeof OsvPackageSchema>;
 type OsvOutput = z.infer<typeof OsvOutputSchema>;
 
-export type OsvOptions = { dbDir: string; maxDbAgeMs: number };
+export type RefreshOsv = (signal?: AbortSignal) => Promise<{ ok: boolean; detail: string }>;
+
+/** `refresh`: how to replace a missing or stale DB before scanning. Unset (the server) leaves that to the reconciler. */
+export type OsvOptions = { dbDir: string; maxDbAgeMs: number; refresh?: RefreshOsv };
 
 /**
  * Ecosystems of the probe manifests (rules/osv-probe): one per ecosystem MANIFEST can activate, because an offline
@@ -94,6 +97,7 @@ export async function refreshOsvDb(
 	bin: string,
 	dbDir: string,
 	ecosystemsProbeDir: string,
+	signal?: AbortSignal,
 ): Promise<{ ok: boolean; detail: string }> {
 	// the download runs as the tool user (when configured): it needs to write the new snapshot
 	const snapshots = toolDir(join(dbDir, "snapshots"));
@@ -116,6 +120,7 @@ export async function refreshOsvDb(
 			cwd: ecosystemsProbeDir,
 			timeoutMs: 1_800_000,
 			env: { OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY: snap },
+			...(signal ? { signal } : {}),
 		},
 	);
 	const discard = async (detail: string) => {
@@ -241,7 +246,13 @@ export function osvScanner(opts: OsvOptions): Scanner {
 		applies: (ctx) => ctx.changedPaths.some((p) => MANIFEST.test(p)),
 		async run(ctx: ScanContext): Promise<ScanResult> {
 			const t0 = Date.now();
-			const db = await currentSnapshot(opts.dbDir);
+			let db = await currentSnapshot(opts.dbDir);
+			let refreshError = "";
+			if (opts.refresh && (db === undefined || db.ageMs > opts.maxDbAgeMs)) {
+				const r = await opts.refresh(ctx.signal);
+				if (r.ok) db = await currentSnapshot(opts.dbDir);
+				else refreshError = ` (automatic refresh failed: ${r.detail})`;
+			}
 			// fail closed: never fall back to the online API (no shared snapshot, and it sends the dependency list out)
 			if (db === undefined)
 				return {
@@ -250,7 +261,7 @@ export function osvScanner(opts: OsvOptions): Scanner {
 					security: true,
 					findings: [],
 					durationMs: 0,
-					detail: "no offline vulnerability DB yet; run `bumblebee refresh-osv` and re-run",
+					detail: `no offline vulnerability DB yet; run \`bumblebee refresh-osv\` and re-run${refreshError}`,
 				};
 			const age = db.ageMs;
 			if (age > opts.maxDbAgeMs) {
@@ -260,7 +271,7 @@ export function osvScanner(opts: OsvOptions): Scanner {
 					security: true,
 					findings: [],
 					durationMs: 0,
-					detail: `vulnerability DB is ${Math.round(age / 3600_000)}h old (max ${Math.round(opts.maxDbAgeMs / 3600_000)}h); refresh it and re-run`,
+					detail: `vulnerability DB is ${Math.round(age / 3600_000)}h old (max ${Math.round(opts.maxDbAgeMs / 3600_000)}h); refresh it and re-run${refreshError}`,
 				};
 			}
 			const baseDir = join(ctx.scratch, "osv-base");

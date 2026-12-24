@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -11,9 +11,13 @@ import {
 	hostProcessEnv,
 	initialLogLevel,
 	loadConfig,
+	loadLocalConfig,
 	requireGitHub,
 } from "../src/config/env.ts";
 import { loadBaseConfig } from "../src/config/repo-config.ts";
+import { parseAgyModels } from "../src/harnesses/agy.ts";
+import { loadHarnessesConfig, stage1Roles } from "../src/harnesses/config.ts";
+import { chooseHarnesses, pinnedRoles, pinRoles } from "../src/local/user-harnesses.ts";
 
 describe("config/env", () => {
 	it("applies defaults and never coerces empty strings to 0", () => {
@@ -84,6 +88,71 @@ describe("config/env", () => {
 
 		assert.throws(() => loadConfig({ BB_MCP_PORT: "80085" }));
 		assert.throws(() => loadConfig({ BB_ATLAS_ENABLED: "1", BB_PORT: "3000", BB_MCP_PORT: "3000" }));
+	});
+});
+
+describe("harnesses config: the user's file over the shared one", () => {
+	const dir = mkdtempSync(join(tmpdir(), "bb-harness-test-"));
+	after(() => rmSync(dir, { recursive: true, force: true }));
+	const shared = join(dir, "shared.yml");
+	const user = join(dir, "harnesses.yml");
+	writeFileSync(
+		shared,
+		[
+			"roles:",
+			"  precision: { harness: pi-codex, stage1: true, model: shared-codex }",
+			"  hunt: { harness: pi-claude-code, stage1: true, model: shared-claude }",
+			"  verify: { harness: pi-claude-code, model: shared-claude }",
+		].join("\n"),
+	);
+
+	it("moves roles off subscriptions the user lacks, and keeps shared models for the rest", () => {
+		writeFileSync(user, "use: [pi-claude-code]\n");
+		const cfg = loadHarnessesConfig(shared, user);
+		assert.ok(Object.values(cfg.roles).every((r) => r.harness === "pi-claude-code"));
+		assert.equal(cfg.roles.hunt.model, "shared-claude");
+		assert.notEqual(cfg.roles.precision.model, "shared-codex");
+		assert.deepEqual(stage1Roles(cfg), ["precision", "hunt"]);
+		assert.notEqual(cfg.digest, loadHarnessesConfig(shared).digest);
+	});
+
+	it("keeps the two reviewers on different subscriptions when it can", () => {
+		writeFileSync(user, "use: [pi-claude-code, agy]\n");
+		const cfg = loadHarnessesConfig(shared, user);
+		assert.equal(cfg.roles.precision.harness, "agy");
+		assert.equal(cfg.roles.hunt.harness, "pi-claude-code");
+	});
+
+	it("lets an explicit role choice win, and rejects typos", () => {
+		writeFileSync(user, "use: [pi-claude-code]\nroles:\n  precision: { harness: agy }\n");
+		const cfg = loadHarnessesConfig(shared, user);
+		assert.equal(cfg.roles.precision.harness, "agy");
+		assert.equal(cfg.roles.precision.stage1, true);
+		writeFileSync(user, "uses: [pi-claude-code]\n");
+		assert.throws(() => loadHarnessesConfig(shared, user), /uses/);
+	});
+
+	it("edits picks in place: comments stay, and turning a subscription off drops its picks", () => {
+		writeFileSync(user, "# mine\nuse: [pi-claude-code, agy]\n");
+		pinRoles(user, new Map([["hunt", { harness: "agy", model: "gemini-x", effort: "medium" }]]));
+		assert.equal(loadHarnessesConfig(shared, user).roles.hunt.model, "gemini-x");
+		assert.equal(loadHarnessesConfig(shared, user, { pins: false }).roles.hunt.model, "shared-claude");
+		assert.deepEqual(chooseHarnesses(user, ["pi-claude-code"]), ["hunt"]);
+		assert.deepEqual(pinnedRoles(user), []);
+		assert.equal(loadHarnessesConfig(shared, user).roles.hunt.model, "shared-claude");
+		assert.match(readFileSync(user, "utf8"), /^# mine/);
+	});
+
+	it("folds agy's per-effort ids into one model and skips orchestrators", () => {
+		const out =
+			"Fetching…\ng-neon-high\tNeon (High)\ng-neon-xhigh\tNeon (XHigh)\ng-orchestrator\tOrchestrator (Neon)\n";
+		assert.deepEqual(parseAgyModels(out), [{ id: "g-neon", label: "Neon" }]);
+	});
+
+	it("is found in the config dir by local runs, unless BB_HARNESS_CONFIG replaces everything", () => {
+		assert.equal(loadLocalConfig({ BB_CONFIG_DIR: dir }).harnesses.userConfigPath, user);
+		const explicit = loadLocalConfig({ BB_CONFIG_DIR: dir, BB_HARNESS_CONFIG: shared });
+		assert.equal(explicit.harnesses.userConfigPath, undefined);
 	});
 });
 

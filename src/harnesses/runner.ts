@@ -40,6 +40,7 @@ import {
 	type HarnessObserver,
 	type HarnessRequest,
 	type HarnessResult,
+	type HarnessStatus,
 	type ResolvedRoleHarness,
 	type RoleName,
 } from "./types.ts";
@@ -166,6 +167,24 @@ export class HarnessRunner {
 			out.push({ harness: kind, roles: rlist, status });
 		}
 		return out;
+	}
+
+	/** One tiny real call per distinct harness + model behind `roles` (setup only: it uses a little quota). */
+	async probe(roles: readonly RoleName[]): Promise<{ harness: HarnessKind; model: string; status: HarnessStatus }[]> {
+		const targets = new Map<string, { harness: HarnessKind; model: string }>();
+		for (const role of roles) {
+			const { harness, model } = this.resolve(role);
+			if (model) targets.set(`${harness}/${model}`, { harness, model });
+		}
+		return Promise.all(
+			[...targets.values()].map(async (t) => {
+				const adapter = this.#adapters[t.harness];
+				const entry = this.config.harnesses[t.harness];
+				const ready = await adapter.checkReady(entry);
+				const status = ready.ok && adapter.probe ? await adapter.probe(entry, t.model) : ready;
+				return { ...t, status };
+			}),
+		);
 	}
 
 	async #withRoleSlot<T>(role: RoleName, cap: number, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {

@@ -18,13 +18,15 @@ import { removeTree, toolDir } from "../tooluser.ts";
 import { ADVISORY_SCANNERS, OPT_IN_SCANNERS } from "./advisory.ts";
 import { betterleaks } from "./betterleaks.ts";
 import { opengrepScanner } from "./opengrep.ts";
-import { osvScanner } from "./osv.ts";
+import { osvScanner, type RefreshOsv } from "./osv.ts";
 import type { ScanContext, Scanner, ScanResult } from "./types.ts";
 
 export type ScannerSettings = {
 	readonly toolsDir?: string;
 	readonly osvDbDir: string;
 	readonly osvMaxDbAgeMs: number;
+	/** Replace a missing or stale OSV DB when a review needs it (local runs; the server's reconciler does it otherwise). */
+	readonly refreshOsv?: RefreshOsv;
 	readonly opengrepRules: readonly string[];
 	/** Per-repo `scanners:` toggles from base config. Security scanners can't be disabled per repo. */
 	readonly enabled?: Readonly<Record<string, boolean>>;
@@ -74,7 +76,11 @@ export function astGrepBin(toolsDir?: string): string {
 export function scannersFor(settings: ScannerSettings): Scanner[] {
 	const all: Scanner[] = [
 		betterleaks,
-		osvScanner({ dbDir: settings.osvDbDir, maxDbAgeMs: settings.osvMaxDbAgeMs }),
+		osvScanner({
+			dbDir: settings.osvDbDir,
+			maxDbAgeMs: settings.osvMaxDbAgeMs,
+			...(settings.refreshOsv ? { refresh: settings.refreshOsv } : {}),
+		}),
 		opengrepScanner(settings.opengrepRules),
 		...(settings.extra ?? []),
 	];

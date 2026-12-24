@@ -13,7 +13,7 @@
  *     `structured_output`, token `usage`, and `conversation_id` (for `--resume` in 2-turn Design Review).
  *   - Spawns detached in its own process group so aborts and shutdowns reap the full child tree.
  */
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,12 +25,14 @@ import type { ReadSpan } from "../agents/tools.ts";
 import { hostProcessEnv } from "../config/env.ts";
 import { findBin } from "../core/bin.ts";
 import { errorMessage, isRecord } from "../core/errors.ts";
+import { redactSecrets } from "../core/redact.ts";
 import type { AnyRuntime } from "../durable/util.ts";
 import { classifyFailure, retryAfterHint } from "../models/admission.ts";
 import type {
 	HarnessAdapter,
 	HarnessEntry,
 	HarnessFailureKind,
+	HarnessModel,
 	HarnessRequest,
 	HarnessResult,
 	ResolvedRoleHarness,
@@ -56,6 +58,21 @@ function agyEffort(effort: string): string | undefined {
 	if (AGY_EFFORTS.has(effort)) return effort;
 	if (effort === "minimal") return "low";
 	return undefined;
+}
+
+/**
+ * `agy models` prints `<id>\t<label>` with one id per effort (`gemini-4-neon-high`, `Gemini Neon (High)`). Effort is
+ * passed separately, so those fold into one model. Orchestrators spawn agents, which reviews forbid.
+ */
+export function parseAgyModels(stdout: string): HarnessModel[] {
+	const byId = new Map<string, HarnessModel>();
+	for (const line of stdout.split("\n")) {
+		const [rawId, rawLabel] = line.split("\t");
+		if (!rawId || !rawLabel || rawId.includes("orchestrator")) continue;
+		const id = rawId.trim().replace(/-(low|medium|high|xhigh|max)$/, "");
+		if (!byId.has(id)) byId.set(id, { id, label: rawLabel.trim().replace(/ \((Low|Medium|High|XHigh|Max)\)$/, "") });
+	}
+	return [...byId.values()];
 }
 
 /** Allow-listed environment for `agy` (never passes GEMINI_API_KEY, GitHub keys, or server secrets). */
@@ -152,10 +169,48 @@ export function createAgyAdapter(deps: AgyAdapterDeps = {}): HarnessAdapter {
 				return {
 					ok: false,
 					what: `\`${bin}\` (Antigravity CLI) not found on PATH`,
-					fix: "install Antigravity CLI (`agy`) and log in, or reassign roles in harnesses.yml",
+					fix: "install Antigravity CLI (`agy`) and log in, or review without it (`bumblebee setup`, or reassign roles in harnesses.yml)",
 				};
 			}
 			return { ok: true };
+		},
+
+		async listModels(entry: HarnessEntry) {
+			const bin = findBin(entry.bin ?? "agy", deps.toolsDir, hostProcessEnv().sanitizedPath) ?? entry.bin ?? "agy";
+			const stdout = await new Promise<string>((resolve, reject) => {
+				const child = execFile(bin, ["models"], { env: agyChildEnv(deps.agyHome), timeout: 30_000 }, (error, out) =>
+					error ? reject(error) : resolve(out),
+				);
+				child.stdin?.end();
+			});
+			return parseAgyModels(stdout);
+		},
+
+		async probe(entry: HarnessEntry, model: string) {
+			const bin = findBin(entry.bin ?? "agy", deps.toolsDir, hostProcessEnv().sanitizedPath) ?? entry.bin ?? "agy";
+			const args = [
+				"--model",
+				model,
+				"--disable-slash-commands",
+				"--print-timeout",
+				"60s",
+				"--print",
+				"Reply with the single word OK. Do not use tools.",
+			];
+			const why = await new Promise<string | undefined>((resolve) => {
+				const child = execFile(
+					bin,
+					args,
+					{ cwd: tmpdir(), env: agyChildEnv(deps.agyHome), timeout: 90_000 },
+					(error, stdout, stderr) => {
+						if (error) resolve(stderr.trim() || stdout.trim() || errorMessage(error));
+						else resolve(stdout.trim() ? undefined : stderr.trim() || "no reply");
+					},
+				);
+				child.stdin?.end();
+			});
+			if (why === undefined) return { ok: true };
+			return { ok: false, what: `agy/${model}: ${redactSecrets(why).slice(0, 300)}`, fix: "run `agy login`" };
 		},
 
 		async run<T>(

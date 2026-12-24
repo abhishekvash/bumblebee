@@ -26,6 +26,7 @@ import {
 } from "../agents/tools.ts";
 import { MODEL_DEFAULTS, type ProviderId } from "../config/constants.ts";
 import { isRecord } from "../core/errors.ts";
+import { redactSecrets } from "../core/redact.ts";
 import { type AnyRuntime, commitValue } from "../durable/util.ts";
 import { classifyFailure, retryAfterHint } from "../models/admission.ts";
 import type {
@@ -205,11 +206,29 @@ export function createPiCodexAdapter(deps: PiAdapterDeps): HarnessAdapter {
 }
 
 const AUTH_CACHE_TTL_MS = 60_000;
+const PROBE_TIMEOUT_MS = 90_000;
 
 function createPiAdapter(spec: PiAdapterSpec, deps: PiAdapterDeps): HarnessAdapter {
 	const { kind: harness, provider } = spec;
 	/** Short-lived positive auth cache per `MutableModels` instance (Claude's check spawns `claude auth status`). */
 	const authCheckedUntil = new WeakMap<MutableModels, number>();
+	const refreshing = new WeakMap<MutableModels, Promise<unknown>>();
+	const refresh = (models: MutableModels) => {
+		const pending =
+			refreshing.get(models) ??
+			models
+				.refresh({ allowNetwork: true, providers: [provider], signal: AbortSignal.timeout(20_000) })
+				.finally(() => refreshing.delete(models));
+		refreshing.set(models, pending);
+		return pending;
+	};
+	/** The built-in catalog lags the vendor's: a model missing from it is looked up in the account's live one. */
+	const findModel = async (models: MutableModels, id: string) => {
+		const known = models.getModel(provider, id);
+		if (known) return known;
+		await refresh(models);
+		return models.getModel(provider, id);
+	};
 	return {
 		kind: harness,
 		tracksReads: true,
@@ -225,6 +244,35 @@ function createPiAdapter(spec: PiAdapterSpec, deps: PiAdapterDeps): HarnessAdapt
 			}
 			authCheckedUntil.set(models, Date.now() + AUTH_CACHE_TTL_MS);
 			return { ok: true };
+		},
+
+		async listModels() {
+			const models = await deps.models();
+			await refresh(models);
+			// `default` is an alias that changes model on its own: a review should name what it ran on
+			return (await models.getAvailable(provider))
+				.filter((m) => m.id !== "default")
+				.map((m) => ({ id: m.id, label: m.name }));
+		},
+
+		async probe(_entry, modelId) {
+			const models = await deps.models();
+			const model = await findModel(models, modelId);
+			if (!model) {
+				return {
+					ok: false,
+					what: `${provider}: model ${modelId} is not available`,
+					fix: "update the CLI, or pick another model",
+				};
+			}
+			const reply = await models.completeSimple(
+				model,
+				{ messages: [{ role: "user", content: "Reply with the single word OK.", timestamp: Date.now() }] },
+				{ signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) },
+			);
+			if (reply.stopReason !== "error" && reply.stopReason !== "aborted") return { ok: true };
+			const why = redactSecrets(reply.errorMessage ?? reply.stopReason).slice(0, 300);
+			return { ok: false, what: `${provider}/${modelId}: ${why}`, fix: spec.loginFix };
 		},
 
 		async run<T>(
@@ -246,7 +294,7 @@ function createPiAdapter(spec: PiAdapterSpec, deps: PiAdapterDeps): HarnessAdapt
 				};
 			}
 			if (!cachedAuth) authCheckedUntil.set(models, Date.now() + AUTH_CACHE_TTL_MS);
-			if (!models.getModel(provider, modelId)) {
+			if (!(await findModel(models, modelId))) {
 				return {
 					status: "unavailable",
 					failureKind: "other",
